@@ -47,9 +47,12 @@
 @property (nonatomic, strong) QONLaunchResult *launchResult;
 @property (nonatomic, strong) QNStoreKitService *storeKitService;
 @property (nonatomic, copy) NSDictionary<NSString *, QONEntitlement *> *entitlements;
+@property (nonatomic, copy) NSArray<SKPaymentTransaction *> *restoredTransactions;
 
 - (void)processIdentity:(NSString *)identityId;
 - (void)handleRestoreCompletedTransactionsFinished;
+- (void)handleRestoreCompletedTransactionsFailed:(NSError *)error;
+- (void)handleRestoredTransactions:(NSArray<SKPaymentTransaction *> *)transactions;
 - (void)handleUserSwitchIfNeededWithResult:(QONLaunchResult *)result;
 - (void)actualizeEntitlements:(QONEntitlementsCompletionHandler)completion;
 
@@ -513,6 +516,67 @@
   [_manager handleRestoreCompletedTransactionsFinished];
   XCTAssertEqual(oldCallbacks, 1u);
   XCTAssertEqual(newCallbacks, 1u);
+  [store stopMocking];
+}
+
+- (void)testReceiptRestoreAdoptsTheReturnedUIDBeforeCompletingQueuedUserInfo {
+  id store = OCMClassMock([QNStoreKitService class]);
+  _manager.storeKitService = store;
+  [_manager setApiClient:_mockClient];
+  __block NSString *currentUID = @"installation_uid";
+  OCMStub([_mockUserInfoService obtainUserID]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSString *value = currentUID;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([_mockUserInfoService storeIdentity:@"restored_uid"]).andDo(^(NSInvocation *invocation) {
+    currentUID = @"restored_uid";
+  });
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  __block QNAPIClientDictCompletionHandler launch;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerRestore completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler block;
+    [invocation getArgument:&block atIndex:3];
+    launch = [block copy];
+  });
+
+  __block BOOL restoreCompleted = NO;
+  [_manager restoreReceipt:^(NSDictionary *result, NSError *error) {
+    XCTAssertNil(error);
+    restoreCompleted = YES;
+  }];
+  [self waitForIdentityCallbacks];
+  XCTAssertNotNil(launch);
+
+  XCTestExpectation *resolved = [self expectationWithDescription:@"User info for restored account"];
+  [_manager userInfo:^(QONUser *user, NSError *error) {
+    XCTAssertNil(error);
+    XCTAssertEqualObjects(user.qonversionId, @"restored_uid");
+    [resolved fulfill];
+  }];
+  if (launch) {
+    launch(@{@"success": @YES, @"data": @{@"uid": @"restored_uid"}}, nil);
+  }
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  XCTAssertTrue(restoreCompleted);
+  [store stopMocking];
+}
+
+- (void)testFailedHistoricalRestoreCannotCarryTransactionsAcrossLogout {
+  id store = OCMClassMock([QNStoreKitService class]);
+  _manager.storeKitService = store;
+  [_manager restoreTransactions:nil];
+  [self waitForIdentityCallbacks];
+  [_manager handleRestoredTransactions:@[OCMClassMock([SKPaymentTransaction class])]];
+  XCTAssertEqual(_manager.restoredTransactions.count, 1u);
+
+  [_manager logout];
+  [_manager handleRestoreCompletedTransactionsFailed:[NSError errorWithDomain:@"test" code:42 userInfo:nil]];
+  XCTAssertEqual(_manager.restoredTransactions.count, 0u);
+
+  [_manager restoreTransactions:nil];
+  [self waitForIdentityCallbacks];
+  XCTAssertEqual(_manager.restoredTransactions.count, 0u);
+  [_manager handleRestoreCompletedTransactionsFailed:[NSError errorWithDomain:@"test" code:42 userInfo:nil]];
   [store stopMocking];
 }
 
