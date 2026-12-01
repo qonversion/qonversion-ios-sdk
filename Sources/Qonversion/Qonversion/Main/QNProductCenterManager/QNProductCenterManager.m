@@ -444,15 +444,15 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
     BOOL hadIdentity = [self.userInfoService obtainCustomIdentityUserID].length > 0;
     [self.userInfoService storeCustomIdentityUserID:nil];
-    if ([self.identityManager logoutIfNeeded]) {
-      self.unhandledLogoutAvailable = YES;
-      [self.remoteConfigManager userHasBeenChanged];
+    BOOL changedUID = [self.identityManager logoutIfNeeded];
+    if (changedUID) {
       NSString *userID = [self.userInfoService obtainUserID];
       [[QNAPIClient shared] setUserID:userID];
-      [self resetActualPermissionsCache];
-    } else if (hadIdentity) {
-      // Identity-targeted configurations may change even when the UID does not.
+    }
+    if (changedUID || hadIdentity) {
+      self.unhandledLogoutAvailable = YES;
       [self.remoteConfigManager userHasBeenChanged];
+      [self resetActualPermissionsCache];
     }
   }
 
@@ -529,7 +529,13 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 }
 
 - (void)handleLogout {
-  self.unhandledLogoutAvailable = NO;
+  @synchronized (self) {
+    if (!self.unhandledLogoutAvailable) {
+      return;
+    }
+    self.unhandledLogoutAvailable = NO;
+    self.launchingFinished = NO;
+  }
   [self launchWithTrigger:QONRequestTriggerLogout completion:nil];
 }
 
@@ -1091,6 +1097,16 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       if (result.error) {
         completion([[QONLaunchResult alloc] init], result.error);
         return;
+      }
+
+      if (identityLaunch) {
+        id uid = [result.data isKindOfClass:NSDictionary.class] ? result.data[@"uid"] : nil;
+        NSString *currentUID = [manager.userInfoService obtainUserID];
+        if (![uid isKindOfClass:NSString.class] || [uid length] == 0 || ![uid isEqualToString:currentUID]) {
+          NSError *invalid = [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
+          completion([QONLaunchResult new], invalid);
+          return;
+        }
       }
 
       @synchronized (manager) {

@@ -493,17 +493,105 @@
     [invocation getArgument:&completion atIndex:3];
     serviceCompletion = [completion copy];
   });
-  [self.manager obtainRemoteConfigWithContextKey:@"ctx"
-                                      completion:^(QONRemoteConfig * _Nullable remoteConfig, NSError * _Nullable error) {}];
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"Both callers were cancelled"];
+  cancelled.expectedFulfillmentCount = 2;
+  QONRemoteConfigCompletionHandler completion = ^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertNil(config);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [cancelled fulfill];
+  };
+  [self.manager obtainRemoteConfigWithContextKey:@"ctx" completion:completion];
+  [self.manager obtainRemoteConfigWithContextKey:@"ctx" completion:completion];
   XCTAssertEqual(singleCalls, 1);
 
   // when - the user switches (states map replaced), then the response lands
   // on the now-orphaned state
   [self.manager userHasBeenChanged];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
   serviceCompletion(OCMClassMock([QONRemoteConfig class]), nil);
 
   // then - the orphaned state must not fire a request nobody awaits
   XCTAssertEqual(singleCalls, 1);
+}
+
+- (void)testTargetingChangeCancelsAQueuedConfig {
+  OCMStub([self.mockProductCenterManager isUserStable]).andReturn(NO);
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"Queued config was cancelled"];
+  [self.manager obtainRemoteConfigWithContextKey:@"paywall" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertNil(config);
+    XCTAssertEqualObjects(error.domain, NSURLErrorDomain);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [cancelled fulfill];
+  }];
+  [self.manager userHasBeenChanged];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+}
+
+- (void)testTargetingChangeDiscardsTheBaselineOfAnInFlightRetry {
+  [self stubUserStableAndImmediatePropertiesFlush];
+  NSMutableArray<QONRemoteConfigCompletionHandler> *replies = [NSMutableArray new];
+  OCMStub([self.mockService loadRemoteConfig:@"paywall" completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QONRemoteConfigCompletionHandler block;
+    [invocation getArgument:&block atIndex:3];
+    [replies addObject:[block copy]];
+  });
+  __block NSUInteger callbacks = 0;
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"Retry was cancelled"];
+  [self.manager obtainRemoteConfigWithContextKey:@"paywall" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertNil(config);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    callbacks++;
+    [cancelled fulfill];
+  }];
+  XCTAssertEqual(replies.count, 1u);
+  if (replies.count != 1u) return;
+  [self.manager invalidateRemoteConfigsCache];
+  replies[0](OCMClassMock([QONRemoteConfig class]), nil);
+  XCTAssertEqual(replies.count, 2u);
+  if (replies.count != 2u) return;
+  [self.manager userHasBeenChanged];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  replies[1](nil, [NSError errorWithDomain:@"test" code:42 userInfo:nil]);
+  XCTAssertEqual(callbacks, 1u);
+}
+
+- (void)testUserSwitchCancelsAQueuedRemoteConfigList {
+  OCMStub([self.mockProductCenterManager isUserStable]).andReturn(NO);
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"Queued list was cancelled"];
+  [self.manager obtainRemoteConfigList:^(QONRemoteConfigList *configs, NSError *error) {
+    XCTAssertNil(configs);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [cancelled fulfill];
+  }];
+  [self.manager userHasBeenChanged];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+}
+
+- (void)testUserSwitchDuringPropertiesFlushDoesNotSendOldRemoteConfigList {
+  OCMStub([self.mockProductCenterManager isUserStable]).andReturn(YES);
+  __block dispatch_block_t flushed;
+  OCMStub([self.mockUserPropertiesManager forceSendProperties:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained dispatch_block_t block;
+    [invocation getArgument:&block atIndex:2];
+    flushed = [block copy];
+  });
+  OCMReject([self.mockService loadRemoteConfigList:OCMOCK_ANY]);
+  __block NSUInteger callbacks = 0;
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"List was cancelled while waiting for properties"];
+  [self.manager obtainRemoteConfigList:^(QONRemoteConfigList *configs, NSError *error) {
+    XCTAssertNil(configs);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    callbacks++;
+    [cancelled fulfill];
+  }];
+  XCTAssertNotNil(flushed);
+  [self.manager userHasBeenChanged];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  if (flushed) {
+    flushed();
+  }
+  XCTAssertEqual(callbacks, 1u);
+  OCMVerifyAll(self.mockService);
 }
 
 - (void)testRateLimitedLoadDeliversBundledFallback {

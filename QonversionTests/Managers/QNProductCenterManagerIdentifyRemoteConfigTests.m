@@ -19,6 +19,7 @@
 #import "QNStoreKitService.h"
 #import "QONEntitlement.h"
 #import "QNInternalConstants.h"
+#import "QONErrors.h"
 
 /*
  * Contract tests for the same-uid identify -> remote config cache
@@ -127,6 +128,57 @@
   }
   [self waitForIdentityCallbacks];
   XCTAssertEqual(callbacks, 1u);
+}
+
+- (void)testLogoutOnTheInstallationUidRefreshesCachedEntitlements {
+  _manager.launchingFinished = YES;
+  [_manager setApiClient:_mockClient];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(@"login");
+  OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(NO);
+  __block QNAPIClientDictCompletionHandler logoutReply;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerLogout completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler block;
+    [invocation getArgument:&block atIndex:3];
+    logoutReply = [block copy];
+  });
+  [_manager setValue:@{@"logged-in-access": [QONEntitlement new]} forKey:@"entitlements"];
+
+  [_manager logout];
+  __block NSUInteger callbacks = 0;
+  [_manager checkEntitlements:^(NSDictionary *entitlements, NSError *error) {
+    XCTAssertNil(error);
+    XCTAssertNil(entitlements[@"logged-in-access"]);
+    callbacks++;
+  }];
+  XCTAssertEqual(callbacks, 0u);
+  XCTAssertNotNil(logoutReply);
+  if (logoutReply) {
+    logoutReply(@{@"success": @YES, @"data": @{@"uid": @"installation_uid", @"timestamp": @1}}, nil);
+  }
+  [self waitForIdentityCallbacks];
+  XCTAssertEqual(callbacks, 1u);
+}
+
+- (void)testIdentityRefreshRejectsAReplyWithoutItsUid {
+  _manager.launchingFinished = YES;
+  [_manager setApiClient:_mockClient];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(@"login");
+  OCMStub(([_mockIdentityManager identify:@"login"
+                               completion:[OCMArg invokeBlockWithArgs:@"installation_uid", [NSNull null], nil]]));
+  NSDictionary *partial = @{@"success": @YES, @"data": @{@"timestamp": @123}};
+  OCMStub(([_mockClient launchRequest:QONRequestTriggerIdentify
+                          completion:[OCMArg invokeBlockWithArgs:partial, [NSNull null], nil]]));
+  XCTestExpectation *completed = [self expectationWithDescription:@"Malformed refresh errors"];
+  OCMReject([_mockLocalStorage storeObject:OCMOCK_ANY forKey:kKeyQUserDefaultsPermissions]);
+  [_manager identify:@"login" completion:^(QONUser *user, NSError *error) {
+    XCTAssertNil(user);
+    XCTAssertEqual(error.code, QONErrorCodeResponseParsingFailed);
+    [completed fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerifyAll(_mockLocalStorage);
 }
 
 - (void)testCachedExternalIDOnOriginalUserRetriesIdentify {
@@ -325,7 +377,8 @@
 
   XCTAssertNil(_manager.launchError);
   XCTAssertNil(_manager.launchResult);
-  XCTAssertTrue(_manager.launchingFinished);
+  XCTAssertFalse(_manager.launchingFinished);
+  OCMVerify([_mockClient launchRequest:QONRequestTriggerLogout completion:OCMOCK_ANY]);
   XCTAssertEqualObjects(reportedError.domain, NSURLErrorDomain);
   XCTAssertEqual(reportedError.code, NSURLErrorCancelled);
   OCMVerifyAll(_mockLocalStorage);
