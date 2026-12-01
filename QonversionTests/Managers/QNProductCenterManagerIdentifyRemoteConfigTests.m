@@ -361,7 +361,8 @@
     callbacks++;
   }];
   NSDictionary *result = @{@"success": @YES, @"data": @{@"uid": @"installation_uid"}};
-  ordinaryLaunch(result, nil);
+  NSError *earlierError = [NSError errorWithDomain:@"test" code:42 userInfo:nil];
+  ordinaryLaunch(nil, earlierError);
   XCTAssertEqual(callbacks, 0u);
   historicalLaunch(result, nil);
   XCTAssertEqual(callbacks, 1u);

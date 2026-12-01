@@ -1331,6 +1331,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
         [manager handleUserSwitchIfNeededWithResult:result];
         [manager storeLaunchResultIfNeeded:result];
         manager.launchResult = result;
+        manager.launchError = nil;
         entitlements = result.entitlements;
       }
     }
