@@ -17,6 +17,8 @@
 #import "QONRemoteConfigManager.h"
 #import "QNInternalConstants.h"
 #import "QNMapper.h"
+#import "QNStoreKitService.h"
+#import "QONEntitlement.h"
 
 /*
  * Contract tests for the same-uid identify -> remote config cache
@@ -43,10 +45,13 @@
 @property (nonatomic, strong) NSError *launchError;
 @property (nonatomic, strong) QNAPIClient *apiClient;
 @property (nonatomic, strong) QONLaunchResult *launchResult;
+@property (nonatomic, strong) QNStoreKitService *storeKitService;
+@property (nonatomic, copy) NSDictionary<NSString *, QONEntitlement *> *entitlements;
 
 - (void)processIdentity:(NSString *)identityId;
 - (void)handleRestoreCompletedTransactionsFinished;
 - (void)handleUserSwitchIfNeededWithResult:(QONLaunchResult *)result;
+- (void)actualizeEntitlements:(QONEntitlementsCompletionHandler)completion;
 
 @end
 
@@ -365,7 +370,77 @@
   ordinaryLaunch(nil, earlierError);
   XCTAssertEqual(callbacks, 0u);
   historicalLaunch(result, nil);
+  [self waitForIdentityCallbacks];
   XCTAssertEqual(callbacks, 1u);
+}
+
+- (void)testActualizeCancelledByLogoutDoesNotReturnCachedEntitlements {
+  __block QNAPIClientDictCompletionHandler reply;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerActualizePermissions completion:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained QNAPIClientDictCompletionHandler block;
+      [invocation getArgument:&block atIndex:3];
+      reply = [block copy];
+    });
+  [_manager setApiClient:_mockClient];
+  _manager.entitlements = @{@"previous_access": [QONEntitlement new]};
+
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"No fallback for obsolete account"];
+  [_manager actualizeEntitlements:^(NSDictionary *result, NSError *error) {
+    XCTAssertEqual(result.count, 0u);
+    XCTAssertEqualObjects(error.domain, NSURLErrorDomain);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [cancelled fulfill];
+  }];
+  XCTAssertNotNil(reply);
+  [_manager logout];
+  if (reply) {
+    reply(@{@"success": @YES, @"data": @{@"uid": @"previous_user"}}, nil);
+  }
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+}
+
+- (void)testReceiptDeliveredAfterLogoutCancelsRestoreBeforeNetworkLaunch {
+  id store = OCMClassMock([QNStoreKitService class]);
+  _manager.storeKitService = store;
+  [_manager setApiClient:_mockClient];
+  __block QNStoreKitServiceReceiptFetchWithReceiptCompletionHandler receipt;
+  OCMStub([store receipt:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNStoreKitServiceReceiptFetchWithReceiptCompletionHandler block;
+    [invocation getArgument:&block atIndex:2];
+    receipt = [block copy];
+  });
+  OCMReject([_mockClient launchRequest:QONRequestTriggerRestore completion:OCMOCK_ANY]);
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"Receipt restore cancelled"];
+  [_manager restoreReceipt:^(NSDictionary *result, NSError *error) {
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [cancelled fulfill];
+  }];
+  XCTAssertNotNil(receipt);
+  [_manager logout];
+  if (receipt) {
+    receipt(@"synthetic-receipt");
+  }
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerifyAll(_mockClient);
+  [store stopMocking];
+}
+
+- (void)testHistoricalRestoreFinishedAfterLogoutDoesNotStartANewAccountLaunch {
+  id store = OCMClassMock([QNStoreKitService class]);
+  _manager.storeKitService = store;
+  [_manager setApiClient:_mockClient];
+  OCMReject([_mockClient launchRequest:QONRequestTriggerSyncHistoricalData completion:OCMOCK_ANY]);
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"Old historical restore cancelled"];
+  [_manager restoreTransactions:^(NSDictionary *result, NSError *error) {
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [cancelled fulfill];
+  }];
+  [_manager logout];
+  [_manager handleRestoreCompletedTransactionsFinished];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerifyAll(_mockClient);
+  [store stopMocking];
 }
 
 - (void)testOrdinaryLaunchAfterLogoutCannotPublishTheOldUserCache {
