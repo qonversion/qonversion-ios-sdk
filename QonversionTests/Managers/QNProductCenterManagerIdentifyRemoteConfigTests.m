@@ -16,6 +16,8 @@
 #import "QONFallbackService.h"
 #import "QONRemoteConfigManager.h"
 #import "QNMapper.h"
+#import "QNStoreKitService.h"
+#import "QONEntitlement.h"
 #import "QNInternalConstants.h"
 
 /*
@@ -101,6 +103,64 @@
   [_manager identify:identityId completion:nil];
 
   OCMVerify([_mockIdentityManager identify:identityId completion:OCMOCK_ANY]);
+}
+
+- (void)testIdentifyWaitsUntilReceiptRestoreAdoptsItsUid {
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  [_manager setApiClient:_mockClient];
+  _manager.launchingFinished = YES;
+  __block NSString *uid = @"installation_uid";
+  OCMStub([_mockUserInfoService obtainUserID]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSString *value = uid;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([_mockUserInfoService storeIdentity:@"restored_uid"]).andDo(^(NSInvocation *invocation) {
+    uid = @"restored_uid";
+  });
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  __block QNAPIClientDictCompletionHandler restoreReply;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerRestore completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler block;
+    [invocation getArgument:&block atIndex:3];
+    restoreReply = [block copy];
+  });
+  __block NSString *identifyUid;
+  OCMStub([_mockIdentityManager identify:@"login" completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    identifyUid = uid;
+  });
+
+  [_manager restoreReceipt:nil];
+  [_manager identify:@"login" completion:nil];
+  [self waitForIdentityCallbacks];
+  XCTAssertNil(identifyUid);
+  XCTAssertNotNil(restoreReply);
+  if (restoreReply) {
+    restoreReply(@{@"success": @YES, @"data": @{@"uid": @"restored_uid"}}, nil);
+  }
+  [self waitForIdentityCallbacks];
+  XCTAssertEqualObjects(identifyUid, @"restored_uid");
+  [store stopMocking];
+}
+
+- (void)testEntitlementDrainWaitsIfIdentifyStartsBeforeItTakesTheQueue {
+  _manager.launchingFinished = YES;
+  [_manager setValue:@{@"old-access": [QONEntitlement new]} forKey:@"entitlements"];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  __block BOOL identityStarted = NO;
+  OCMStub([_mockRemoteConfigManager handlePendingRequests]).andDo(^(NSInvocation *invocation) {
+    if (!identityStarted) {
+      identityStarted = YES;
+      [_manager identify:@"login" completion:nil];
+    }
+  });
+  __block BOOL entitlementsDelivered = NO;
+  [_manager checkEntitlements:^(NSDictionary *entitlements, NSError *error) {
+    entitlementsDelivered = YES;
+  }];
+  XCTAssertTrue(identityStarted);
+  XCTAssertFalse(entitlementsDelivered);
+  OCMVerify([_mockIdentityManager identify:@"login" completion:OCMOCK_ANY]);
 }
 
 - (void)testLegacyCachedExternalIDOnAnUnverifiedSwitchedUserRetriesIdentify {
