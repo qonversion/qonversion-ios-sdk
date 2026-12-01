@@ -13,15 +13,8 @@
 @implementation QNIdentityManager
 
 - (void)identify:(NSString *)userID completion:(QNIdentityCompletionHandler)completion {
-  __block __weak QNIdentityManager *weakSelf = self;
-  
   NSString *anonUserID = [self.userInfoService obtainUserID];
-  [self.identityService identify:userID anonUserID:anonUserID completion:^(NSString * _Nullable result, NSError * _Nullable error) {
-    if (result.length > 0) {
-      [weakSelf.userInfoService storeIdentity:result];
-    }
-    completion(result, error);
-  }];
+  [self.identityService identify:userID anonUserID:anonUserID completion:completion];
 }
 
 - (BOOL)logoutIfNeeded {

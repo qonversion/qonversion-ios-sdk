@@ -11,9 +11,11 @@
 #import "QNAPIClient.h"
 #import "QNUserInfoService.h"
 #import "QNIdentityManager.h"
+#import "QNIdentityServiceInterface.h"
 #import "QNLocalStorage.h"
 #import "QONFallbackService.h"
 #import "QONRemoteConfigManager.h"
+#import "QNInternalConstants.h"
 
 /*
  * Contract tests for the same-uid identify -> remote config cache
@@ -35,6 +37,9 @@
 @interface QNProductCenterManager (IdentifyRemoteConfigTestPrivate)
 
 @property (nonatomic, assign) BOOL launchingFinished;
+@property (nonatomic, strong) NSError *launchError;
+@property (nonatomic, strong) QNAPIClient *apiClient;
+@property (nonatomic, strong) QONLaunchResult *launchResult;
 
 - (void)processIdentity:(NSString *)identityId;
 
@@ -46,6 +51,7 @@
 @property (nonatomic, strong) id mockUserInfoService;
 @property (nonatomic, strong) id mockIdentityManager;
 @property (nonatomic, strong) id mockRemoteConfigManager;
+@property (nonatomic, strong) id mockLocalStorage;
 @property (nonatomic, strong) QNProductCenterManager *manager;
 
 @end
@@ -60,12 +66,12 @@
 
   _mockUserInfoService = OCMProtocolMock(@protocol(QNUserInfoServiceInterface));
   _mockIdentityManager = OCMClassMock([QNIdentityManager class]);
-  id mockLocalStorage = OCMProtocolMock(@protocol(QNLocalStorage));
+  _mockLocalStorage = OCMProtocolMock(@protocol(QNLocalStorage));
   id mockFallbackService = OCMClassMock([QONFallbackService class]);
 
   _manager = [[QNProductCenterManager alloc] initWithUserInfoService:_mockUserInfoService
                                                      identityManager:_mockIdentityManager
-                                                        localStorage:mockLocalStorage
+                                                        localStorage:_mockLocalStorage
                                                      fallbackService:mockFallbackService];
 
   _mockRemoteConfigManager = OCMClassMock([QONRemoteConfigManager class]);
@@ -117,6 +123,160 @@
   OCMVerifyAll(_mockRemoteConfigManager);
 }
 
+- (void)testCachedExternalIDCompletesWhenThePreliminaryLaunchFails {
+  NSString *identityId = @"login";
+  NSError *launchError = [NSError errorWithDomain:@"test" code:42 userInfo:nil];
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(identityId);
+  OCMStub(([_mockClient launchRequest:QONRequestTriggerIdentify
+                          completion:[OCMArg invokeBlockWithArgs:[NSNull null], launchError, nil]]));
+  [_manager setApiClient:_mockClient];
+  _manager.launchingFinished = YES;
+  _manager.launchError = launchError;
+
+  __block NSError *reportedError;
+  [_manager identify:identityId completion:^(QONUser *user, NSError *error) {
+    XCTAssertNil(user);
+    reportedError = error;
+  }];
+  [self waitForIdentityCallbacks];
+
+  XCTAssertEqualObjects(reportedError, launchError);
+  OCMVerify([_mockRemoteConfigManager userChangingRequestFailedWithError:launchError]);
+}
+
+- (void)testIdentityReplyAfterLogoutDoesNotRestoreEitherID {
+  NSString *identityId = @"login";
+  NSString *installationUID = @"installation_uid";
+  NSString *linkedUID = @"linked_uid";
+  id identityService = OCMProtocolMock(@protocol(QNIdentityServiceInterface));
+  QNIdentityManager *identityManager = [QNIdentityManager new];
+  identityManager.userInfoService = _mockUserInfoService;
+  identityManager.identityService = identityService;
+  QNProductCenterManager *manager = [[QNProductCenterManager alloc]
+    initWithUserInfoService:_mockUserInfoService
+    identityManager:identityManager
+    localStorage:OCMProtocolMock(@protocol(QNLocalStorage))
+    fallbackService:OCMClassMock([QONFallbackService class])];
+  [manager setApiClient:_mockClient];
+  manager.launchingFinished = YES;
+
+  __block QNIdentityServiceCompletionHandler reply;
+  OCMStub([identityService identify:identityId anonUserID:installationUID completion:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained QNIdentityServiceCompletionHandler block;
+      [invocation getArgument:&block atIndex:4];
+      reply = [block copy];
+    });
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(identityId);
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(installationUID);
+  OCMReject([_mockUserInfoService storeIdentity:linkedUID]);
+  OCMReject([_mockUserInfoService storeCustomIdentityUserID:identityId]);
+
+  __block NSUInteger callbacks = 0;
+  __block NSError *reportedError;
+  [manager identify:identityId completion:^(QONUser *user, NSError *error) {
+    XCTAssertNil(user);
+    callbacks++;
+    reportedError = error;
+  }];
+  XCTAssertNotNil(reply);
+  if (!reply) return;
+
+  [manager logout];
+  reply(linkedUID, nil);
+  [self waitForIdentityCallbacks];
+
+  XCTAssertEqual(callbacks, 1u);
+  XCTAssertEqualObjects(reportedError.domain, NSURLErrorDomain);
+  XCTAssertEqual(reportedError.code, NSURLErrorCancelled);
+  OCMVerifyAll(_mockUserInfoService);
+}
+
+- (void)testLateIdentityLaunchDoesNotChangeStateAfterLogout {
+  NSString *identityId = @"login";
+  NSString *linkedUID = @"linked_uid";
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  OCMStub(([_mockIdentityManager identify:identityId
+                               completion:[OCMArg invokeBlockWithArgs:linkedUID, [NSNull null], nil]]));
+
+  __block QNAPIClientDictCompletionHandler reply;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerIdentify completion:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained QNAPIClientDictCompletionHandler block;
+      [invocation getArgument:&block atIndex:3];
+      reply = [block copy];
+    });
+  [_manager setApiClient:_mockClient];
+  _manager.launchingFinished = YES;
+
+  [_manager identify:identityId completion:nil];
+  [self waitForIdentityCallbacks];
+  XCTAssertNotNil(reply);
+  if (!reply) return;
+  OCMVerify([_mockUserInfoService storeIdentity:linkedUID]);
+  OCMVerify([_mockUserInfoService storeCustomIdentityUserID:identityId]);
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(identityId);
+  OCMStub([_mockUserInfoService hasSwitchedFromOriginalUser]).andReturn(YES);
+  __block NSError *reportedError;
+  [_manager identify:identityId completion:^(QONUser *user, NSError *error) {
+    XCTAssertNil(user);
+    reportedError = error;
+  }];
+  [_manager logout];
+  OCMReject([_mockLocalStorage storeObject:OCMOCK_ANY forKey:kKeyQUserDefaultsProductsPermissionsRelation]);
+  OCMReject([_mockLocalStorage storeObject:OCMOCK_ANY forKey:kKeyQUserDefaultsPermissions]);
+  reply(@{
+    @"success": @YES,
+    @"data": @{
+      @"uid": linkedUID,
+      @"timestamp": @123,
+      @"products_permissions": @{@"product": @[@"entitlement"]},
+    },
+  }, nil);
+  [self waitForIdentityCallbacks];
+
+  XCTAssertNil(_manager.launchError);
+  XCTAssertNil(_manager.launchResult);
+  XCTAssertTrue(_manager.launchingFinished);
+  XCTAssertEqualObjects(reportedError.domain, NSURLErrorDomain);
+  XCTAssertEqual(reportedError.code, NSURLErrorCancelled);
+  OCMVerifyAll(_mockLocalStorage);
+}
+
+- (void)testQueuedCachedIdentityCompletesAfterTheActiveIdentityFails {
+  NSError *identityError = [NSError errorWithDomain:@"test" code:42 userInfo:nil];
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(@"cached");
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"linked_uid");
+  OCMStub([_mockUserInfoService hasSwitchedFromOriginalUser]).andReturn(YES);
+  OCMStub(([_mockIdentityManager identify:@"active"
+                               completion:[OCMArg invokeBlockWithArgs:[NSNull null], identityError, nil]]));
+  OCMReject([_mockIdentityManager identify:@"cached" completion:OCMOCK_ANY]);
+  _manager.launchingFinished = YES;
+  XCTestExpectation *active = [self expectationWithDescription:@"Active callback fails"];
+  XCTestExpectation *queued = [self expectationWithDescription:@"Queued cached callback succeeds"];
+
+  [_manager identify:@"active" completion:^(QONUser *user, NSError *error) {
+    XCTAssertEqualObjects(error, identityError);
+    [active fulfill];
+  }];
+  [_manager identify:@"cached" completion:^(QONUser *user, NSError *error) {
+    XCTAssertNotNil(user);
+    XCTAssertNil(error);
+    [queued fulfill];
+  }];
+
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerifyAll(_mockIdentityManager);
+}
+
+- (void)waitForIdentityCallbacks {
+  XCTestExpectation *queueDrained = [self expectationWithDescription:@"Identity callback dispatched to main"];
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [queueDrained fulfill];
+  });
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+}
+
 - (void)testProcessIdentity_SameUid_InvalidatesRemoteConfigsCache {
   // Given - the backend resolves the identity to the CURRENT uid
   NSString *identityId = @"login@example.com";
@@ -133,6 +293,7 @@
   // When - launchingFinished stays NO, so handlePendingRequests: returns
   // early and fireIdentitySuccess no-ops on the empty pending blocks
   [_manager processIdentity:identityId];
+  [self waitForIdentityCallbacks];
 
   // Then - deleting the invalidation call in the same-uid branch fails here
   OCMVerify([_mockRemoteConfigManager invalidateRemoteConfigsCache]);
@@ -161,6 +322,7 @@
 
   // When
   [_manager processIdentity:identityId];
+  [self waitForIdentityCallbacks];
 
   // Then - the replay must observe an already-invalidated cache; the reversed
   // order serves queued completions the pre-identify evaluation and orphans
@@ -181,6 +343,7 @@
 
   // When
   [_manager processIdentity:identityId];
+  [self waitForIdentityCallbacks];
 
   // Then - the error is propagated to the RC manager without cache changes
   OCMVerify([_mockRemoteConfigManager userChangingRequestFailedWithError:identityError]);

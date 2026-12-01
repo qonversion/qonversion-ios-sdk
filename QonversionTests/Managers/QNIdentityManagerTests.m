@@ -64,7 +64,8 @@
   OCMStub([self.mockUserInfoService obtainUserID]).andReturn(anonUserID);
   OCMStub([self.mockIdentityService identify:userID anonUserID:anonUserID completion:OCMOCK_ANY]).andDo(testBlock);
   
-  OCMExpect([self.mockUserInfoService storeIdentity:identityID]);
+  // The product center commits the UID only after checking for logout.
+  OCMReject([self.mockUserInfoService storeIdentity:identityID]);
   
   // when
   [self.manager identify:userID completion:^(NSString * _Nullable result, NSError * _Nullable error) {
@@ -77,7 +78,7 @@
   XCTAssertEqual(randomError, resultError);
   
   OCMVerify([self.mockUserInfoService obtainUserID]);
-  OCMVerify([self.mockUserInfoService storeIdentity:identityID]);
+  OCMVerifyAll(self.mockUserInfoService);
   
   OCMVerify([self.mockIdentityService identify:userID anonUserID:anonUserID completion:OCMOCK_ANY]);
 }
