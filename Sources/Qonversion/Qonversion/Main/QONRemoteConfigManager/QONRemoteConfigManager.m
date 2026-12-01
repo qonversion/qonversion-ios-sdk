@@ -148,15 +148,6 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   }
 }
 
-// The increment is a read-modify-write: user changes fire from network
-// callback threads while attach/detach invalidations run on the caller
-// thread, so it is taken under the lock to avoid losing a bump.
-- (void)bumpCacheGeneration {
-  @synchronized (self) {
-    self.cacheGeneration += 1;
-  }
-}
-
 - (void)obtainRemoteConfigWithContextKey:(NSString * _Nullable)contextKey completion:(QONRemoteConfigCompletionHandler)callback {
   QONRemoteConfigLoadingState *loadingState;
   NSUUID *requestID = [NSUUID UUID];
@@ -270,6 +261,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   NSArray<QONRemoteConfigCompletionHandler> *waiters;
   QONRemoteConfig *baseline;
   BOOL current;
+  BOOL reissue = NO;
   @synchronized (self) {
     current = [self loadingStateForContextKey:contextKey] == loadingState;
     waiters = [loadingState.completions copy];
@@ -277,6 +269,16 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     baseline = loadingState.retryBaseline;
     loadingState.retryBaseline = nil;
     loadingState.isInProgress = NO;
+    if (current && !error && !isFallback) {
+      NSUInteger currentGeneration = self.cacheGeneration;
+      if (generation == currentGeneration) {
+        loadingState.loadedConfig = remoteConfig;
+      } else if (loadingState.reissuedForGeneration != currentGeneration) {
+        loadingState.reissuedForGeneration = currentGeneration;
+        loadingState.retryBaseline = remoteConfig;
+        reissue = YES;
+      }
+    }
   }
   if (!current) {
     completion(nil, [self targetingCancellationError]);
@@ -310,32 +312,8 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     return;
   }
 
-  NSUInteger currentGeneration = self.cacheGeneration;
-  if (generation == currentGeneration) {
-    // Cache only when no invalidation happened while the load was in flight —
-    // a superseded evaluation must not be re-cached as fresh.
-    loadingState.loadedConfig = remoteConfig;
-  } else if ([self loadingStateForContextKey:contextKey] == loadingState &&
-             loadingState.reissuedForGeneration != currentGeneration) {
-    // The cache was invalidated while this load was in flight, so this
-    // evaluation is already superseded. Re-issue the load once so the waiters
-    // receive a fresh evaluation instead of the stale one. The state must
-    // still be live: a user switch replaces the map, and an orphaned state
-    // must not fire a request nobody awaits. Unlike Android, the initiating
-    // caller's completion is NOT queued in loadingState.completions — it is
-    // the `completion` argument here — so the re-issue is not gated on
-    // completions.count. The queued waiters are snapshotted and carried
-    // through the retry together with the direct completion, keeping the
-    // superseded (but valid) evaluation as a baseline: a failed retry
-    // degrades to the baseline instead of surfacing an error where the
-    // caller previously received a success. The generation cap guards a
-    // concurrent re-entry; the retry count is bounded structurally — one
-    // load, hence one superseded response, per invalidation.
-    loadingState.reissuedForGeneration = currentGeneration;
-    // The stash makes the never-worse guarantee uniform: the retry's failure
-    // handlers prefer it over both the error and the bundled fallback,
-    // reaching late joiners queued during the retry window too.
-    loadingState.retryBaseline = remoteConfig;
+  if (reissue) {
+    // The superseded response remains a fallback until the retry returns.
     QONRemoteConfig *retryBaseline = remoteConfig;
     QONRemoteConfigCompletionHandler deliverToAll = ^(QONRemoteConfig * _Nullable freshConfig, NSError * _Nullable retryError) {
       if ([retryError.domain isEqualToString:NSURLErrorDomain] && retryError.code == NSURLErrorCancelled) {
@@ -490,9 +468,11 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 // pending completions survive. The generation bump also stops in-flight loads
 // from re-caching a pre-attach response.
 - (void)invalidateLoadedConfigs {
-  [self bumpCacheGeneration];
-  for (QONRemoteConfigLoadingState *loadingState in self.loadingStates.allValues) {
-    loadingState.loadedConfig = nil;
+  @synchronized (self) {
+    self.cacheGeneration++;
+    for (QONRemoteConfigLoadingState *loadingState in self.loadingStates.allValues) {
+      loadingState.loadedConfig = nil;
+    }
   }
 }
 
