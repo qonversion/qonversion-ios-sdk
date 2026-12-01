@@ -73,6 +73,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 @property (nonatomic, assign) BOOL restoreInProgress;
 @property (nonatomic, assign) NSUInteger historicalRestoreGeneration;
 @property (nonatomic, assign) BOOL receiptRestoreInProgress;
+@property (nonatomic, assign) NSUInteger receiptRestoreGeneration;
 @property (nonatomic, assign) BOOL awaitingRestoreResult;
 @property (nonatomic, assign) BOOL identityInProgress;
 @property (nonatomic, assign) BOOL identityLaunchInProgress;
@@ -304,7 +305,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
     NSString *currentIdentityId = [self.userInfoService obtainCustomIdentityUserID];
     // An older SDK could cache the external ID on the installation UID.
-    BOOL canUseCachedIdentity = self.launchingFinished && !self.restoreInProgress && !self.identityInProgress && !self.launchError &&
+    BOOL canUseCachedIdentity = self.launchingFinished && ![self isRestoringCurrentAccount] && !self.identityInProgress && !self.launchError &&
       [currentIdentityId isEqualToString:identityId] && [self.userInfoService hasSwitchedFromOriginalUser];
     [self addIdentityCompletion:identityId completion:completion];
     if (canUseCachedIdentity) {
@@ -321,7 +322,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       if ([self.activeIdentityUserID isEqualToString:identityId]) {
         return;
       }
-      if (!self.launchingFinished || self.restoreInProgress || self.identityInProgress) {
+      if (!self.launchingFinished || [self isRestoringCurrentAccount] || self.identityInProgress) {
         return;
       }
 
@@ -434,10 +435,17 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
 - (void)logout {
   NSArray<NSArray<QONUserInfoCompletionHandler> *> *pendingCompletions;
+  NSArray<QNRestoreCompletionHandler> *cancelledRestores;
+  BOOL interruptedRestore;
   BOOL interruptedIdentity;
   BOOL interruptedLaunch;
   BOOL canFinishUserInfo;
   @synchronized (self) {
+    interruptedRestore = [self isRestoringCurrentAccount] || self.receiptRestoreInProgress;
+    cancelledRestores = [self.restorePurchasesBlocks arrayByAddingObjectsFromArray:self.receiptRestoreBlocks];
+    [self.restorePurchasesBlocks removeAllObjects];
+    [self.receiptRestoreBlocks removeAllObjects];
+    self.receiptRestoreInProgress = NO;
     self.identityGeneration++;
     self.accountGeneration++;
     interruptedIdentity = self.identityInProgress;
@@ -471,8 +479,14 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   if (canFinishUserInfo) {
     [self executeUserBlocks];
   }
-  if (interruptedIdentity) {
+  if (interruptedIdentity || interruptedRestore) {
     [self handlePendingRequests:nil];
+  }
+  if (cancelledRestores.count > 0) {
+    NSError *cancellation = [self identityCancellationError];
+    for (QNRestoreCompletionHandler completion in cancelledRestores) {
+      run_block_on_main(completion, @{}, cancellation);
+    }
   }
   if (pendingCompletions.count > 0) {
     NSError *cancellation = [self identityCancellationError];
@@ -670,7 +684,14 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
 - (void)restoreReceipt:(QNRestoreCompletionHandler)completion {
   NSUInteger generation;
+  NSArray<QNRestoreCompletionHandler> *superseded = nil;
   @synchronized (self) {
+    generation = self.accountGeneration;
+    if (self.receiptRestoreInProgress && generation != self.receiptRestoreGeneration) {
+      superseded = [self.receiptRestoreBlocks copy];
+      [self.receiptRestoreBlocks removeAllObjects];
+      self.receiptRestoreInProgress = NO;
+    }
     if (completion) {
       [self.receiptRestoreBlocks addObject:completion];
     }
@@ -678,16 +699,20 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       return;
     }
     self.receiptRestoreInProgress = YES;
-    generation = self.accountGeneration;
+    self.receiptRestoreGeneration = generation;
   }
 
+  for (QNRestoreCompletionHandler block in superseded) {
+    run_block_on_main(block, @{}, [self identityCancellationError]);
+  }
   __weak QNProductCenterManager *weakSelf = self;
   [self.storeKitService receipt:^(NSString *receipt) {
     // StoreKit can invoke receipt callbacks synchronously under its own lock.
     dispatch_async(dispatch_get_main_queue(), ^{
       QNProductCenterManager *manager = weakSelf;
       @synchronized (manager) {
-        if (generation == manager.accountGeneration) {
+        if (manager.receiptRestoreInProgress && generation == manager.receiptRestoreGeneration &&
+            generation == manager.accountGeneration) {
           [manager launchWithTrigger:QONRequestTriggerRestore completion:^(QONLaunchResult *result, NSError *error) {
             [weakSelf finishReceiptRestore:result error:error generation:generation];
           }];
@@ -701,9 +726,12 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
 - (void)finishReceiptRestore:(QONLaunchResult *)result error:(NSError *)error generation:(NSUInteger)generation {
   NSArray<QNRestoreCompletionHandler> *completions;
-  NSDictionary *entitlements = result.entitlements;
+  NSDictionary *entitlements = result.entitlements ?: @{};
   BOOL switchedUser = NO;
   @synchronized (self) {
+    if (!self.receiptRestoreInProgress || generation != self.receiptRestoreGeneration) {
+      return;
+    }
     if (generation != self.accountGeneration) {
       error = [self identityCancellationError];
       entitlements = @{};
@@ -724,20 +752,43 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   }
 }
 
+- (BOOL)isRestoringCurrentAccount {
+  @synchronized (self) {
+    return self.restoreInProgress && self.historicalRestoreGeneration == self.accountGeneration;
+  }
+}
+
 - (void)restoreTransactions:(QNRestoreCompletionHandler)completion {
   @synchronized (self) {
-    if (completion) {
-      [self.restorePurchasesBlocks addObject:completion];
-    }
-    if (self.restoreInProgress) {
+    if ([self isRestoringCurrentAccount]) {
+      if (completion) {
+        [self.restorePurchasesBlocks addObject:completion];
+      }
       return;
     }
-    self.awaitingRestoreResult = YES;
-    self.restoreInProgress = YES;
-    self.historicalRestoreGeneration = self.accountGeneration;
+    if (!self.restoreInProgress) {
+      if (completion) {
+        [self.restorePurchasesBlocks addObject:completion];
+      }
+      self.awaitingRestoreResult = YES;
+      self.restoreInProgress = YES;
+      self.historicalRestoreGeneration = self.accountGeneration;
+
+      // StoreKit restore uses one global delegate without a per-request token.
+      dispatch_async(dispatch_get_main_queue(), ^{
+        if ([self isRestoringCurrentAccount]) {
+          [self.storeKitService restore];
+        } else {
+          [self executeRestoreBlocksWithResult:@{} error:[self identityCancellationError]];
+        }
+      });
+      return;
+    }
   }
 
-  [self.storeKitService restore];
+  NSError *busy = [QONErrors errorWithCode:QONErrorCodeIncorrectRequest
+                                 message:@"A previous StoreKit restore is still finishing. Try again after it completes."];
+  run_block_on_main(completion, @{}, busy);
 }
 
 - (void)actualizeEntitlements:(QONEntitlementsCompletionHandler)completion {
@@ -800,7 +851,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   NSArray<QONEntitlementsCompletionHandler> *blocks;
   NSDictionary<NSString *, QONEntitlement *> *cachedEntitlements;
   @synchronized (self) {
-    if (!self.launchingFinished || self.restoreInProgress || self.identityInProgress || self.entitlementsBlocks.count == 0) {
+    if (!self.launchingFinished || [self isRestoringCurrentAccount] || self.identityInProgress || self.entitlementsBlocks.count == 0) {
       return;
     }
     blocks = [self.entitlementsBlocks copy];
@@ -1323,7 +1374,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 }
 
 - (void)handleRestoreResult:(NSDictionary<NSString *, QONEntitlement *> *)entitlements error:(NSError *)error {
-  if (!self.awaitingRestoreResult) {
+  if (!self.awaitingRestoreResult || ![self isRestoringCurrentAccount]) {
     return;
   }
   self.awaitingRestoreResult = NO;
@@ -1385,12 +1436,15 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 }
 
 - (void)executeRestoreBlocksWithResult:(NSDictionary<NSString *, QONEntitlement *> *)entitlements error:(NSError *)error {
-  self.restoreInProgress = NO;
+  NSArray<QNRestoreCompletionHandler> *blocks;
+  @synchronized (self) {
+    self.awaitingRestoreResult = NO;
+    self.restoreInProgress = NO;
+    blocks = [self.restorePurchasesBlocks copy];
+    [self.restorePurchasesBlocks removeAllObjects];
+  }
 
-  NSMutableArray <QONEntitlementsCompletionHandler> *_blocks = [self.restorePurchasesBlocks copy];
-  [self.restorePurchasesBlocks removeAllObjects];
-
-  for (QONEntitlementsCompletionHandler block in _blocks) {
+  for (QNRestoreCompletionHandler block in blocks) {
     run_block_on_main(block, entitlements, error);
   }
 
@@ -1712,7 +1766,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 - (void)handlePendingRequests:(NSError *)lastError {
   BOOL shouldHandleLogout;
   @synchronized (self) {
-    if (!self.launchingFinished || self.restoreInProgress || self.identityInProgress) {
+    if (!self.launchingFinished || [self isRestoringCurrentAccount] || self.identityInProgress) {
       return;
     }
     NSString *pendingID = self.pendingIdentityUserID;
