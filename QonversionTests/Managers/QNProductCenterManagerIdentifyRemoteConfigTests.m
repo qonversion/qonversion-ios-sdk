@@ -50,6 +50,7 @@
 @property (nonatomic, copy) NSArray<SKPaymentTransaction *> *restoredTransactions;
 
 - (void)processIdentity:(NSString *)identityId;
+- (void)launchTrackingAccount:(QONRequestTrigger)requestTrigger completion:(id)completion;
 - (void)handleRestoreCompletedTransactionsFinished;
 - (void)handleRestoreCompletedTransactionsFailed:(NSError *)error;
 - (void)handleRestoredTransactions:(NSArray<SKPaymentTransaction *> *)transactions;
@@ -752,6 +753,27 @@
   XCTAssertEqualObjects(reportedError.domain, NSURLErrorDomain);
   XCTAssertEqual(reportedError.code, NSURLErrorCancelled);
   OCMVerifyAll(_mockLocalStorage);
+}
+
+- (void)testLaunchUsesAccountAtTheTimeItsRequestStarts {
+  id manager = OCMPartialMock(_manager);
+  [_manager setApiClient:_mockClient];
+  OCMStub([manager launchTrackingAccount:QONRequestTriggerInit completion:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      [_manager logout];
+    })
+    .andForwardToRealObject();
+  NSDictionary *response = @{@"success": @YES, @"data": @{@"uid": @"current-account"}};
+  OCMStub(([_mockClient launchRequest:QONRequestTriggerInit completion:[OCMArg invokeBlockWithArgs:response, [NSNull null], nil]]));
+
+  __block BOOL called = NO;
+  [_manager launchWithTrigger:QONRequestTriggerInit completion:^(QONLaunchResult *result, NSError *error) {
+    XCTAssertNil(error);
+    XCTAssertEqualObjects(result.uid, @"current-account");
+    called = YES;
+  }];
+  XCTAssertTrue(called);
+  [manager stopMocking];
 }
 
 - (void)testOldAccountLaunchCannotOverwriteTheResultOfIdentify {

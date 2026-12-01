@@ -40,6 +40,13 @@ typedef struct {
   NSUInteger restoreAttempt;
 } QNRestoredTransactionContext;
 
+typedef struct {
+  NSUInteger accountGeneration;
+  NSUInteger identityGeneration;
+} QNLaunchContext;
+
+typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSError *error, QNLaunchContext context);
+
 @interface QNProductCenterManager() <QNStoreKitServiceDelegate>
 
 @property (nonatomic, strong) id<QONDeferredPurchasesListener> deferredPurchasesListener;
@@ -92,6 +99,8 @@ typedef struct {
 @property (nonatomic, copy) NSString *activeIdentityUserID;
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QONUserInfoCompletionHandler> *> *pendingIdentityBlocks;
+
+- (void)launchTrackingAccount:(QONRequestTrigger)requestTrigger completion:(QNAccountLaunchCompletionHandler)completion;
 
 @end
 
@@ -246,15 +255,13 @@ typedef struct {
 }
 
 - (void)launchWithTrigger:(QONRequestTrigger)requestTrigger completion:(nullable QONLaunchCompletionHandler)completion {
-  NSUInteger generation = self.accountGeneration;
-  NSUInteger identityEpoch = self.identityGeneration;
   __weak QNProductCenterManager *weakSelf = self;
 
-  [self launch:requestTrigger completion:^(QONLaunchResult *result, NSError *error) {
+  [self launchTrackingAccount:requestTrigger completion:^(QONLaunchResult *result, NSError *error, QNLaunchContext context) {
     QNProductCenterManager *manager = weakSelf;
     BOOL obsolete;
     @synchronized (manager) {
-      obsolete = generation != manager.accountGeneration;
+      obsolete = context.accountGeneration != manager.accountGeneration;
       if (!obsolete) {
         [manager storeLaunchResultIfNeeded:result];
         manager.launchResult = result;
@@ -263,7 +270,7 @@ typedef struct {
     }
 
     if (obsolete) {
-      if (requestTrigger != QONRequestTriggerIdentify || identityEpoch == manager.identityGeneration) {
+      if (requestTrigger != QONRequestTriggerIdentify || context.identityGeneration == manager.identityGeneration) {
         QONLaunchResult *cancelledResult = [QONLaunchResult new];
         NSError *cancellation = [manager identityCancellationError];
         run_block_on_main(completion, cancelledResult, cancellation);
@@ -284,9 +291,9 @@ typedef struct {
     
     if (completion) {
       QONLaunchCompletionHandler guardedCompletion = ^(QONLaunchResult *value, NSError *error) {
-        if (generation == manager.accountGeneration) {
+        if (context.accountGeneration == manager.accountGeneration) {
           completion(value, error);
-        } else if (requestTrigger != QONRequestTriggerIdentify || identityEpoch == manager.identityGeneration) {
+        } else if (requestTrigger != QONRequestTriggerIdentify || context.identityGeneration == manager.identityGeneration) {
           completion([QONLaunchResult new], [manager identityCancellationError]);
         }
       };
@@ -731,8 +738,8 @@ typedef struct {
         if (manager.receiptRestoreInProgress && generation == manager.receiptRestoreGeneration &&
             generation == manager.accountGeneration) {
           manager.receiptRestoreLaunchInProgress = YES;
-          [manager launch:QONRequestTriggerRestore completion:^(QONLaunchResult *result, NSError *error) {
-            [weakSelf finishReceiptRestore:result error:error generation:generation];
+          [manager launchTrackingAccount:QONRequestTriggerRestore completion:^(QONLaunchResult *result, NSError *error, QNLaunchContext context) {
+            [weakSelf finishReceiptRestore:result error:error generation:context.accountGeneration];
           }];
           return;
         }
@@ -1178,17 +1185,25 @@ typedef struct {
 
 - (void)launch:(QONRequestTrigger)requestTrigger
     completion:(void (^)(QONLaunchResult * _Nullable result, NSError * _Nullable error))completion {
+  QNAccountLaunchCompletionHandler trackedCompletion = nil;
+  if (completion) {
+    trackedCompletion = ^(QONLaunchResult *result, NSError *error, QNLaunchContext context) {
+      completion(result, error);
+    };
+  }
+  [self launchTrackingAccount:requestTrigger completion:trackedCompletion];
+}
+
+- (void)launchTrackingAccount:(QONRequestTrigger)requestTrigger completion:(QNAccountLaunchCompletionHandler)completion {
   BOOL identityLaunch = requestTrigger == QONRequestTriggerIdentify;
-  NSUInteger generation;
-  NSUInteger identityEpoch;
+  QNLaunchContext context;
   @synchronized (self) {
     self.launchingFinished = NO;
     self.launchesInProgress++;
     if (identityLaunch) {
       self.identityLaunchInProgress = YES;
     }
-    generation = self.accountGeneration;
-    identityEpoch = self.identityGeneration;
+    context = (QNLaunchContext){self.accountGeneration, self.identityGeneration};
   }
 
   __weak QNProductCenterManager *weakSelf = self;
@@ -1197,8 +1212,8 @@ typedef struct {
       QNProductCenterManager *manager = weakSelf;
       BOOL obsolete;
       @synchronized (manager) {
-        obsolete = generation != manager.accountGeneration;
-        if (identityLaunch && identityEpoch != manager.identityGeneration) {
+        obsolete = context.accountGeneration != manager.accountGeneration;
+        if (identityLaunch && context.identityGeneration != manager.identityGeneration) {
           return;
         }
         manager.launchesInProgress--;
@@ -1213,7 +1228,7 @@ typedef struct {
         return;
       }
       if (obsolete) {
-        completion([QONLaunchResult new], [manager identityCancellationError]);
+        completion([QONLaunchResult new], [manager identityCancellationError], context);
         return;
       }
 
@@ -1226,18 +1241,18 @@ typedef struct {
             launchResult = [QNMapper fillLaunchResult:mappedResult.data];
           }
         }
-        completion(launchResult, error);
+        completion(launchResult, error, context);
         return;
       }
 
       QNMapperObject *result = [QNMapper mapperObjectFrom:dict];
       if (result.error) {
-        completion([[QONLaunchResult alloc] init], result.error);
+        completion([[QONLaunchResult alloc] init], result.error, context);
         return;
       }
 
       @synchronized (manager) {
-        obsolete = generation != manager.accountGeneration;
+        obsolete = context.accountGeneration != manager.accountGeneration;
         if (!obsolete) {
           manager.user = [QNMapper fillUser:result.data];
           manager.productsEntitlementsRelation = [QNMapper mapProductsEntitlementsRelation:result.data];
@@ -1246,11 +1261,11 @@ typedef struct {
       }
 
       if (obsolete) {
-        completion([QONLaunchResult new], [manager identityCancellationError]);
+        completion([QONLaunchResult new], [manager identityCancellationError], context);
         return;
       }
       QONLaunchResult *launchResult = [QNMapper fillLaunchResult:result.data];
-      completion(launchResult, nil);
+      completion(launchResult, nil, context);
 
       static dispatch_once_t onceToken;
       dispatch_once(&onceToken, ^{
@@ -1525,8 +1540,8 @@ typedef struct {
     currentGeneration = self.accountGeneration;
     if (generation == currentGeneration) {
       __weak QNProductCenterManager *weakSelf = self;
-      [self launch:QONRequestTriggerSyncHistoricalData completion:^(QONLaunchResult *result, NSError *error) {
-        [weakSelf finishHistoricalRestore:result error:error transactions:restoredTransactions generation:generation attempt:attempt];
+      [self launchTrackingAccount:QONRequestTriggerSyncHistoricalData completion:^(QONLaunchResult *result, NSError *error, QNLaunchContext context) {
+        [weakSelf finishHistoricalRestore:result error:error transactions:restoredTransactions generation:context.accountGeneration attempt:attempt];
       }];
       return;
     }
