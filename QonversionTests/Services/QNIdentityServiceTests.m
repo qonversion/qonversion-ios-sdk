@@ -117,10 +117,17 @@
                                            anonUserID:@"uid_anonymous"
                                            completion:[OCMArg invokeBlockWithArgs:response, transportError, nil]]));
 
+  __block NSUInteger callbacks = 0;
+  __block NSString *returnedUID;
+  __block NSError *returnedError;
   [self.service identify:@"login" anonUserID:@"uid_anonymous" completion:^(NSString *result, NSError *error) {
-    XCTAssertNil(result);
-    XCTAssertEqualObjects(error, transportError);
+    callbacks++;
+    returnedUID = result;
+    returnedError = error;
   }];
+  XCTAssertEqual(callbacks, 1u);
+  XCTAssertNil(returnedUID);
+  XCTAssertEqualObjects(returnedError, transportError);
 }
 
 - (void)testResponseWithMalformedDataReturnsAnError {
@@ -129,10 +136,17 @@
                                            anonUserID:@"uid_anonymous"
                                            completion:[OCMArg invokeBlockWithArgs:response, [NSNull null], nil]]));
 
+  __block NSUInteger callbacks = 0;
+  __block NSString *returnedUID;
+  __block NSError *returnedError;
   [self.service identify:@"login" anonUserID:@"uid_anonymous" completion:^(NSString *result, NSError *error) {
-    XCTAssertNil(result);
-    XCTAssertNotNil(error);
+    callbacks++;
+    returnedUID = result;
+    returnedError = error;
   }];
+  XCTAssertEqual(callbacks, 1u);
+  XCTAssertNil(returnedUID);
+  XCTAssertNotNil(returnedError);
 }
 
 - (void)testFailureIdentity_emptyID {
