@@ -35,6 +35,11 @@ static NSString * const kLaunchResult = @"qonversion.launch.result";
 static NSString * const kLaunchResultTimeStamp = @"qonversion.launch.result.timestamp";
 static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.suite";
 
+typedef struct {
+  NSUInteger accountGeneration;
+  NSUInteger restoreAttempt;
+} QNRestoredTransactionContext;
+
 @interface QNProductCenterManager() <QNStoreKitServiceDelegate>
 
 @property (nonatomic, strong) id<QONDeferredPurchasesListener> deferredPurchasesListener;
@@ -48,6 +53,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 @property (nonatomic, strong) QONFallbackObject *fallbackData;
 
 @property (nonatomic, copy) NSArray<SKPaymentTransaction *> *restoredTransactions;
+@property (nonatomic, strong) NSMapTable<SKPaymentTransaction *, NSValue *> *restoredTransactionContexts;
 
 @property (nonatomic, strong) NSMutableDictionary<NSString *, QONPurchaseResultCompletionHandler> *purchasingBlocks;
 @property (nonatomic, strong) NSMutableArray<QNRestoreCompletionHandler> *restorePurchasesBlocks;
@@ -71,8 +77,8 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 @property (nonatomic, assign) NSUInteger launchesInProgress;
 @property (nonatomic, assign) BOOL productsLoading;
 @property (nonatomic, assign) BOOL restoreInProgress;
-@property (atomic, assign) BOOL storeKitRestoreInProgress;
-@property (atomic, assign) NSUInteger historicalRestoreAttempt;
+@property (nonatomic, assign) BOOL storeKitRestoreInProgress;
+@property (nonatomic, assign) NSUInteger historicalRestoreAttempt;
 @property (nonatomic, assign) NSUInteger historicalRestoreGeneration;
 @property (nonatomic, assign) BOOL receiptRestoreInProgress;
 @property (nonatomic, assign) BOOL receiptRestoreLaunchInProgress;
@@ -106,6 +112,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     
     _userInfoService = userInfoService;
     _identityManager = identityManager;
+    _restoredTransactionContexts = [[NSMapTable alloc] initWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
+                                                             valueOptions:NSPointerFunctionsStrongMemory
+                                                                 capacity:0];
     
     _apiClient = [QNAPIClient shared];
     _storeKitService = [[QNStoreKitService alloc] initWithDelegate:self];
@@ -1292,8 +1301,21 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
 // MARK: - QNStoreKitServiceDelegate
 
+- (QNRestoredTransactionContext)currentRestoredTransactionContext {
+  if (self.storeKitRestoreInProgress) {
+    return (QNRestoredTransactionContext){self.historicalRestoreGeneration, self.historicalRestoreAttempt};
+  }
+  return (QNRestoredTransactionContext){self.accountGeneration, 0};
+}
+
 - (void)handleRestoredTransactions:(NSArray<SKPaymentTransaction *> *)transactions {
   @synchronized (self) {
+    // Product lookup may deliver these same objects after StoreKit's restore has ended.
+    QNRestoredTransactionContext context = [self currentRestoredTransactionContext];
+    NSValue *storedContext = [NSValue valueWithBytes:&context objCType:@encode(QNRestoredTransactionContext)];
+    for (SKPaymentTransaction *transaction in transactions) {
+      [self.restoredTransactionContexts setObject:storedContext forKey:transaction];
+    }
     if (self.awaitingRestoreResult && [self isRestoringCurrentAccount]) {
       self.restoredTransactions = [transactions copy];
     }
@@ -1386,15 +1408,21 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 }
 
 - (void)syncRestoredTransaction:(SKPaymentTransaction *)transaction product:(SKProduct *)product {
-  NSUInteger generation = self.accountGeneration;
-  NSUInteger attempt = self.storeKitRestoreInProgress ? self.historicalRestoreAttempt : 0;
+  QNRestoredTransactionContext context;
+  @synchronized (self) {
+    context = [self currentRestoredTransactionContext];
+    [[self.restoredTransactionContexts objectForKey:transaction] getValue:&context size:sizeof(context)];
+    if (context.accountGeneration != self.accountGeneration) {
+      return;
+    }
+  }
   __weak QNProductCenterManager *weakSelf = self;
   [self.storeKitService receipt:^(NSString *receipt) {
     // Receipt callbacks can run synchronously under StoreKit's lock.
     dispatch_async(dispatch_get_main_queue(), ^{
       QNProductCenterManager *manager = weakSelf;
       @synchronized (manager) {
-        if (generation != manager.accountGeneration) {
+        if (context.accountGeneration != manager.accountGeneration) {
           return;
         }
         QONPurchaseOptions *options = [manager actualPurchaseOptions][product.productIdentifier];
@@ -1416,7 +1444,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
             }
             QONLaunchResult *result = [QNMapper fillLaunchResult:mapped.data];
             @synchronized (manager) {
-              if (generation != manager.accountGeneration) {
+              if (context.accountGeneration != manager.accountGeneration) {
                 return;
               }
               manager.user = [QNMapper fillUser:mapped.data];
@@ -1424,7 +1452,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
               manager.launchError = nil;
               [manager storeLaunchResultIfNeeded:result];
             }
-            [manager finishEarlyHistoricalRestore:result.entitlements generation:generation attempt:attempt];
+            [manager finishEarlyHistoricalRestore:result.entitlements generation:context.accountGeneration attempt:context.restoreAttempt];
           });
         }];
       }

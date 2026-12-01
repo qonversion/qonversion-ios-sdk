@@ -612,6 +612,30 @@
   [store stopMocking];
 }
 
+- (void)testOlderStoreKitTransactionWithDelayedProductLookupStartsNoRequestAfterLogout {
+  id store = OCMClassMock([QNStoreKitService class]);
+  _manager.storeKitService = store;
+  [_manager setApiClient:_mockClient];
+  id product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"restored-product");
+  id transaction = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStateRestored);
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  OCMReject([_mockClient purchaseRequestWith:product transaction:transaction receipt:OCMOCK_ANY purchaseOptions:OCMOCK_ANY requestTrigger:QONRequestTriggerSyncHistoricalData completion:OCMOCK_ANY]);
+
+  [_manager restoreTransactions:nil];
+  [self waitForIdentityCallbacks];
+  [_manager logout];
+  [_manager handleRestoredTransactions:@[transaction]];
+  [_manager handleRestoreCompletedTransactionsFinished];
+
+  // StoreKit can deliver the product lookup after its restore has terminated.
+  [_manager handlePurchasedTransaction:transaction forProduct:product];
+  [self waitForIdentityCallbacks];
+  OCMVerifyAll(_mockClient);
+  [store stopMocking];
+}
+
 - (void)testStoreKitRestoreStaysBusyUntilTerminalCallbackDespiteEarlySuccess {
   id store = OCMClassMock([QNStoreKitService class]);
   _manager.storeKitService = store;
