@@ -110,6 +110,31 @@
   OCMVerify([self.mockApiClient createIdentityForUserID:userID anonUserID:anonUserID completion:OCMOCK_ANY]);
 }
 
+- (void)testResponseWithUidDoesNotOverrideTransportError {
+  NSError *transportError = [NSError errorWithDomain:@"test.transport" code:503 userInfo:nil];
+  NSDictionary *response = @{@"data": @{@"anon_id": @"uid_anonymous"}};
+  OCMStub(([self.mockApiClient createIdentityForUserID:@"login"
+                                           anonUserID:@"uid_anonymous"
+                                           completion:[OCMArg invokeBlockWithArgs:response, transportError, nil]]));
+
+  [self.service identify:@"login" anonUserID:@"uid_anonymous" completion:^(NSString *result, NSError *error) {
+    XCTAssertNil(result);
+    XCTAssertEqualObjects(error, transportError);
+  }];
+}
+
+- (void)testResponseWithMalformedDataReturnsAnError {
+  NSDictionary *response = @{@"data": [NSNull null]};
+  OCMStub(([self.mockApiClient createIdentityForUserID:@"login"
+                                           anonUserID:@"uid_anonymous"
+                                           completion:[OCMArg invokeBlockWithArgs:response, [NSNull null], nil]]));
+
+  [self.service identify:@"login" anonUserID:@"uid_anonymous" completion:^(NSString *result, NSError *error) {
+    XCTAssertNil(result);
+    XCTAssertNotNil(error);
+  }];
+}
+
 - (void)testFailureIdentity_emptyID {
   // given
   NSString *userID = @"random_user_id";

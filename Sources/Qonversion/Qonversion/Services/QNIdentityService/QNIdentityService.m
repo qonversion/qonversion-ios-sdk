@@ -14,12 +14,17 @@
 
 - (void)identify:(NSString *)userID anonUserID:(NSString *)anonUserID completion:(QNIdentityServiceCompletionHandler)completion {
   [self.apiClient createIdentityForUserID:userID anonUserID:anonUserID completion:^(NSDictionary * _Nullable dict, NSError * _Nullable error) {
-    NSString *identityID = dict[@"data"][@"anon_id"];
-    if (identityID.length > 0) {
+    if (error) {
+      completion(nil, error);
+      return;
+    }
+
+    id data = dict[@"data"];
+    id identityID = [data isKindOfClass:NSDictionary.class] ? data[@"anon_id"] : nil;
+    if ([identityID isKindOfClass:NSString.class] && [identityID length] > 0) {
       completion(identityID, nil);
     } else {
-      NSError *resultError = error ?: [QONErrors errorWithQONErrorCode:QONErrorCodeInternalError];
-      completion(nil, resultError);
+      completion(nil, [QONErrors errorWithQONErrorCode:QONErrorCodeInternalError]);
     }
   }];
 }

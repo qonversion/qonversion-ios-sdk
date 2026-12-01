@@ -258,7 +258,8 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   self.unhandledLogoutAvailable = NO;
   
   NSString *currentIdentityId = [self.userInfoService obtainCustomIdentityUserID];
-  if ([currentIdentityId isEqualToString:identityId]) {
+  // An older SDK could cache the external ID while still on the installation UID.
+  if ([currentIdentityId isEqualToString:identityId] && [self.userInfoService hasSwitchedFromOriginalUser]) {
     if (completion) {
       [self userInfo:completion];
     }
@@ -336,10 +337,10 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
 - (void)logout {
   self.pendingIdentityUserID = nil;
+  [self.userInfoService storeCustomIdentityUserID:nil];
   BOOL isLogoutNeeded = [self.identityManager logoutIfNeeded];
   
   if (isLogoutNeeded) {
-    [self.userInfoService storeCustomIdentityUserID:nil];
     self.unhandledLogoutAvailable = YES;
     [self.remoteConfigManager userHasBeenChanged];
     NSString *userID = [self.userInfoService obtainUserID];

@@ -42,6 +42,12 @@
   [self.localStorage setString:userID forKey:kKeyQUserDefaultsUserID];
 }
 
+- (BOOL)hasSwitchedFromOriginalUser {
+  NSString *originalUserID = [self.localStorage loadStringForKey:kKeyQUserDefaultsOriginalUserID];
+  NSString *currentUserID = [self.localStorage loadStringForKey:kKeyQUserDefaultsUserID];
+  return originalUserID.length > 0 && currentUserID.length > 0 && ![originalUserID isEqualToString:currentUserID];
+}
+
 - (BOOL)logoutIfNeeded {
   NSString *originalUserID = [self.localStorage loadStringForKey:kKeyQUserDefaultsOriginalUserID];
   NSString *defaultUserID = [self.localStorage loadStringForKey:kKeyQUserDefaultsUserID];

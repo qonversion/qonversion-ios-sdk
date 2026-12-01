@@ -57,6 +57,27 @@
   XCTAssertTrue([resultUserID isEqualToString:randomUUID]);
 }
 
+- (void)testOriginalUserIsNotAnIdentitySwitch {
+  OCMStub([self.mockLocalStorage loadStringForKey:[self originalUserIDKey]]).andReturn(@"installation_uid");
+  OCMStub([self.mockLocalStorage loadStringForKey:[self storedUserIDKey]]).andReturn(@"installation_uid");
+
+  XCTAssertFalse([self.service hasSwitchedFromOriginalUser]);
+}
+
+- (void)testDistinctCurrentUserIsAnIdentitySwitch {
+  OCMStub([self.mockLocalStorage loadStringForKey:[self originalUserIDKey]]).andReturn(@"installation_uid");
+  OCMStub([self.mockLocalStorage loadStringForKey:[self storedUserIDKey]]).andReturn(@"linked_uid");
+
+  XCTAssertTrue([self.service hasSwitchedFromOriginalUser]);
+}
+
+- (void)testMissingOriginalUserDoesNotProveAnIdentitySwitch {
+  OCMStub([self.mockLocalStorage loadStringForKey:[self originalUserIDKey]]).andReturn(nil);
+  OCMStub([self.mockLocalStorage loadStringForKey:[self storedUserIDKey]]).andReturn(@"linked_uid");
+
+  XCTAssertFalse([self.service hasSwitchedFromOriginalUser]);
+}
+
 - (void)testDeleteUser {
   // given
   NSString *storedUserIDKey = [self storedUserIDKey];

@@ -84,6 +84,39 @@
   [super tearDown];
 }
 
+- (void)testCachedExternalIDOnOriginalUserRetriesIdentify {
+  NSString *identityId = @"login";
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(identityId);
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  _manager.launchingFinished = YES;
+
+  [_manager identify:identityId completion:nil];
+
+  OCMVerify([_mockIdentityManager identify:identityId completion:OCMOCK_ANY]);
+}
+
+- (void)testCachedExternalIDOnSwitchedUserSkipsNetwork {
+  NSString *identityId = @"login";
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(identityId);
+  OCMStub([_mockUserInfoService hasSwitchedFromOriginalUser]).andReturn(YES);
+  _manager.launchingFinished = YES;
+  OCMReject([_mockIdentityManager identify:OCMOCK_ANY completion:OCMOCK_ANY]);
+
+  [_manager identify:identityId completion:nil];
+
+  OCMVerifyAll(_mockIdentityManager);
+}
+
+- (void)testLogoutClearsCachedExternalIDEvenWhenUserIDDoesNotChange {
+  OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(NO);
+  OCMReject([_mockRemoteConfigManager userHasBeenChanged]);
+
+  [_manager logout];
+
+  OCMVerify([_mockUserInfoService storeCustomIdentityUserID:nil]);
+  OCMVerifyAll(_mockRemoteConfigManager);
+}
+
 - (void)testProcessIdentity_SameUid_InvalidatesRemoteConfigsCache {
   // Given - the backend resolves the identity to the CURRENT uid
   NSString *identityId = @"login@example.com";
