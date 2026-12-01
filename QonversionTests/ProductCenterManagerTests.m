@@ -49,6 +49,7 @@
 - (void)setUp {
   _mockClient = OCMClassMock([QNAPIClient class]);
   id mockUserInfoService = OCMClassMock([QNUserInfoService class]);
+  OCMStub([mockUserInfoService obtainUserID]).andReturn(@"qonversion_user_id");
   id mockIdentityManager = OCMClassMock([QNIdentityManager class]);
   id mockLocalStorage = OCMProtocolMock(@protocol(QNLocalStorage));
   id mockFallbackService = OCMClassMock([QONFallbackService class]);

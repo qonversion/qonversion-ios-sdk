@@ -514,6 +514,32 @@
   XCTAssertEqual(singleCalls, 1);
 }
 
+- (void)testConfigQueuedWhenUserBecomesStableReplaysImmediately {
+  __block NSUInteger stabilityChecks = 0;
+  OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
+    BOOL stable = ++stabilityChecks > 1;
+    [invocation setReturnValue:&stable];
+  });
+  OCMStub([self.mockUserPropertiesManager forceSendProperties:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained dispatch_block_t block;
+      [invocation getArgument:&block atIndex:2];
+      if (block) {
+        block();
+      }
+    });
+  QONRemoteConfig *networkConfig = OCMClassMock([QONRemoteConfig class]);
+  OCMStub(([self.mockService loadRemoteConfig:@"paywall"
+                                  completion:[OCMArg invokeBlockWithArgs:networkConfig, [NSNull null], nil]]));
+  __block NSUInteger callbacks = 0;
+  [self.manager obtainRemoteConfigWithContextKey:@"paywall" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertEqual(config, networkConfig);
+    XCTAssertNil(error);
+    callbacks++;
+  }];
+  XCTAssertEqual(callbacks, 1u);
+}
+
 - (void)testTargetingChangeCancelsAQueuedConfig {
   OCMStub([self.mockProductCenterManager isUserStable]).andReturn(NO);
   XCTestExpectation *cancelled = [self expectationWithDescription:@"Queued config was cancelled"];
