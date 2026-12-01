@@ -683,16 +683,19 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
   __weak QNProductCenterManager *weakSelf = self;
   [self.storeKitService receipt:^(NSString *receipt) {
-    QNProductCenterManager *manager = weakSelf;
-    @synchronized (manager) {
-      if (generation == manager.accountGeneration) {
-        [manager launchWithTrigger:QONRequestTriggerRestore completion:^(QONLaunchResult *result, NSError *error) {
-          [weakSelf finishReceiptRestore:result error:error generation:generation];
-        }];
-        return;
+    // StoreKit can invoke receipt callbacks synchronously under its own lock.
+    dispatch_async(dispatch_get_main_queue(), ^{
+      QNProductCenterManager *manager = weakSelf;
+      @synchronized (manager) {
+        if (generation == manager.accountGeneration) {
+          [manager launchWithTrigger:QONRequestTriggerRestore completion:^(QONLaunchResult *result, NSError *error) {
+            [weakSelf finishReceiptRestore:result error:error generation:generation];
+          }];
+          return;
+        }
       }
-    }
-    [manager finishReceiptRestore:nil error:[manager identityCancellationError] generation:generation];
+      [manager finishReceiptRestore:nil error:[manager identityCancellationError] generation:generation];
+    });
   }];
 }
 
