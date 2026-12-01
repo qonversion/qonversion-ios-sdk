@@ -406,6 +406,54 @@
   [store stopMocking];
 }
 
+- (void)testIdentityRefreshCompletesProductsWaitingOnAnObsoleteLaunch {
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  [_manager setApiClient:_mockClient];
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  __block NSArray *loadedProducts = @[];
+  OCMStub([store getLoadedProducts]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSArray *value = loadedProducts;
+    [invocation setReturnValue:&value];
+  });
+  __block QNIdentityCompletionHandler identityReply;
+  OCMStub([_mockIdentityManager identify:@"login" completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNIdentityCompletionHandler block;
+    [invocation getArgument:&block atIndex:3];
+    identityReply = [block copy];
+  });
+  __block QNAPIClientDictCompletionHandler refreshReply;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerIdentify completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler block;
+    [invocation getArgument:&block atIndex:3];
+    refreshReply = [block copy];
+  });
+
+  [_manager identify:@"login" completion:nil];
+  [_manager launchWithTrigger:QONRequestTriggerInit completion:nil];
+  __block NSUInteger callbacks = 0;
+  [_manager products:^(NSDictionary *products, NSError *error) {
+    XCTAssertNil(error);
+    callbacks++;
+  }];
+  XCTAssertEqual(callbacks, 0u);
+  loadedProducts = @[@"loaded"];
+  XCTAssertNotNil(identityReply);
+  if (identityReply) {
+    identityReply(@"linked_uid", nil);
+  }
+  [self waitForIdentityCallbacks];
+  XCTAssertNotNil(refreshReply);
+  XCTAssertEqual(callbacks, 0u);
+  if (refreshReply) {
+    refreshReply(@{@"success": @YES, @"data": @{@"uid": @"linked_uid"}}, nil);
+  }
+  [self waitForIdentityCallbacks];
+  XCTAssertEqual(callbacks, 1u);
+  [store stopMocking];
+}
+
 - (void)testHistoricalRestoreReplyCannotSwitchTheUidAfterLogout {
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];

@@ -278,12 +278,18 @@ typedef void (^QNIdentityLaunchCompletionHandler)(QONLaunchResult *result, NSErr
 
     [weakSelf executeUserBlocks];
     
-    NSArray *storeProducts = [weakSelf.storeKitService getLoadedProducts];
-    if (!weakSelf.productsLoading && storeProducts.count == 0) {
-      [weakSelf loadProducts];
+    @synchronized (manager) {
+      if (generation == manager.identityGeneration && !manager.productsLoading) {
+        NSArray *storeProducts = [manager.storeKitService getLoadedProducts];
+        if (storeProducts.count == 0) {
+          [manager loadProducts];
+        } else if (manager.launchingFinished) {
+          [manager executeProductsBlocks];
+        }
+      }
     }
 
-    [weakSelf handlePendingRequests:error];
+    [manager handlePendingRequests:error];
     
     if (completion) {
       QONLaunchCompletionHandler deliver = ^(QONLaunchResult *value, NSError *resultError) {
