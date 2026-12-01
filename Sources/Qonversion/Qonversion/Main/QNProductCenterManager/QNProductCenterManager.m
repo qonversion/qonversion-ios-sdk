@@ -35,30 +35,6 @@ static NSString * const kLaunchResult = @"qonversion.launch.result";
 static NSString * const kLaunchResultTimeStamp = @"qonversion.launch.result.timestamp";
 static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.suite";
 
-static BOOL QNHasUserID(id value) {
-  return [value isKindOfClass:NSString.class] && [value length] > 0;
-}
-
-typedef struct {
-  NSUInteger accountGeneration;
-  NSUInteger restoreAttempt;
-  BOOL isHistoricalRestore;
-} QNRestoredTransactionContext;
-
-typedef struct {
-  NSUInteger accountGeneration;
-  NSUInteger identityGeneration;
-} QNLaunchContext;
-
-typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSError *error, QNLaunchContext context);
-
-@interface QNPendingPurchase : NSObject
-@property (nonatomic, assign) NSUInteger accountGeneration;
-@property (nonatomic, copy) QONPurchaseResultCompletionHandler completion;
-@end
-@implementation QNPendingPurchase
-@end
-
 @interface QNProductCenterManager() <QNStoreKitServiceDelegate>
 
 @property (nonatomic, strong) id<QONDeferredPurchasesListener> deferredPurchasesListener;
@@ -72,10 +48,8 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, strong) QONFallbackObject *fallbackData;
 
 @property (nonatomic, copy) NSArray<SKPaymentTransaction *> *restoredTransactions;
-@property (nonatomic, strong) NSMapTable<SKPaymentTransaction *, NSValue *> *restoredTransactionContexts;
 
-@property (nonatomic, strong) NSMutableDictionary<NSString *, QNPendingPurchase *> *pendingPurchases;
-@property (nonatomic, strong) NSMutableSet<NSString *> *obsoletePurchaseTransactions;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, QONPurchaseResultCompletionHandler> *purchasingBlocks;
 @property (nonatomic, strong) NSMutableArray<QNRestoreCompletionHandler> *restorePurchasesBlocks;
 @property (nonatomic, strong) NSMutableArray<QNRestoreCompletionHandler> *receiptRestoreBlocks;
 @property (nonatomic, strong) NSMutableArray<QONEntitlementsCompletionHandler> *entitlementsBlocks;
@@ -97,23 +71,15 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, assign) NSUInteger launchesInProgress;
 @property (nonatomic, assign) BOOL productsLoading;
 @property (nonatomic, assign) BOOL restoreInProgress;
-@property (nonatomic, assign) BOOL storeKitRestoreInProgress;
-@property (nonatomic, assign) NSUInteger historicalRestoreAttempt;
-@property (nonatomic, assign) NSUInteger historicalRestoreGeneration;
 @property (nonatomic, assign) BOOL receiptRestoreInProgress;
-@property (nonatomic, assign) BOOL receiptRestoreLaunchInProgress;
-@property (nonatomic, assign) NSUInteger receiptRestoreGeneration;
 @property (nonatomic, assign) BOOL awaitingRestoreResult;
 @property (nonatomic, assign) BOOL identityInProgress;
 @property (nonatomic, assign) BOOL identityLaunchInProgress;
-@property (atomic, assign) NSUInteger identityGeneration;
-@property (atomic, assign) NSUInteger accountGeneration;
+@property (nonatomic, assign) NSUInteger identityGeneration;
 @property (nonatomic, assign) BOOL unhandledLogoutAvailable;
 @property (nonatomic, copy) NSString *activeIdentityUserID;
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QONUserInfoCompletionHandler> *> *pendingIdentityBlocks;
-
-- (void)launchTrackingAccount:(QONRequestTrigger)requestTrigger completion:(QNAccountLaunchCompletionHandler)completion;
 
 @end
 
@@ -134,9 +100,6 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     
     _userInfoService = userInfoService;
     _identityManager = identityManager;
-    _restoredTransactionContexts = [[NSMapTable alloc] initWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
-                                                             valueOptions:NSPointerFunctionsStrongMemory
-                                                                 capacity:0];
     
     _apiClient = [QNAPIClient shared];
     _storeKitService = [[QNStoreKitService alloc] initWithDelegate:self];
@@ -145,8 +108,7 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     [self transferCachedPermissionsIfNeeded];
     _productsEntitlementsRelation = [_persistentStorage loadObjectForKey:kKeyQUserDefaultsProductsPermissionsRelation];
     
-    _pendingPurchases = [NSMutableDictionary new];
-    _obsoletePurchaseTransactions = [NSMutableSet new];
+    _purchasingBlocks = [NSMutableDictionary new];
     _restorePurchasesBlocks = [NSMutableArray new];
     _receiptRestoreBlocks = [NSMutableArray new];
     _entitlementsBlocks = [NSMutableArray new];
@@ -269,29 +231,18 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (void)launchWithTrigger:(QONRequestTrigger)requestTrigger completion:(nullable QONLaunchCompletionHandler)completion {
+  NSUInteger generation = self.identityGeneration;
   __weak QNProductCenterManager *weakSelf = self;
 
-  [self launchTrackingAccount:requestTrigger completion:^(QONLaunchResult *result, NSError *error, QNLaunchContext context) {
+  [self launch:requestTrigger completion:^(QONLaunchResult *result, NSError *error) {
     QNProductCenterManager *manager = weakSelf;
-    BOOL obsolete;
     @synchronized (manager) {
-      obsolete = context.accountGeneration != manager.accountGeneration;
-      if (!obsolete) {
-        [manager storeLaunchResultIfNeeded:result];
-        manager.launchResult = result;
-        manager.launchError = error;
+      if (requestTrigger == QONRequestTriggerIdentify && generation != manager.identityGeneration) {
+        return;
       }
-    }
-
-    if (obsolete) {
-      if (requestTrigger != QONRequestTriggerIdentify || context.identityGeneration == manager.identityGeneration) {
-        QONLaunchResult *cancelledResult = [QONLaunchResult new];
-        NSError *cancellation = [manager identityCancellationError];
-        run_block_on_main(completion, cancelledResult, cancellation);
-        [manager executeUserBlocks];
-        [manager handlePendingRequests:nil];
-      }
-      return;
+      [manager storeLaunchResultIfNeeded:result];
+      manager.launchResult = result;
+      manager.launchError = error;
     }
 
     [weakSelf executeUserBlocks];
@@ -304,14 +255,7 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     [weakSelf handlePendingRequests:error];
     
     if (completion) {
-      QONLaunchCompletionHandler guardedCompletion = ^(QONLaunchResult *value, NSError *error) {
-        if (context.accountGeneration == manager.accountGeneration) {
-          completion(value, error);
-        } else if (requestTrigger != QONRequestTriggerIdentify || context.identityGeneration == manager.identityGeneration) {
-          completion([QONLaunchResult new], [manager identityCancellationError]);
-        }
-      };
-      run_block_on_main(guardedCompletion, result, error);
+      run_block_on_main(completion, result, error)
     }
     
     if (error) {
@@ -322,7 +266,7 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 
 - (void)identify:(NSString *)identityId completion:(nullable QONUserInfoCompletionHandler)completion {
   NSArray<QONUserInfoCompletionHandler> *cachedCompletions;
-  QNLaunchContext cachedContext;
+  NSUInteger cachedGeneration;
   QONUser *cachedUser = nil;
   NSError *cachedError = nil;
   @synchronized (self) {
@@ -335,27 +279,25 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
         [self deliverIdentityCompletions:superseded user:nil error:[self identityCancellationError]];
       });
     }
-
     NSString *currentIdentityId = [self.userInfoService obtainCustomIdentityUserID];
     // An older SDK could cache the external ID on the installation UID.
-    BOOL canUseCachedIdentity = self.launchingFinished && ![self isRestoringCurrentAccount] && !self.identityInProgress && !self.launchError &&
+    BOOL canUseCachedIdentity = self.launchingFinished && !self.restoreInProgress && !self.identityInProgress && !self.launchError &&
       [currentIdentityId isEqualToString:identityId] && [self.userInfoService hasSwitchedFromOriginalUser];
     [self addIdentityCompletion:identityId completion:completion];
     if (canUseCachedIdentity) {
       cachedCompletions = [self takeIdentityCompletions:identityId];
-      cachedContext = (QNLaunchContext){self.accountGeneration, self.identityGeneration};
+      cachedGeneration = self.identityGeneration;
       if (cachedCompletions.count > 0) {
         [self actualizeUserInfo];
         cachedUser = self.user;
         cachedError = self.launchError;
       }
     } else {
-
       self.pendingIdentityUserID = identityId;
       if ([self.activeIdentityUserID isEqualToString:identityId]) {
         return;
       }
-      if (!self.launchingFinished || [self isRestoringCurrentAccount] || self.identityInProgress) {
+      if (!self.launchingFinished || self.restoreInProgress || self.identityInProgress) {
         return;
       }
 
@@ -391,7 +333,7 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 
   if (cachedCompletions.count > 0) {
     dispatch_async(dispatch_get_main_queue(), ^{
-      [self deliverIdentityCompletions:cachedCompletions context:cachedContext user:cachedUser error:cachedError];
+      [self deliverIdentityCompletions:cachedCompletions generation:cachedGeneration user:cachedUser error:cachedError];
     });
   }
 }
@@ -403,33 +345,28 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     // The transport can complete synchronously, including on rate-limit failures.
     dispatch_async(dispatch_get_main_queue(), ^{
       QNProductCenterManager *manager = weakSelf;
+      NSUInteger acceptedGeneration = generation;
       if (!error) {
         @synchronized (manager) {
           if (generation != manager.identityGeneration) {
             return;
           }
           NSString *currentUserID = [manager.userInfoService obtainUserID];
+          NSString *currentIdentityID = [manager.userInfoService obtainCustomIdentityUserID];
+          BOOL changesUID = ![currentUserID isEqualToString:result];
+          if (changesUID || ![currentIdentityID isEqualToString:identityId]) {
+            acceptedGeneration = ++manager.identityGeneration;
+          }
           // Store both values under the same lock used by logout.
           [manager.userInfoService storeIdentity:result];
           [manager.userInfoService storeCustomIdentityUserID:identityId];
 
-          if (![currentUserID isEqualToString:result]) {
-            NSArray<QNRestoreCompletionHandler> *cancelledRestores = [manager cancelRestoresForAccountChange];
-            [manager cancelPendingPurchaseCallbacks];
-            if (cancelledRestores.count > 0) {
-              dispatch_async(dispatch_get_main_queue(), ^{
-                NSError *cancellation = [manager identityCancellationError];
-                for (QNRestoreCompletionHandler completion in cancelledRestores) {
-                  completion(@{}, cancellation);
-                }
-              });
-            }
-            manager.accountGeneration++;
+          if (changesUID) {
             [[QNAPIClient shared] setUserID:result];
-            [manager.remoteConfigManager userHasBeenIdentified];
+            [manager.remoteConfigManager userHasBeenChanged];
             [manager resetActualPermissionsCache];
             [manager launchWithTrigger:QONRequestTriggerIdentify completion:^(QONLaunchResult *result, NSError *error) {
-              [weakSelf finishIdentity:identityId generation:generation error:error];
+              [weakSelf finishIdentity:identityId generation:acceptedGeneration error:error];
             }];
             return;
           }
@@ -437,7 +374,7 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           [manager.remoteConfigManager invalidateRemoteConfigsCache];
         }
       }
-      [manager finishIdentity:identityId generation:generation error:error];
+      [manager finishIdentity:identityId generation:acceptedGeneration error:error];
     });
   }];
 }
@@ -447,12 +384,10 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   NSArray<QONEntitlementsCompletionHandler> *entitlementCompletions = nil;
   QONUser *user = nil;
   BOOL anotherIdentityIsPending;
-  NSUInteger accountGeneration;
   @synchronized (self) {
     if (generation != self.identityGeneration) {
       return;
     }
-    accountGeneration = self.accountGeneration;
     self.identityInProgress = NO;
     self.activeIdentityUserID = nil;
     anotherIdentityIsPending = self.pendingIdentityUserID && ![self.pendingIdentityUserID isEqualToString:identityId];
@@ -470,45 +405,24 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   }
 
   if (error && !anotherIdentityIsPending) {
-    if (accountGeneration == self.accountGeneration) {
-      [self.remoteConfigManager userChangingRequestFailedWithError:error];
-    }
-    [self fireEntitlementsBlocks:entitlementCompletions result:@{} error:error generation:accountGeneration];
+    [self.remoteConfigManager userChangingRequestFailedWithError:error];
+    [self fireEntitlementsBlocks:entitlementCompletions result:@{} error:error];
   }
   [self handlePendingRequests:anotherIdentityIsPending ? nil : error];
 
-  QNLaunchContext context = (QNLaunchContext){accountGeneration, generation};
-  [self deliverIdentityCompletions:completions context:context user:user error:error];
+  [self deliverIdentityCompletions:completions generation:generation user:user error:error];
 }
 
 - (void)logout {
   NSArray<NSArray<QONUserInfoCompletionHandler> *> *pendingCompletions;
-  NSArray<QNRestoreCompletionHandler> *cancelledRestores;
-  NSArray<QONUserInfoCompletionHandler> *cancelledUserRequests;
-  NSArray<QONEntitlementsCompletionHandler> *cancelledEntitlementRequests;
-  BOOL interruptedRestore;
   BOOL interruptedIdentity;
-  BOOL interruptedLaunch;
+  BOOL canFinishUserInfo;
   @synchronized (self) {
-    interruptedRestore = [self isRestoringCurrentAccount] || self.receiptRestoreInProgress;
-    cancelledRestores = [self cancelRestoresForAccountChange];
-    [self cancelPendingPurchaseCallbacks];
-    cancelledUserRequests = [self.userInfoBlocks copy];
-    cancelledEntitlementRequests = [self.entitlementsBlocks copy];
-    [self.userInfoBlocks removeAllObjects];
-    [self.entitlementsBlocks removeAllObjects];
     self.identityGeneration++;
-    self.accountGeneration++;
     interruptedIdentity = self.identityInProgress;
-    interruptedLaunch = self.identityLaunchInProgress;
-    self.identityInProgress = NO;
-    self.activeIdentityUserID = nil;
     self.pendingIdentityUserID = nil;
-    if (interruptedLaunch) {
-      self.identityLaunchInProgress = NO;
-      self.launchesInProgress--;
-      self.launchingFinished = self.launchesInProgress == 0;
-    }
+    [self resetActiveIdentity];
+    canFinishUserInfo = interruptedIdentity && self.launchingFinished;
     pendingCompletions = self.pendingIdentityBlocks.allValues;
     [self.pendingIdentityBlocks removeAllObjects];
 
@@ -521,30 +435,32 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       [[QNAPIClient shared] setUserID:userID];
       [self resetActualPermissionsCache];
     } else if (hadIdentity) {
-      // The targeting account changed even though the underlying UID stayed the same.
+      // Identity-targeted configurations may change even when the UID does not.
       [self.remoteConfigManager userHasBeenChanged];
     }
   }
 
-  NSError *cancellation = [self identityCancellationError];
-  for (QONUserInfoCompletionHandler completion in cancelledUserRequests) {
-    run_block_on_main(completion, nil, cancellation);
+  if (canFinishUserInfo) {
+    [self executeUserBlocks];
   }
-  for (QONEntitlementsCompletionHandler completion in cancelledEntitlementRequests) {
-    run_block_on_main(completion, @{}, cancellation);
-  }
-  if (interruptedIdentity || interruptedRestore) {
+  if (interruptedIdentity) {
     [self handlePendingRequests:nil];
   }
-  if (cancelledRestores.count > 0) {
-    for (QNRestoreCompletionHandler completion in cancelledRestores) {
-      run_block_on_main(completion, @{}, cancellation);
-    }
-  }
   if (pendingCompletions.count > 0) {
+    NSError *cancellation = [self identityCancellationError];
     for (NSArray<QONUserInfoCompletionHandler> *blocks in pendingCompletions) {
       [self deliverIdentityCompletions:blocks user:nil error:cancellation];
     }
+  }
+}
+
+- (void)resetActiveIdentity {
+  self.identityInProgress = NO;
+  self.activeIdentityUserID = nil;
+  if (self.identityLaunchInProgress) {
+    self.identityLaunchInProgress = NO;
+    self.launchesInProgress--;
+    self.launchingFinished = self.launchesInProgress == 0;
   }
 }
 
@@ -572,18 +488,16 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 - (void)userInfo:(QONUserInfoCompletionHandler)completion {
   QONUser *user;
   NSError *error;
-  NSUInteger generation;
   @synchronized (self) {
-    if (!self.launchingFinished || self.receiptRestoreLaunchInProgress) {
+    if (!self.launchingFinished) {
       [self.userInfoBlocks addObject:completion];
       return;
     }
     [self actualizeUserInfo];
     user = self.user;
     error = self.launchError;
-    generation = self.accountGeneration;
   }
-  [self deliverUserInfoCompletion:completion user:user error:error generation:generation];
+  run_block_on_main(completion, user, error);
 }
 
 - (void)presentCodeRedemptionSheet {
@@ -664,10 +578,6 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
                          completion:(nonnull QONPurchaseResultCompletionHandler)completion {
   __block __weak QNProductCenterManager *weakSelf = self;
   [self launchWithTrigger:QONRequestTriggerPurchase completion:^(QONLaunchResult * _Nonnull result, NSError * _Nullable error) {
-    if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
-      [weakSelf handlePurchaseError:error completion:completion];
-      return;
-    }
     NSDictionary<NSString *, QONProduct *> *products = [weakSelf getActualProducts];
     if (error && products.count == 0) {
       [weakSelf handlePurchaseError:error completion:completion];
@@ -698,11 +608,7 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 - (void)prepareDelayedPurchase:(QONProduct *)product 
                        options:(QONPurchaseOptions *)options 
                     completion:(nonnull QONPurchaseResultCompletionHandler)completion {
-  NSUInteger generation = self.accountGeneration;
   QONProductsCompletionHandler productsCompletion = ^(NSDictionary<NSString *, QONProduct *> *result, NSError  *_Nullable error) {
-    if (generation != self.accountGeneration) {
-      error = [self identityCancellationError];
-    }
     if (error) {
       [self handlePurchaseError:error completion:completion];
       return;
@@ -718,58 +624,23 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
                 options:(QONPurchaseOptions *)options 
              completion:(nonnull QONPurchaseResultCompletionHandler)completion {
   
-  NSError *error;
-  NSString *productID = product.storeID;
-  @synchronized (self) {
-    if (productID.length > 0 && self.pendingPurchases[productID]) {
-      error = [self purchaseBusyError];
-    } else {
-      NSString *identityId = [self.userInfoService obtainCustomIdentityUserID];
-      if (productID.length > 0) {
-        [self reservePurchase:productID completion:completion];
-        if ([_storeKitService purchase:productID options:options identityId:identityId]) {
-          [self updatePurchaseOptions:options storeProductId:productID];
-          return;
-        }
-        [self.pendingPurchases removeObjectForKey:productID];
-      }
-      QONVERSION_LOG(@"❌ Store product with id: %@ not found", product.storeID);
-      error = [QONErrors errorWithQONErrorCode:QONErrorCodeProductNotFound];
-    }
+  if (self.purchasingBlocks[product.storeID]) {
+    QONVERSION_LOG(@"Purchasing in process");
+    return;
   }
-  dispatch_async(dispatch_get_main_queue(), ^{
-    [self handlePurchaseError:error completion:completion];
-  });
-}
-
-- (void)reservePurchase:(NSString *)productID completion:(QONPurchaseResultCompletionHandler)completion {
-  QNPendingPurchase *pending = [QNPendingPurchase new];
-  pending.accountGeneration = self.accountGeneration;
-  pending.completion = completion;
-  self.pendingPurchases[productID] = pending;
-}
-
-- (NSError *)purchaseBusyError {
-  return [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorResourceUnavailable
-                         userInfo:@{NSLocalizedDescriptionKey: @"A purchase for this product is still finishing."}];
-}
-
-- (void)cancelPendingPurchaseCallbacks {
-  NSMutableArray<QONPurchaseResultCompletionHandler> *cancelled = [NSMutableArray new];
-  for (QNPendingPurchase *pending in self.pendingPurchases.allValues) {
-    if (pending.completion) {
-      [cancelled addObject:pending.completion];
-      pending.completion = nil;
-    }
+  
+  NSString *identityId = [self.userInfoService obtainCustomIdentityUserID];
+  if (product && [_storeKitService purchase:product.storeID options:options identityId:identityId]) {
+    [self updatePurchaseOptions:options storeProductId:product.storeID];
+    
+    self.purchasingBlocks[product.storeID] = completion;
+    
+    return;
   }
-  if (cancelled.count > 0) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-      QONPurchaseResult *result = [QONPurchaseResult errorWithError:[self identityCancellationError]];
-      for (QONPurchaseResultCompletionHandler completion in cancelled) {
-        completion(result);
-      }
-    });
-  }
+  
+  QONVERSION_LOG(@"❌ Store product with id: %@ not found", product.storeID);
+  NSError *error = [QONErrors errorWithQONErrorCode:QONErrorCodeProductNotFound];
+  [self handlePurchaseError:error completion:completion];
 }
 
 - (void)handlePurchaseError:(NSError *)error 
@@ -780,175 +651,55 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 
 
 - (void)restoreReceipt:(QNRestoreCompletionHandler)completion {
-  NSUInteger generation;
-  NSArray<QNRestoreCompletionHandler> *superseded = nil;
-  @synchronized (self) {
-    generation = self.accountGeneration;
-    if (self.receiptRestoreInProgress && generation != self.receiptRestoreGeneration) {
-      superseded = [self.receiptRestoreBlocks copy];
-      [self.receiptRestoreBlocks removeAllObjects];
-      self.receiptRestoreInProgress = NO;
-      self.receiptRestoreLaunchInProgress = NO;
-    }
-    if (completion) {
-      [self.receiptRestoreBlocks addObject:completion];
-    }
-    if (self.receiptRestoreInProgress) {
-      return;
-    }
-    self.receiptRestoreInProgress = YES;
-    self.receiptRestoreGeneration = generation;
+  if (completion) {
+    [self.receiptRestoreBlocks addObject:completion];
   }
+  
+  if (self.receiptRestoreInProgress) {
+    return;
+  }
+  
+  self.receiptRestoreInProgress = YES;
+  
+  __block __weak QNProductCenterManager *weakSelf = self;
+  [self.storeKitService receipt:^(NSString * _Nonnull receipt) {
+    [weakSelf launchWithTrigger:QONRequestTriggerRestore completion:^(QONLaunchResult * _Nonnull result, NSError * _Nullable error) {
+      if (!error) {
+        [weakSelf handleUserSwitchIfNeededWithResult:result];
+      }
 
-  for (QNRestoreCompletionHandler block in superseded) {
-    run_block_on_main(block, @{}, [self identityCancellationError]);
-  }
-  __weak QNProductCenterManager *weakSelf = self;
-  [self.storeKitService receipt:^(NSString *receipt) {
-    // StoreKit can invoke receipt callbacks synchronously under its own lock.
-    dispatch_async(dispatch_get_main_queue(), ^{
-      QNProductCenterManager *manager = weakSelf;
-      @synchronized (manager) {
-        if (manager.receiptRestoreInProgress && generation == manager.receiptRestoreGeneration &&
-            generation == manager.accountGeneration) {
-          manager.receiptRestoreLaunchInProgress = YES;
-          [manager launchTrackingAccount:QONRequestTriggerRestore completion:^(QONLaunchResult *result, NSError *error, QNLaunchContext context) {
-            [weakSelf finishReceiptRestore:result error:error generation:context.accountGeneration];
-          }];
-          return;
+      @synchronized (weakSelf) {
+        weakSelf.receiptRestoreInProgress = NO;
+        NSArray<QONEntitlementsCompletionHandler> *completions = [self.receiptRestoreBlocks copy];
+        [weakSelf.receiptRestoreBlocks removeAllObjects];
+        
+        for (QONEntitlementsCompletionHandler block in completions) {
+          run_block_on_main(block, result.entitlements, error);
         }
       }
-      [manager finishReceiptRestore:nil error:[manager identityCancellationError] generation:generation];
-    });
+    }];
   }];
 }
 
-- (void)finishReceiptRestore:(QONLaunchResult *)result error:(NSError *)error generation:(NSUInteger)generation {
-  NSArray<QNRestoreCompletionHandler> *completions = nil;
-  NSDictionary *entitlements = @{};
-  NSError *launchError = nil;
-  NSUInteger completedGeneration = generation;
-  BOOL accepted = NO;
-  @synchronized (self) {
-    if (self.receiptRestoreInProgress && generation == self.receiptRestoreGeneration) {
-      completions = [self takeReceiptRestoreCompletions];
-      accepted = generation == self.accountGeneration;
-      if (accepted) {
-        if (!error) {
-          [self handleUserSwitchIfNeededWithResult:result];
-        }
-        if (!error || (QNHasUserID(result.uid) && [result.uid isEqualToString:[self.userInfoService obtainUserID]])) {
-          [self storeLaunchResultIfNeeded:result];
-          self.launchResult = result;
-          entitlements = result.entitlements ?: @{};
-        }
-        self.launchError = error;
-        launchError = error;
-      }
-      completedGeneration = self.accountGeneration;
-    }
-  }
-
-  [self executeUserBlocks];
-  if (accepted && !self.productsLoading && [self.storeKitService getLoadedProducts].count == 0) {
-    [self loadProducts];
-  }
-  [self handlePendingRequests:launchError];
-  for (QNRestoreCompletionHandler block in completions) {
-    if (accepted && completedGeneration == self.accountGeneration) {
-      run_block_on_main(block, entitlements, error);
-    } else {
-      run_block_on_main(block, @{}, [self identityCancellationError]);
-    }
-  }
-}
-
-- (NSArray<QNRestoreCompletionHandler> *)takeReceiptRestoreCompletions {
-  self.receiptRestoreInProgress = NO;
-  self.receiptRestoreLaunchInProgress = NO;
-  NSArray<QNRestoreCompletionHandler> *completions = [self.receiptRestoreBlocks copy];
-  [self.receiptRestoreBlocks removeAllObjects];
-  return completions;
-}
-
-- (NSArray<QNRestoreCompletionHandler> *)cancelRestoresForAccountChange {
-  NSArray<QNRestoreCompletionHandler> *historical;
-  if (self.storeKitRestoreInProgress) {
-    historical = [self.restorePurchasesBlocks copy];
-    [self.restorePurchasesBlocks removeAllObjects];
-    self.restoredTransactions = nil;
-  } else {
-    historical = [self takeHistoricalRestoreCompletions];
-  }
-  return [historical arrayByAddingObjectsFromArray:[self takeReceiptRestoreCompletions]];
-}
-
-- (BOOL)isRestoringCurrentAccount {
-  @synchronized (self) {
-    return self.restoreInProgress && self.historicalRestoreGeneration == self.accountGeneration;
-  }
-}
-
 - (void)restoreTransactions:(QNRestoreCompletionHandler)completion {
-  @synchronized (self) {
-    if ([self isRestoringCurrentAccount]) {
-      if (completion) {
-        [self.restorePurchasesBlocks addObject:completion];
-      }
-      return;
-    }
-    if (!self.restoreInProgress && !self.storeKitRestoreInProgress) {
-      if (completion) {
-        [self.restorePurchasesBlocks addObject:completion];
-      }
-      self.awaitingRestoreResult = YES;
-      self.restoreInProgress = YES;
-      self.storeKitRestoreInProgress = YES;
-      self.historicalRestoreAttempt++;
-      NSUInteger attempt = self.historicalRestoreAttempt;
-      self.historicalRestoreGeneration = self.accountGeneration;
-      self.restoredTransactions = nil;
-
-      // StoreKit restore uses one global delegate without a per-request token.
-      dispatch_async(dispatch_get_main_queue(), ^{
-        NSArray<QNRestoreCompletionHandler> *cancelled;
-        NSUInteger generation;
-        @synchronized (self) {
-          if (!self.storeKitRestoreInProgress || attempt != self.historicalRestoreAttempt) {
-            return;
-          }
-          if ([self isRestoringCurrentAccount]) {
-            cancelled = nil;
-          } else {
-            self.storeKitRestoreInProgress = NO;
-            cancelled = [self takeHistoricalRestoreCompletions];
-          }
-          generation = self.accountGeneration;
-        }
-        if (!cancelled) {
-          [self.storeKitService restore];
-        } else {
-          [self deliverHistoricalRestoreCompletions:cancelled entitlements:@{} error:nil generation:generation];
-        }
-      });
-      return;
-    }
+  if (completion != nil) {
+    [self.restorePurchasesBlocks addObject:completion];
   }
 
-  NSError *busy = [NSError errorWithDomain:NSURLErrorDomain
-                                     code:NSURLErrorResourceUnavailable
-                                 userInfo:@{NSLocalizedDescriptionKey: @"A previous StoreKit restore is still finishing. Try again after it completes."}];
-  run_block_on_main(completion, @{}, busy);
+  if (self.restoreInProgress) {
+    return;
+  }
+
+  self.awaitingRestoreResult = YES;
+  self.restoreInProgress = YES;
+
+  [self.storeKitService restore];
 }
 
 - (void)actualizeEntitlements:(QONEntitlementsCompletionHandler)completion {
   __block __weak QNProductCenterManager *weakSelf = self;
 
   [self launchWithTrigger:QONRequestTriggerActualizePermissions completion:^(QONLaunchResult * _Nonnull result, NSError * _Nullable error) {
-      if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
-        run_block_on_main(completion, @{}, error);
-        return;
-      }
       weakSelf.unhandledLogoutAvailable = NO;
       NSDictionary<NSString *, QONEntitlement *> *entitlements = result.entitlements;
       NSError *resultError = error;
@@ -991,43 +742,31 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   }
 }
 
-- (void)fireEntitlementsBlocks:(NSArray<QONEntitlementsCompletionHandler> *)blocks
-                        result:(NSDictionary<NSString *, QONEntitlement *> *)entitlements
-                         error:(NSError *)error
-                    generation:(NSUInteger)generation {
+- (void)fireEntitlementsBlocks:(NSArray<QONEntitlementsCompletionHandler> *)blocks result:(NSDictionary<NSString *, QONEntitlement *> *)entitlements error:(NSError *)error {
   for (QONEntitlementsCompletionHandler block in blocks) {
-    QONEntitlementsCompletionHandler checkedCompletion = ^(NSDictionary *result, NSError *resultError) {
-      if (generation == self.accountGeneration) {
-        block(result, resultError);
-      } else {
-        block(@{}, [self identityCancellationError]);
-      }
-    };
-    run_block_on_main(checkedCompletion, entitlements, error);
+    run_block_on_main(block, entitlements, error);
   }
 }
 
 - (void)executeEntitlementsBlocksWithError:(NSError *)error {
   NSArray<QONEntitlementsCompletionHandler> *blocks;
   NSDictionary<NSString *, QONEntitlement *> *cachedEntitlements;
-  NSUInteger generation;
   @synchronized (self) {
-    if (!self.launchingFinished || self.receiptRestoreLaunchInProgress || [self isRestoringCurrentAccount] || self.identityInProgress || self.entitlementsBlocks.count == 0) {
+    if (self.entitlementsBlocks.count == 0) {
       return;
     }
     blocks = [self.entitlementsBlocks copy];
     [self.entitlementsBlocks removeAllObjects];
-    generation = self.accountGeneration;
     cachedEntitlements = @{};
     if (error && self.pendingIdentityUserID.length == 0) {
       cachedEntitlements = [self getActualEntitlementsForDefaultState:NO] ?: @{};
     }
   }
   if (error) {
-    [self fireEntitlementsBlocks:blocks result:cachedEntitlements error:error generation:generation];
+    [self fireEntitlementsBlocks:blocks result:cachedEntitlements error:error];
   } else {
     [self prepareEntitlementsResultWithCompletion:^(NSDictionary<NSString *,QONEntitlement *> *result, NSError *resultError) {
-      [self fireEntitlementsBlocks:blocks result:result ?: @{} error:resultError generation:generation];
+      [self fireEntitlementsBlocks:blocks result:result ?: @{} error:resultError];
     }];
   }
 }
@@ -1036,9 +775,8 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   NSArray<QONUserInfoCompletionHandler> *blocks;
   QONUser *user;
   NSError *error;
-  NSUInteger generation;
   @synchronized (self) {
-    if (!self.launchingFinished || self.receiptRestoreLaunchInProgress || self.userInfoBlocks.count == 0) {
+    if (!self.launchingFinished || self.userInfoBlocks.count == 0) {
       return;
     }
     blocks = [self.userInfoBlocks copy];
@@ -1046,28 +784,10 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     [self actualizeUserInfo];
     user = self.user;
     error = self.launchError;
-    generation = self.accountGeneration;
   }
   for (QONUserInfoCompletionHandler block in blocks) {
-    [self deliverUserInfoCompletion:block user:user error:error generation:generation];
+    run_block_on_main(block, user, error);
   }
-}
-
-- (void)deliverUserInfoCompletion:(QONUserInfoCompletionHandler)completion
-                             user:(QONUser *)user
-                            error:(NSError *)error
-                       generation:(NSUInteger)generation {
-  if (!completion) {
-    return;
-  }
-  QONUserInfoCompletionHandler checkedCompletion = ^(QONUser *result, NSError *resultError) {
-    if (generation == self.accountGeneration) {
-      completion(result, resultError);
-    } else {
-      completion(nil, [self identityCancellationError]);
-    }
-  };
-  run_block_on_main(checkedCompletion, user, error);
 }
 
 - (void)executeOfferingsBlocks {
@@ -1209,8 +929,8 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       return;
     }
     
-    [self retryLaunchFlowWithTrigger:QONRequestTriggerProducts completion:^(NSError *error) {
-      [self executeProductsBlocksWithError:error];
+    [self retryLaunchFlowWithTrigger:QONRequestTriggerProducts completion:^{
+      [self executeProductsBlocks];
     }];
   }
 }
@@ -1255,20 +975,20 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   }];
 }
 
-- (void)retryLaunchFlowWithTrigger:(QONRequestTrigger)requestTrigger completion:(void(^)(NSError *error))completion {
+- (void)retryLaunchFlowWithTrigger:(QONRequestTrigger)requestTrigger completion:(void(^)(void))completion {
   if (self.launchError) {
     __block __weak QNProductCenterManager *weakSelf = self;
     [self launchWithTrigger:requestTrigger completion:^(QONLaunchResult * _Nonnull result, NSError * _Nullable error) {
-      if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
-        completion(error);
-      } else if (!weakSelf.productsLoading) {
-        completion(nil);
+      if (weakSelf.productsLoading) {
+        return;
+      } else {
+        completion();
       }
     }];
   } else {
     NSArray *storeProducts = [self.storeKitService getLoadedProducts];
     if (storeProducts.count > 0) {
-      completion(nil);
+      completion();
       return;
     } else {
       [self loadProducts];
@@ -1309,36 +1029,23 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 
 - (void)launch:(QONRequestTrigger)requestTrigger
     completion:(void (^)(QONLaunchResult * _Nullable result, NSError * _Nullable error))completion {
-  QNAccountLaunchCompletionHandler trackedCompletion = nil;
-  if (completion) {
-    trackedCompletion = ^(QONLaunchResult *result, NSError *error, QNLaunchContext context) {
-      completion(result, error);
-    };
-  }
-  [self launchTrackingAccount:requestTrigger completion:trackedCompletion];
-}
-
-- (void)launchTrackingAccount:(QONRequestTrigger)requestTrigger completion:(QNAccountLaunchCompletionHandler)completion {
   BOOL identityLaunch = requestTrigger == QONRequestTriggerIdentify;
-  BOOL restoreLaunch = requestTrigger == QONRequestTriggerRestore || requestTrigger == QONRequestTriggerSyncHistoricalData;
-  QNLaunchContext context;
+  NSUInteger generation;
   @synchronized (self) {
     self.launchingFinished = NO;
     self.launchesInProgress++;
     if (identityLaunch) {
       self.identityLaunchInProgress = YES;
     }
-    context = (QNLaunchContext){self.accountGeneration, self.identityGeneration};
+    generation = self.identityGeneration;
   }
 
   __weak QNProductCenterManager *weakSelf = self;
   [self.apiClient launchRequest:requestTrigger completion:^(NSDictionary *dict, NSError *error) {
     dispatch_block_t handleResponse = ^{
       QNProductCenterManager *manager = weakSelf;
-      BOOL obsolete;
       @synchronized (manager) {
-        obsolete = context.accountGeneration != manager.accountGeneration;
-        if (identityLaunch && context.identityGeneration != manager.identityGeneration) {
+        if (identityLaunch && generation != manager.identityGeneration) {
           return;
         }
         manager.launchesInProgress--;
@@ -1352,10 +1059,6 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       if (!completion) {
         return;
       }
-      if (obsolete) {
-        completion([QONLaunchResult new], [manager identityCancellationError], context);
-        return;
-      }
 
       if (error) {
         // A valid error envelope can also carry entitlements from another store.
@@ -1366,39 +1069,28 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
             launchResult = [QNMapper fillLaunchResult:mappedResult.data];
           }
         }
-        completion(launchResult, error, context);
+        completion(launchResult, error);
         return;
       }
 
       QNMapperObject *result = [QNMapper mapperObjectFrom:dict];
       if (result.error) {
-        completion([[QONLaunchResult alloc] init], result.error, context);
+        completion([[QONLaunchResult alloc] init], result.error);
         return;
-      }
-      if (restoreLaunch) {
-        id uid = [result.data isKindOfClass:NSDictionary.class] ? result.data[@"uid"] : nil;
-        if (!QNHasUserID(uid)) {
-          NSError *invalid = [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
-          completion([QONLaunchResult new], invalid, context);
-          return;
-        }
       }
 
       @synchronized (manager) {
-        obsolete = context.accountGeneration != manager.accountGeneration;
-        if (!obsolete) {
-          manager.user = [QNMapper fillUser:result.data];
-          manager.productsEntitlementsRelation = [QNMapper mapProductsEntitlementsRelation:result.data];
-          [manager.persistentStorage storeObject:manager.productsEntitlementsRelation forKey:kKeyQUserDefaultsProductsPermissionsRelation];
+        // A successful identify launch must not update state for a logged-out user.
+        if (identityLaunch && generation != manager.identityGeneration) {
+          return;
         }
+        manager.user = [QNMapper fillUser:result.data];
+        manager.productsEntitlementsRelation = [QNMapper mapProductsEntitlementsRelation:result.data];
+        [manager.persistentStorage storeObject:manager.productsEntitlementsRelation forKey:kKeyQUserDefaultsProductsPermissionsRelation];
       }
 
-      if (obsolete) {
-        completion([QONLaunchResult new], [manager identityCancellationError], context);
-        return;
-      }
       QONLaunchResult *launchResult = [QNMapper fillLaunchResult:result.data];
-      completion(launchResult, nil, context);
+      completion(launchResult, nil);
 
       static dispatch_once_t onceToken;
       dispatch_once(&onceToken, ^{
@@ -1406,8 +1098,8 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       });
     };
 
-    // Identity and restore may start a launch under the account state lock.
-    if (identityLaunch || restoreLaunch) {
+    // Identity can start a launch while holding the state lock. Deliver its result outside that lock.
+    if (identityLaunch) {
       dispatch_async(dispatch_get_main_queue(), handleResponse);
     } else {
       handleResponse();
@@ -1416,29 +1108,26 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (void)handleFailedTransaction:(SKPaymentTransaction *)transaction forProduct:(SKProduct *)product error:(NSError *)error {
-  NSString *productID = product.productIdentifier;
-  QONPurchaseResultCompletionHandler completion;
-  BOOL pending = error.code == QONErrorCodePurchasePending;
-  @synchronized (self) {
-    QNPendingPurchase *purchase = self.pendingPurchases[productID];
-    completion = purchase.completion;
-    purchase.completion = nil;
-    if (!pending) {
-      [self.pendingPurchases removeObjectForKey:productID];
+  QONPurchaseResultCompletionHandler _purchasingBlock = _purchasingBlocks[product.productIdentifier];
+  
+  BOOL isUserCanceled = error.code == QONErrorCodePurchaseCanceled;
+  BOOL isPending = error.code == QONErrorCodePurchasePending;
+
+  if (_purchasingBlock) {
+    QONPurchaseResult *purchaseResult;
+    if (isUserCanceled) {
+      purchaseResult = [QONPurchaseResult userCanceled];
+    } else if (isPending) {
+      purchaseResult = [QONPurchaseResult pending];
+    } else {
+      purchaseResult = [QONPurchaseResult errorWithError:error];
     }
+    run_block_on_main(_purchasingBlock, purchaseResult);
   }
-  if (!completion) {
-    return;
+  
+  @synchronized (self) {
+    [_purchasingBlocks removeObjectForKey:product.productIdentifier];
   }
-  QONPurchaseResult *result;
-  if (error.code == QONErrorCodePurchaseCanceled) {
-    result = [QONPurchaseResult userCanceled];
-  } else if (pending) {
-    result = [QONPurchaseResult pending];
-  } else {
-    result = [QONPurchaseResult errorWithError:error];
-  }
-  run_block_on_main(completion, result);
 }
 
 - (void)handlePurchases:(NSArray<QONStoreKit2PurchaseModel *> *)purchasesInfo completion:(QONDefaultCompletionHandler)completion {
@@ -1468,25 +1157,8 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 
 // MARK: - QNStoreKitServiceDelegate
 
-- (QNRestoredTransactionContext)currentRestoredTransactionContext {
-  if (self.storeKitRestoreInProgress) {
-    return (QNRestoredTransactionContext){self.historicalRestoreGeneration, self.historicalRestoreAttempt, YES};
-  }
-  return (QNRestoredTransactionContext){self.accountGeneration, self.historicalRestoreAttempt, NO};
-}
-
 - (void)handleRestoredTransactions:(NSArray<SKPaymentTransaction *> *)transactions {
-  @synchronized (self) {
-    // Product lookup may deliver these same objects after StoreKit's restore has ended.
-    QNRestoredTransactionContext context = [self currentRestoredTransactionContext];
-    NSValue *storedContext = [NSValue valueWithBytes:&context objCType:@encode(QNRestoredTransactionContext)];
-    for (SKPaymentTransaction *transaction in transactions) {
-      [self.restoredTransactionContexts setObject:storedContext forKey:transaction];
-    }
-    if (self.awaitingRestoreResult && [self isRestoringCurrentAccount]) {
-      self.restoredTransactions = [transactions copy];
-    }
-  }
+  self.restoredTransactions = [transactions copy];
 }
 
 - (void)handleExcessTransactions:(NSArray<SKPaymentTransaction *> *)transactions {
@@ -1498,316 +1170,154 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (void)handlePurchasedTransaction:(SKPaymentTransaction *)transaction forProduct:(SKProduct *)product {
-  if (transaction.transactionState == SKPaymentTransactionStateRestored) {
-    [self syncRestoredTransaction:transaction product:product];
-    return;
-  }
+  __block __weak QNProductCenterManager *weakSelf = self;
+  
+  [self.storeKitService receipt:^(NSString * receipt) {
+    NSDictionary *allPurchaseOptions = [weakSelf actualPurchaseOptions];
+    QONPurchaseOptions *purchaseOptions = allPurchaseOptions[product.productIdentifier];
 
-  NSUInteger generation;
-  NSString *productID = product.productIdentifier;
-  QNPendingPurchase *purchase;
-  @synchronized (self) {
-    if (transaction.transactionIdentifier && [self.obsoletePurchaseTransactions containsObject:transaction.transactionIdentifier]) {
-      return;
+    QONRequestTrigger requestTrigger = QONRequestTriggerPurchase;
+    if (transaction.transactionState == SKPaymentTransactionStateRestored) {
+      requestTrigger = QONRequestTriggerSyncHistoricalData;
     }
-    purchase = self.pendingPurchases[productID];
-    generation = purchase ? purchase.accountGeneration : self.accountGeneration;
-    if (generation != self.accountGeneration) {
-      [self discardObsoletePurchase:transaction productID:productID purchase:purchase];
-      return;
-    }
-  }
 
-  __weak QNProductCenterManager *weakSelf = self;
-  [self.storeKitService receipt:^(NSString *receipt) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-      QNProductCenterManager *manager = weakSelf;
-      @synchronized (manager) {
-        if (generation != manager.accountGeneration) {
-          [manager discardObsoletePurchase:transaction productID:productID purchase:purchase];
-          return;
-        }
-        QONPurchaseOptions *options = [manager actualPurchaseOptions][productID];
-        __block NSURLRequest *request = [manager.apiClient purchaseRequestWith:product
-                                                                  transaction:transaction
-                                                                      receipt:receipt
-                                                              purchaseOptions:options
-                                                               requestTrigger:QONRequestTriggerPurchase
-                                                                   completion:^(NSDictionary *dict, NSError *error) {
-          dispatch_async(dispatch_get_main_queue(), ^{
-            QNProductCenterManager *manager = weakSelf;
-            QONPurchaseResult *result;
-            QONPurchaseResultCompletionHandler completion = nil;
-            @synchronized (manager) {
-              if (generation != manager.accountGeneration) {
-                // This request was already sent for its original SDK user.
-                [manager updateRetryForRequest:request transaction:transaction error:error];
-                if (!error && manager.launchMode == QONLaunchModeSubscriptionManagement &&
-                    ![QNMapper mapperObjectFrom:dict].error) {
-                  [manager.storeKitService finishTransaction:transaction];
-                }
-                [manager discardObsoletePurchase:transaction productID:productID purchase:purchase];
-                return;
-              }
-              if (manager.pendingPurchases[productID] == purchase) {
-                completion = purchase.completion;
-                [manager.pendingPurchases removeObjectForKey:productID];
-                [manager removePurchaseOptionsForStoreProductId:productID];
-              }
-              [manager updateRetryForRequest:request transaction:transaction error:error];
-              result = [manager applyPurchaseResponse:dict error:error transaction:transaction product:product];
-            }
-
-            if (completion) {
-              completion(generation == manager.accountGeneration ? result :
-                         [QONPurchaseResult errorWithError:[manager identityCancellationError]]);
-            } else if (result.isSuccessful && generation == manager.accountGeneration) {
-              QONPurchaseResult *deferredResult = [QONPurchaseResult successWithEntitlements:result.entitlements transaction:transaction];
-              [manager.deferredPurchasesListener deferredPurchaseCompleted:deferredResult];
-            }
-          });
-        }];
+    __block NSURLRequest *request = [weakSelf.apiClient purchaseRequestWith:product transaction:transaction receipt:receipt purchaseOptions:purchaseOptions requestTrigger:requestTrigger completion:^(NSDictionary * _Nullable dict, NSError * _Nullable error) {
+      QONPurchaseResultCompletionHandler _purchasingBlock = weakSelf.purchasingBlocks[product.productIdentifier];
+      @synchronized (weakSelf) {
+        [weakSelf.purchasingBlocks removeObjectForKey:product.productIdentifier];
       }
-    });
-  }];
-}
-
-- (void)discardObsoletePurchase:(SKPaymentTransaction *)transaction productID:(NSString *)productID purchase:(QNPendingPurchase *)purchase {
-  // An unfinished transaction can be observed again before a deliberate restore.
-  NSString *transactionID = transaction.transactionIdentifier;
-  if (transactionID) {
-    [self.obsoletePurchaseTransactions addObject:transactionID];
-  }
-  if (purchase && self.pendingPurchases[productID] == purchase) {
-    [self.pendingPurchases removeObjectForKey:productID];
-    [self removePurchaseOptionsForStoreProductId:productID];
-  }
-}
-
-- (QONPurchaseResult *)applyPurchaseResponse:(NSDictionary *)response
-                                       error:(NSError *)error
-                                 transaction:(SKPaymentTransaction *)transaction
-                                     product:(SKProduct *)product {
-  QNMapperObject *mapped = [QNMapper mapperObjectFrom:response];
-  NSError *resultError = error ?: mapped.error;
-  if (resultError) {
-    if ([self shouldCalculateEntitlementsForError:resultError]) {
-      NSDictionary *entitlements = [self calculateEntitlementsForTransactions:@[transaction] products:@[product]];
-      return [QONPurchaseResult successFromFallbackWithEntitlements:entitlements transaction:transaction];
-    }
-    return [QONPurchaseResult errorWithError:resultError];
-  }
-
-  if (self.launchMode == QONLaunchModeSubscriptionManagement) {
-    [self.storeKitService finishTransaction:transaction];
-  }
-  QONLaunchResult *launchResult = [QNMapper fillLaunchResult:mapped.data];
-  self.user = [QNMapper fillUser:mapped.data];
-  self.launchResult = launchResult;
-  self.launchError = nil;
-  [self storeLaunchResultIfNeeded:launchResult];
-  return [QONPurchaseResult successWithEntitlements:launchResult.entitlements transaction:transaction];
-}
-
-- (void)syncRestoredTransaction:(SKPaymentTransaction *)transaction product:(SKProduct *)product {
-  QNRestoredTransactionContext context;
-  @synchronized (self) {
-    context = [self currentRestoredTransactionContext];
-    [[self.restoredTransactionContexts objectForKey:transaction] getValue:&context size:sizeof(context)];
-    if (context.accountGeneration != self.accountGeneration) {
-      return;
-    }
-  }
-  __weak QNProductCenterManager *weakSelf = self;
-  [self.storeKitService receipt:^(NSString *receipt) {
-    // Receipt callbacks can run synchronously under StoreKit's lock.
-    dispatch_async(dispatch_get_main_queue(), ^{
-      QNProductCenterManager *manager = weakSelf;
-      @synchronized (manager) {
-        if (context.accountGeneration != manager.accountGeneration) {
-          return;
+      
+      [weakSelf removePurchaseOptionsForStoreProductId:product.productIdentifier];
+      
+      if (transaction.transactionIdentifier != nil) {
+        if (error && [QNUtils shouldPurchaseRequestBeRetried:error]) {
+          [weakSelf.apiClient storeRequestForRetry:request transactionId:transaction.transactionIdentifier];
+        } else {
+          [weakSelf.apiClient removeStoredRequestForTransactionId:transaction.transactionIdentifier];
         }
-        QONPurchaseOptions *options = [manager actualPurchaseOptions][product.productIdentifier];
-        __block NSURLRequest *request = [manager.apiClient purchaseRequestWith:product
-                                                                  transaction:transaction
-                                                                      receipt:receipt
-                                                              purchaseOptions:options
-                                                               requestTrigger:QONRequestTriggerSyncHistoricalData
-                                                                   completion:^(NSDictionary *dict, NSError *error) {
-          dispatch_async(dispatch_get_main_queue(), ^{
-            QNProductCenterManager *manager = weakSelf;
-            QONLaunchResult *result;
-            @synchronized (manager) {
-              if (context.accountGeneration != manager.accountGeneration) {
-                return;
-              }
-              [manager updateRetryForRequest:request transaction:transaction error:error];
-              if (options && [manager actualPurchaseOptions][product.productIdentifier] == options &&
-                  !manager.pendingPurchases[product.productIdentifier]) {
-                [manager removePurchaseOptionsForStoreProductId:product.productIdentifier];
-              }
-              QNMapperObject *mapped = [QNMapper mapperObjectFrom:dict];
-              if (error || mapped.error) {
-                return;
-              }
-              if (manager.launchMode == QONLaunchModeSubscriptionManagement) {
-                [manager.storeKitService finishTransaction:transaction];
-              }
-              if (context.restoreAttempt != manager.historicalRestoreAttempt) {
-                return;
-              }
-              id uid = [mapped.data isKindOfClass:NSDictionary.class] ? mapped.data[@"uid"] : nil;
-              if (!QNHasUserID(uid) || ![uid isEqualToString:[manager.userInfoService obtainUserID]]) {
-                // Only a restore launch may adopt a different UID and publish its entitlements.
-                return;
-              }
-              result = [QNMapper fillLaunchResult:mapped.data];
-              manager.user = [QNMapper fillUser:mapped.data];
-              manager.launchResult = result;
-              manager.launchError = nil;
-              [manager storeLaunchResultIfNeeded:result];
-            }
-            if (context.isHistoricalRestore) {
-              [manager finishEarlyHistoricalRestore:result.entitlements generation:context.accountGeneration attempt:context.restoreAttempt];
-            }
-          });
-        }];
       }
-    });
-  }];
-}
 
-- (void)updateRetryForRequest:(NSURLRequest *)request transaction:(SKPaymentTransaction *)transaction error:(NSError *)error {
-  NSString *transactionID = transaction.transactionIdentifier;
-  if (!transactionID) {
-    return;
-  }
-  if (error && [QNUtils shouldPurchaseRequestBeRetried:error]) {
-    [self.apiClient storeRequestForRetry:request transactionId:transactionID];
-  } else {
-    [self.apiClient removeStoredRequestForTransactionId:transactionID];
-  }
+      QNMapperObject *result = [QNMapper mapperObjectFrom:dict];
+      NSError *resultError = error ?: result.error;
+      
+      QONUser *user = [QNMapper fillUser:result.data];
+      weakSelf.user = user;
+      
+      if (weakSelf.launchMode == QONLaunchModeSubscriptionManagement && !resultError) {
+        [weakSelf.storeKitService finishTransaction:transaction];
+      }
+      
+      QONLaunchResult *launchResult = [QNMapper fillLaunchResult:result.data];
+      
+      if (!resultError) {
+        @synchronized (weakSelf) {
+          weakSelf.launchResult = launchResult;
+          weakSelf.launchError = nil;
+        }
+        
+        [weakSelf storeLaunchResultIfNeeded:launchResult];
+      }
+      
+      if (_purchasingBlock) {
+        QONPurchaseResult *purchaseResult;
+        if (resultError) {
+          if ([weakSelf shouldCalculateEntitlementsForError:resultError]) {
+            NSDictionary<NSString *, QONEntitlement *> *calculatedEntitlements = [weakSelf calculateEntitlementsForTransactions:@[transaction] products:@[product]];
+            purchaseResult = [QONPurchaseResult successFromFallbackWithEntitlements:calculatedEntitlements transaction:transaction];
+          } else {
+            purchaseResult = [QONPurchaseResult errorWithError:resultError];
+          }
+        } else {
+          purchaseResult = [QONPurchaseResult successWithEntitlements:launchResult.entitlements transaction:transaction];
+        }
+        run_block_on_main(_purchasingBlock, purchaseResult);
+      } else {
+        if (transaction.transactionState == SKPaymentTransactionStateRestored) {
+          // One successful restored purchase result from API is enough to assume that the receipt is successfully handled by the backend
+          if (!resultError) {
+            [weakSelf handleRestoreResult:launchResult.entitlements error:nil];
+          }
+        } else {
+          NSDictionary<NSString *, QONEntitlement *> *resultEntitlements = launchResult.entitlements;
+          BOOL shouldNotify = NO;
+          if (resultError) {
+            if ([weakSelf shouldCalculateEntitlementsForError:resultError]) {
+              resultEntitlements = [weakSelf calculateEntitlementsForTransactions:@[transaction] products:@[product]];
+              shouldNotify = YES;
+            }
+          } else {
+            shouldNotify = YES;
+          }
+          if (shouldNotify) {
+            // Single listener: adapter pattern handles legacy EntitlementsUpdateListener
+            QONPurchaseResult *deferredResult = [QONPurchaseResult successWithEntitlements:resultEntitlements transaction:transaction];
+            [weakSelf.deferredPurchasesListener deferredPurchaseCompleted:deferredResult];
+          }
+        }
+      }
+    }];
+  }];
 }
 
 - (BOOL)shouldCalculateEntitlementsForError:(NSError *)error {
   return (error.code >= kInternalServerErrorFirstCode && error.code <= kInternalServerErrorLastCode) || [QNUtils isConnectionError:error];
 }
 
-- (void)finishEarlyHistoricalRestore:(NSDictionary<NSString *, QONEntitlement *> *)entitlements
-                          generation:(NSUInteger)generation
-                             attempt:(NSUInteger)attempt {
-  NSArray<QNRestoreCompletionHandler> *completions;
-  @synchronized (self) {
-    if (!self.awaitingRestoreResult || attempt == 0 || attempt != self.historicalRestoreAttempt ||
-        generation != self.accountGeneration || ![self isRestoringCurrentAccount]) {
-      return;
-    }
-    // StoreKit still owns the untagged terminal callback after the API succeeds.
-    completions = [self takeHistoricalRestoreCompletions];
+- (void)handleRestoreResult:(NSDictionary<NSString *, QONEntitlement *> *)entitlements error:(NSError *)error {
+  if (!self.awaitingRestoreResult) {
+    return;
   }
-  [self deliverHistoricalRestoreCompletions:completions entitlements:entitlements error:nil generation:generation];
+  self.awaitingRestoreResult = NO;
+  
+  self.restoredTransactions = nil;
+  
+  [self executeRestoreBlocksWithResult:entitlements error:error];
 }
 
 - (void)handleRestoreCompletedTransactionsFinished {
-  NSArray<QNRestoreCompletionHandler> *obsolete;
-  NSUInteger currentGeneration;
-  @synchronized (self) {
-    self.storeKitRestoreInProgress = NO;
-    if (!self.awaitingRestoreResult) {
-      return;
-    }
-    self.awaitingRestoreResult = NO;
-
-    NSArray *restoredTransactions = [self.restoredTransactions copy];
-    self.restoredTransactions = nil;
-    NSUInteger generation = self.historicalRestoreGeneration;
-    NSUInteger attempt = self.historicalRestoreAttempt;
-    currentGeneration = self.accountGeneration;
-    if (generation == currentGeneration) {
-      __weak QNProductCenterManager *weakSelf = self;
-      [self launchTrackingAccount:QONRequestTriggerSyncHistoricalData completion:^(QONLaunchResult *result, NSError *error, QNLaunchContext context) {
-        [weakSelf finishHistoricalRestore:result error:error transactions:restoredTransactions generation:context.accountGeneration attempt:attempt];
-      }];
-      return;
-    }
-    obsolete = [self takeHistoricalRestoreCompletions];
+  if (!self.awaitingRestoreResult) {
+    return;
   }
+  self.awaitingRestoreResult = NO;
 
-  [self deliverHistoricalRestoreCompletions:obsolete entitlements:@{} error:nil generation:currentGeneration];
-}
+  NSArray *restoredTransactionsCopy = [self.restoredTransactions copy];
+  self.restoredTransactions = nil;
+  __block __weak QNProductCenterManager *weakSelf = self;
+  [self launch:QONRequestTriggerSyncHistoricalData completion:^(QONLaunchResult * _Nonnull result, NSError * _Nullable error) {
+    if (error) {
+      if ([weakSelf shouldCalculateEntitlementsForError:error]) {
+        NSArray<SKProduct *> *storeProducts = [weakSelf.storeKitService getLoadedProducts];
+        NSDictionary<NSString *, QONEntitlement *> *calculatedEntitlements = [weakSelf calculateEntitlementsForRestoredTransactions:restoredTransactionsCopy products:storeProducts];
 
-- (void)finishHistoricalRestore:(QONLaunchResult *)result
-                          error:(NSError *)error
-                   transactions:(NSArray<SKPaymentTransaction *> *)transactions
-                     generation:(NSUInteger)generation
-                        attempt:(NSUInteger)attempt {
-  NSDictionary<NSString *, QONEntitlement *> *entitlements = @{};
-  NSArray<QNRestoreCompletionHandler> *completions = nil;
-  NSUInteger completedGeneration;
-  @synchronized (self) {
-    completedGeneration = self.accountGeneration;
-    if (!self.restoreInProgress || attempt != self.historicalRestoreAttempt || generation != completedGeneration) {
-      error = nil;
-    } else {
-      completions = [self takeHistoricalRestoreCompletions];
-      if (error && [self shouldCalculateEntitlementsForError:error]) {
-        NSArray<SKProduct *> *products = [self.storeKitService getLoadedProducts];
-        entitlements = [self calculateEntitlementsForRestoredTransactions:transactions products:products];
-        error = nil;
-      } else if (!error && result) {
-        [self handleUserSwitchIfNeededWithResult:result];
-        [self storeLaunchResultIfNeeded:result];
-        self.launchResult = result;
-        self.launchError = nil;
-        entitlements = result.entitlements;
+        [weakSelf executeRestoreBlocksWithResult:calculatedEntitlements error:nil];
+      } else {
+        [weakSelf executeRestoreBlocksWithResult:@{} error:error];
       }
-      completedGeneration = self.accountGeneration;
+    } else if (result) {
+      [weakSelf handleUserSwitchIfNeededWithResult:result];
+      [weakSelf storeLaunchResultIfNeeded:result];
+      weakSelf.launchResult = result;
+      [weakSelf executeRestoreBlocksWithResult:result.entitlements error:error];
     }
-  }
-  [self deliverHistoricalRestoreCompletions:completions entitlements:entitlements error:error generation:completedGeneration];
-  [self executeUserBlocks];
+  }];
 }
 
 - (void)handleRestoreCompletedTransactionsFailed:(NSError *)error {
-  NSArray<QNRestoreCompletionHandler> *completions;
-  NSUInteger generation;
-  @synchronized (self) {
-    self.storeKitRestoreInProgress = NO;
-    if (!self.awaitingRestoreResult) {
-      return;
-    }
-    generation = self.accountGeneration;
-    error = generation == self.historicalRestoreGeneration ? error : nil;
-    completions = [self takeHistoricalRestoreCompletions];
-  }
-  [self deliverHistoricalRestoreCompletions:completions entitlements:@{} error:error generation:generation];
-}
-
-- (NSArray<QNRestoreCompletionHandler> *)takeHistoricalRestoreCompletions {
   self.awaitingRestoreResult = NO;
-  self.restoreInProgress = NO;
-  self.restoredTransactions = nil;
-  NSArray<QNRestoreCompletionHandler> *completions = [self.restorePurchasesBlocks copy];
-  [self.restorePurchasesBlocks removeAllObjects];
-  return completions;
+  [self executeRestoreBlocksWithResult:@{} error:error];
 }
 
-- (void)deliverHistoricalRestoreCompletions:(NSArray<QNRestoreCompletionHandler> *)completions
-                               entitlements:(NSDictionary<NSString *, QONEntitlement *> *)entitlements
-                                       error:(NSError *)error
-                                  generation:(NSUInteger)generation {
-  for (QNRestoreCompletionHandler completion in completions) {
-    QNRestoreCompletionHandler checkedCompletion = ^(NSDictionary *result, NSError *restoreError) {
-      if (generation == self.accountGeneration) {
-        completion(result, restoreError);
-      } else {
-        completion(@{}, [self identityCancellationError]);
-      }
-    };
-    run_block_on_main(checkedCompletion, entitlements, error);
+- (void)executeRestoreBlocksWithResult:(NSDictionary<NSString *, QONEntitlement *> *)entitlements error:(NSError *)error {
+  self.restoreInProgress = NO;
+
+  NSMutableArray <QONEntitlementsCompletionHandler> *_blocks = [self.restorePurchasesBlocks copy];
+  [self.restorePurchasesBlocks removeAllObjects];
+
+  for (QONEntitlementsCompletionHandler block in _blocks) {
+    run_block_on_main(block, entitlements, error);
   }
 
-  [self handlePendingRequests:generation == self.accountGeneration ? error : nil];
+  [self handlePendingRequests:error];
 }
 
 - (void)getPromotionalOfferForProduct:(QONProduct *)product
@@ -1888,27 +1398,15 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
         }
       };
       
-      QNProductCenterManager *manager = weakSelf;
-      @synchronized (manager) {
-        if (!manager.pendingPurchases[product.productIdentifier]) {
-          [manager reservePurchase:product.productIdentifier completion:resultCompletion];
-          [manager.storeKitService purchaseProduct:product];
-          return;
-        }
-      }
-      [manager handlePurchaseError:[manager purchaseBusyError] completion:resultCompletion];
+      weakSelf.purchasingBlocks[product.productIdentifier] = resultCompletion;
+      
+      [weakSelf.storeKitService purchaseProduct:product];
     }];
     
     return NO;
   }
   
-  @synchronized (self) {
-    if (self.pendingPurchases[product.productIdentifier]) {
-      return NO;
-    }
-    [self reservePurchase:product.productIdentifier completion:nil];
-    return YES;
-  }
+  return YES;
 }
 
 - (void)storeEntitlements:(NSDictionary<NSString *, QONEntitlement *> *)entitlements {
@@ -1946,54 +1444,36 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (void)handleUserSwitchIfNeededWithResult:(QONLaunchResult *)result {
-  if (!QNHasUserID(result.uid)) {
+  id resolvedUID = result.uid;
+  if (![resolvedUID isKindOfClass:NSString.class] || [resolvedUID length] == 0) {
     return;
   }
   NSArray<QONUserInfoCompletionHandler> *cancelled;
-  NSArray<QNRestoreCompletionHandler> *cancelledRestores;
   @synchronized (self) {
-    NSString *currentUserID = [self.userInfoService obtainUserID];
-    if ([currentUserID isEqualToString:result.uid]) {
+    if ([[self.userInfoService obtainUserID] isEqualToString:resolvedUID]) {
       return;
     }
     QONVERSION_LOG(@"🔄 Restore: user switch detected");
-    // The operation accepting this UID already detached its own completions.
-    cancelledRestores = [self cancelRestoresForAccountChange];
-    [self cancelPendingPurchaseCallbacks];
 
-    // Keep requests that have not started. An already-issued identity
-    // belongs to the old UID and cannot overwrite the restored account.
     self.identityGeneration++;
     NSString *activeID = self.activeIdentityUserID;
     cancelled = activeID ? [self takeIdentityCompletions:activeID] : nil;
     if ([self.pendingIdentityUserID isEqualToString:activeID]) {
       self.pendingIdentityUserID = nil;
     }
-    self.activeIdentityUserID = nil;
-    self.identityInProgress = NO;
-    if (self.identityLaunchInProgress) {
-      self.identityLaunchInProgress = NO;
-      self.launchesInProgress--;
-      self.launchingFinished = self.launchesInProgress == 0;
-    }
-
-    // A restore UID alone does not confirm the cached external ID's association.
+    [self resetActiveIdentity];
+    // Restore's UID alone does not establish that the previous external ID is linked.
     [self.userInfoService storeCustomIdentityUserID:nil];
-    [self.userInfoService storeIdentity:result.uid];
-    self.accountGeneration++;
-    [[QNAPIClient shared] setUserID:result.uid];
+    [self.userInfoService storeIdentity:resolvedUID];
+    [[QNAPIClient shared] setUserID:resolvedUID];
     [self.remoteConfigManager userHasBeenChanged];
     [self resetActualPermissionsCache];
   }
-  if (cancelled.count > 0 || cancelledRestores.count > 0) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-      NSError *error = [self identityCancellationError];
-      [self deliverIdentityCompletions:cancelled user:nil error:error];
-      for (QNRestoreCompletionHandler completion in cancelledRestores) {
-        completion(@{}, error);
-      }
-    });
-  }
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [self deliverIdentityCompletions:cancelled user:nil error:[self identityCancellationError]];
+    [self executeUserBlocks];
+    [self handlePendingRequests:nil];
+  });
 }
 
 // MARK: - Move to separate file
@@ -2145,7 +1625,7 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 - (void)handlePendingRequests:(NSError *)lastError {
   BOOL shouldHandleLogout;
   @synchronized (self) {
-    if (!self.launchingFinished || self.receiptRestoreLaunchInProgress || [self isRestoringCurrentAccount] || self.identityInProgress) {
+    if (!self.launchingFinished || self.restoreInProgress || self.identityInProgress) {
       return;
     }
     NSString *pendingID = self.pendingIdentityUserID;
@@ -2195,13 +1675,13 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (void)deliverIdentityCompletions:(NSArray<QONUserInfoCompletionHandler> *)completions
-                          context:(QNLaunchContext)context
+                       generation:(NSUInteger)generation
                              user:(QONUser *)user
                             error:(NSError *)error {
   for (QONUserInfoCompletionHandler completion in completions) {
     BOOL cancelled;
     @synchronized (self) {
-      cancelled = context.identityGeneration != self.identityGeneration || context.accountGeneration != self.accountGeneration;
+      cancelled = generation != self.identityGeneration;
     }
     completion(cancelled ? nil : user, cancelled ? [self identityCancellationError] : error);
   }
