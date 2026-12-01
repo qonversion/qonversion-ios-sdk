@@ -81,16 +81,20 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 }
 
 - (void)userChangingRequestFailedWithError:(NSError *)error {
-  for (NSString *contextKey in self.loadingStates) {
-    QONRemoteConfigLoadingState *loadingState = [self loadingStateForContextKey:contextKey];
-    if (loadingState) {
-      // The only drain that bypasses fireRemoteConfig — consume the retry
-      // stash here too, or a leftover masks a later unrelated failure as a
-      // stale success. Cleared before the drain so a re-entrant path cannot
-      // re-read it.
-      loadingState.retryBaseline = nil;
-      [self executeRemoteConfigCompletionsWithLoadingState:loadingState remoteConfig:nil error:error];
+  NSMutableArray<QONRemoteConfigCompletionHandler> *completions = [NSMutableArray new];
+  @synchronized (self) {
+    for (QONRemoteConfigLoadingState *state in self.loadingStates.allValues) {
+      state.retryBaseline = nil;
+      [completions addObjectsFromArray:state.completions];
+      [state.completions removeAllObjects];
     }
+  }
+  if (completions.count > 0) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      for (QONRemoteConfigCompletionHandler completion in completions) {
+        completion(nil, error);
+      }
+    });
   }
 }
 
@@ -166,17 +170,13 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   }
 
   __weak QONRemoteConfigManager *weakSelf = self;
-  __weak QONRemoteConfigLoadingState *weakState = loadingState;
   QONRemoteConfigCompletionHandler completion = ^(QONRemoteConfig *config, NSError *error) {
-    if (![weakSelf takeActiveRequest:requestID]) {
-      return;
-    }
-    QONRemoteConfigLoadingState *state = weakState;
-    if (state && [weakSelf loadingStateForContextKey:contextKey] == state) {
-      callback(config, error);
-    } else {
-      callback(nil, [weakSelf targetingCancellationError]);
-    }
+    dispatch_block_t deliver = ^{
+      if ([weakSelf takeActiveRequest:requestID]) {
+        callback(config, error);
+      }
+    };
+    run_block_on_main(deliver);
   };
   BOOL isUserStable = [self.productCenterManager isUserStable];
   BOOL current;
@@ -382,36 +382,6 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     request.completion(nil, [self targetingCancellationError]);
     return;
   }
-  if (request.contextKeys) {
-    NSMutableArray<NSString *> *keys = [request.contextKeys mutableCopy];
-    if (request.includeEmptyContextKey) {
-      [keys addObject:kEmptyContextKey];
-    }
-    NSMutableArray<QONRemoteConfig *> *configs = [NSMutableArray new];
-    @synchronized (self) {
-      if (self.loadingStates == states) {
-        for (NSString *key in keys) {
-          QONRemoteConfig *config = states[key].loadedConfig;
-          if (!config) {
-            break;
-          }
-          [configs addObject:config];
-        }
-      }
-    }
-
-    if (configs.count == keys.count) {
-      if ([self.productCenterManager isUserStable]) {
-        [self.userPropertiesManager forceSendProperties:nil];
-      }
-      if ([self usesLoadingStates:states]) {
-        request.completion([[QONRemoteConfigList alloc] initWithRemoteConfigs:configs], nil);
-      } else {
-        request.completion(nil, [self targetingCancellationError]);
-      }
-      return;
-    }
-  }
   if (![self.productCenterManager isUserStable]) {
     BOOL queued;
     @synchronized (self) {
@@ -442,10 +412,38 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     return;
   }
   QONRemoteConfigListCompletionHandler callback = ^(QONRemoteConfigList *configs, NSError *error) {
-    if ([weakSelf takeActiveRequest:requestID]) {
-      request.completion(configs, error);
-    }
+    dispatch_block_t deliver = ^{
+      if ([weakSelf takeActiveRequest:requestID]) {
+        request.completion(configs, error);
+      }
+    };
+    run_block_on_main(deliver);
   };
+  if (request.contextKeys) {
+    NSMutableArray<NSString *> *keys = [request.contextKeys mutableCopy];
+    if (request.includeEmptyContextKey) {
+      [keys addObject:kEmptyContextKey];
+    }
+    NSMutableArray<QONRemoteConfig *> *configs = [NSMutableArray new];
+    @synchronized (self) {
+      if (self.loadingStates == states) {
+        for (NSString *key in keys) {
+          QONRemoteConfig *config = states[key].loadedConfig;
+          if (!config) {
+            break;
+          }
+          [configs addObject:config];
+        }
+      }
+    }
+
+    if (configs.count == keys.count) {
+      [self.userPropertiesManager forceSendProperties:nil];
+      callback([[QONRemoteConfigList alloc] initWithRemoteConfigs:configs], nil);
+      return;
+    }
+  }
+
   QONRemoteConfigListCompletionHandler completion = [self remoteConfigListCompletionWrapper:callback contextKeys:request.contextKeys includeEmptyContextKey:request.includeEmptyContextKey states:states];
   [self.userPropertiesManager forceSendProperties:^{
     if (![weakSelf usesLoadingStates:states]) {

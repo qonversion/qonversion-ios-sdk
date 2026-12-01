@@ -451,16 +451,20 @@
     serviceCompletion = [completion copy];
   });
 
+  XCTestExpectation *delivered = [self expectationWithDescription:@"The queued callback completed"];
   __block QONRemoteConfig *deliveredA = nil;
   [self.manager obtainRemoteConfigWithContextKey:@"ctx"
                                       completion:^(QONRemoteConfig * _Nullable remoteConfig, NSError * _Nullable error) {
     deliveredA = remoteConfig;
+    [delivered fulfill];
   }];
   [self.manager invalidateRemoteConfigsCache];
   userStable = NO;
   QONRemoteConfig *supersededConfig = OCMClassMock([QONRemoteConfig class]);
   serviceCompletion(supersededConfig, nil);
   [self.manager userChangingRequestFailedWithError:[NSError errorWithDomain:@"test" code:1 userInfo:nil]];
+
+  [self waitForExpectationsWithTimeout:1 handler:nil];
 
   // the snapshot belt still serves the original caller with the baseline
   XCTAssertEqual(deliveredA, supersededConfig);
@@ -579,6 +583,57 @@
   [self waitForExpectationsWithTimeout:1 handler:nil];
   replies[1](nil, [NSError errorWithDomain:@"test" code:42 userInfo:nil]);
   XCTAssertEqual(callbacks, 1u);
+}
+
+- (void)testCachedKeyedListWaitsForStableIdentity {
+  __block BOOL stable = NO;
+  OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
+    BOOL value = stable;
+    [invocation setReturnValue:&value];
+  });
+  QONRemoteConfig *cached = OCMClassMock([QONRemoteConfig class]);
+  QONRemoteConfigLoadingState *state = [QONRemoteConfigLoadingState new];
+  state.loadedConfig = cached;
+  self.manager.loadingStates[@"ctx"] = state;
+  __block NSUInteger callbacks = 0;
+  [self.manager obtainRemoteConfigListWithContextKeys:@[@"ctx"] includeEmptyContextKey:NO
+                                          completion:^(QONRemoteConfigList *configs, NSError *error) {
+    XCTAssertEqual(configs.remoteConfigs.firstObject, cached);
+    XCTAssertNil(error);
+    callbacks++;
+  }];
+  XCTAssertEqual(callbacks, 0u);
+  stable = YES;
+  [self.manager handlePendingRequests];
+  XCTAssertEqual(callbacks, 1u);
+}
+
+- (void)testLogoutCancelsAConfigBeforeItsMainQueueDelivery {
+  [self stubUserStableAndImmediatePropertiesFlush];
+  __block QONRemoteConfigCompletionHandler upstream;
+  OCMStub([self.mockService loadRemoteConfig:@"paywall" completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QONRemoteConfigCompletionHandler block;
+    [invocation getArgument:&block atIndex:3];
+    upstream = [block copy];
+  });
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"The old evaluation is cancelled"];
+  [self.manager obtainRemoteConfigWithContextKey:@"paywall" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertNil(config);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [cancelled fulfill];
+  }];
+  XCTAssertNotNil(upstream);
+  QONRemoteConfig *previous = OCMClassMock([QONRemoteConfig class]);
+  dispatch_semaphore_t responseReturned = dispatch_semaphore_create(0);
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    if (upstream) {
+      upstream(previous, nil);
+    }
+    dispatch_semaphore_signal(responseReturned);
+  });
+  XCTAssertEqual(dispatch_semaphore_wait(responseReturned, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)), 0);
+  [self.manager userHasBeenChanged];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
 }
 
 - (void)testUserSwitchCancelsAQueuedRemoteConfigList {

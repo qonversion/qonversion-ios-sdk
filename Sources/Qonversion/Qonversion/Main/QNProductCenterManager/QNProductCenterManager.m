@@ -92,6 +92,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, assign) NSUInteger publishedLaunchSequence;
 @property (nonatomic, copy) NSString *activeIdentityUserID;
 @property (nonatomic, assign) BOOL unhandledLogoutAvailable;
+@property (nonatomic, assign) BOOL needsEntitlementRefresh;
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QONUserInfoCompletionHandler> *> *pendingIdentityBlocks;
 
@@ -274,8 +275,11 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           [result.uid isEqualToString:[manager.userInfoService obtainUserID]] &&
           !([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled);
         if (!error || validatedPartialAccess) {
-          manager.publishedLaunchSequence = sequence;
           [manager storeLaunchResultIfNeeded:result];
+          if (requestTrigger != QONRequestTriggerIdentify && !manager.identityInProgress && !manager.pendingIdentityUserID &&
+              result.timestamp > 0 && [result.uid isEqualToString:[manager.userInfoService obtainUserID]]) {
+            manager.needsEntitlementRefresh = NO;
+          }
         }
         manager.launchResult = result;
         manager.launchError = error;
@@ -346,7 +350,8 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     NSString *currentIdentityId = [self.userInfoService obtainCustomIdentityUserID];
     // An older SDK could cache the external ID on the installation UID.
     BOOL canUseCachedIdentity = self.launchingFinished && ![self isRestoringForIdentity] && !self.identityInProgress && !self.launchError &&
-      [currentIdentityId isEqualToString:identityId] && [self.userInfoService hasVerifiedIdentityOnSwitchedUser];
+      !self.needsEntitlementRefresh && [currentIdentityId isEqualToString:identityId] &&
+      [self.userInfoService hasVerifiedIdentityOnSwitchedUser];
     [self addIdentityCompletion:identityId completion:completion];
     if (canUseCachedIdentity) {
       cachedCompletions = [self takeIdentityCompletions:identityId];
@@ -381,7 +386,8 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
               return;
             }
             NSString *cachedID = [manager.userInfoService obtainCustomIdentityUserID];
-            if (![cachedID isEqualToString:identityId] || ![manager.userInfoService hasVerifiedIdentityOnSwitchedUser]) {
+            if (manager.needsEntitlementRefresh || ![cachedID isEqualToString:identityId] ||
+                ![manager.userInfoService hasVerifiedIdentityOnSwitchedUser]) {
               [manager processIdentity:identityId];
               return;
             }
@@ -437,9 +443,15 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           if (changesUID) {
             [manager resetActualPermissionsCache];
           }
-          if (changesUID || revalidatesCachedIdentity) {
+          if (changesUID || revalidatesCachedIdentity || manager.needsEntitlementRefresh) {
             [manager launchWithTrigger:QONRequestTriggerIdentify completion:^(QONLaunchResult *result, NSError *error) {
-              [weakSelf finishIdentity:identityId generation:acceptedGeneration error:error];
+              QNProductCenterManager *currentManager = weakSelf;
+              @synchronized (currentManager) {
+                if (!error && acceptedGeneration == currentManager.identityGeneration) {
+                  currentManager.needsEntitlementRefresh = NO;
+                }
+              }
+              [currentManager finishIdentity:identityId generation:acceptedGeneration error:error];
             }];
             return;
           }
@@ -467,6 +479,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     }
     completions = [self takeIdentityCompletions:identityId];
     if (error && !anotherIdentityIsPending && ![self isRestoringForIdentity]) {
+      [self.remoteConfigManager userChangingRequestFailedWithError:error];
       entitlementCompletions = [self.entitlementsBlocks copy];
       [self.entitlementsBlocks removeAllObjects];
     } else if (!error) {
@@ -475,10 +488,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     }
   }
 
-  if (error && !anotherIdentityIsPending) {
-    [self.remoteConfigManager userChangingRequestFailedWithError:error];
-    [self fireEntitlementsBlocks:entitlementCompletions result:@{} error:error generation:generation];
-  }
+  [self fireEntitlementsBlocks:entitlementCompletions result:@{} error:error generation:generation];
   [self handlePendingRequests:anotherIdentityIsPending ? nil : error];
   [self resumeProductsAfterInterruptedLaunch];
 
@@ -511,6 +521,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     }
     if (changedUID || hadIdentity) {
       self.unhandledLogoutAvailable = YES;
+      self.needsEntitlementRefresh = YES;
       [self.remoteConfigManager userHasBeenChanged];
       [self resetActualPermissionsCache];
     }
@@ -818,7 +829,11 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
         [self handleUserSwitchIfNeededWithResult:result];
         [self storeLaunchResultIfNeeded:result];
         self.launchResult = result;
+        self.publishedLaunchSequence = ++self.launchSequence;
         self.entitlements = result.entitlements ?: @{};
+        if (!self.identityInProgress && !self.pendingIdentityUserID) {
+          self.needsEntitlementRefresh = NO;
+        }
       }
       if (!error || [[self.userInfoService obtainUserID] isEqual:result.uid]) {
         entitlements = result.entitlements ?: @{};
@@ -899,7 +914,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (void)prepareEntitlementsResultWithCompletion:(QONEntitlementsCompletionHandler)completion {
-  if (self.launchError || self.unhandledLogoutAvailable) {
+  if (self.launchError || self.unhandledLogoutAvailable || self.needsEntitlementRefresh) {
     [self actualizeEntitlements:completion];
     return;
   }
@@ -1250,6 +1265,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 identityGeneration:(NSUInteger)generation
     completion:(QNTrackedLaunchCompletionHandler)completion {
   BOOL identityLaunch = requestTrigger == QONRequestTriggerIdentify;
+  BOOL restoreLaunch = requestTrigger == QONRequestTriggerRestore || requestTrigger == QONRequestTriggerSyncHistoricalData;
   NSUInteger sequence;
   @synchronized (self) {
     sequence = ++self.launchSequence;
@@ -1264,7 +1280,11 @@ identityGeneration:(NSUInteger)generation
       QNProductCenterManager *manager = weakSelf;
       BOOL obsolete;
       @synchronized (manager) {
-        obsolete = generation != manager.identityGeneration || sequence < manager.publishedLaunchSequence;
+        obsolete = generation != manager.identityGeneration ||
+          (!restoreLaunch && sequence < manager.publishedLaunchSequence);
+        if (!obsolete) {
+          manager.publishedLaunchSequence = MAX(manager.publishedLaunchSequence, sequence);
+        }
         if (!identityLaunch && sequence == manager.activeOrdinaryLaunchSequence) {
           manager.launchingFinished = YES;
           [[NSNotificationCenter defaultCenter] postNotificationName:kLaunchIsFinishedNotification object:manager];
@@ -1321,9 +1341,9 @@ identityGeneration:(NSUInteger)generation
       }
 
       @synchronized (manager) {
-        obsolete = generation != manager.identityGeneration || sequence < manager.publishedLaunchSequence;
+        obsolete = generation != manager.identityGeneration ||
+          (!restoreLaunch && sequence < manager.publishedLaunchSequence);
         if (!obsolete) {
-          manager.publishedLaunchSequence = sequence;
           manager.user = [QNMapper fillUser:result.data];
           manager.productsEntitlementsRelation = [QNMapper mapProductsEntitlementsRelation:result.data];
           [manager.persistentStorage storeObject:manager.productsEntitlementsRelation forKey:kKeyQUserDefaultsProductsPermissionsRelation];
@@ -1596,6 +1616,7 @@ identityGeneration:(NSUInteger)generation
     self.user = [QNMapper fillUser:result.data];
     self.launchResult = launchResult;
     self.launchError = nil;
+    self.publishedLaunchSequence = ++self.launchSequence;
     [self storeLaunchResultIfNeeded:launchResult];
     completions = [self takeHistoricalRestoreCompletions];
   }
@@ -1641,6 +1662,10 @@ identityGeneration:(NSUInteger)generation
       [self storeLaunchResultIfNeeded:result];
       self.launchResult = result;
       self.launchError = nil;
+      self.publishedLaunchSequence = ++self.launchSequence;
+      if (!self.identityInProgress && !self.pendingIdentityUserID) {
+        self.needsEntitlementRefresh = NO;
+      }
       entitlements = result.entitlements ?: @{};
     }
     completedGeneration = self.identityGeneration;
