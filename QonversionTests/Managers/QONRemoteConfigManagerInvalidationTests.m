@@ -519,6 +519,31 @@
   [self waitForExpectationsWithTimeout:1 handler:nil];
 }
 
+- (void)testTargetingChangeDiscardsTheBaselineOfAnInFlightRetry {
+  [self stubUserStableAndImmediatePropertiesFlush];
+  NSMutableArray<QONRemoteConfigCompletionHandler> *replies = [NSMutableArray new];
+  OCMStub([self.mockService loadRemoteConfig:@"paywall" completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QONRemoteConfigCompletionHandler block;
+    [invocation getArgument:&block atIndex:3];
+    [replies addObject:[block copy]];
+  });
+  __block NSUInteger callbacks = 0;
+  [self.manager obtainRemoteConfigWithContextKey:@"paywall" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertNil(config);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    callbacks++;
+  }];
+  XCTAssertEqual(replies.count, 1u);
+  if (replies.count != 1u) return;
+  [self.manager invalidateRemoteConfigsCache];
+  replies[0](OCMClassMock([QONRemoteConfig class]), nil);
+  XCTAssertEqual(replies.count, 2u);
+  if (replies.count != 2u) return;
+  [self.manager userHasBeenChanged];
+  replies[1](nil, [NSError errorWithDomain:@"test" code:42 userInfo:nil]);
+  XCTAssertEqual(callbacks, 1u);
+}
+
 - (void)testRateLimitedLoadDeliversBundledFallback {
   // given - a bundled fallback exists and a load is in flight
   [self stubUserStableAndImmediatePropertiesFlush];

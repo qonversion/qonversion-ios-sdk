@@ -684,7 +684,14 @@ static BOOL QNLaunchNeedsCurrentIdentity(QONRequestTrigger trigger) {
 
 - (void)restoreReceipt:(QNRestoreCompletionHandler)completion {
   NSUInteger generation;
+  NSArray<QNRestoreCompletionHandler> *superseded = nil;
   @synchronized (self) {
+    generation = self.identityGeneration;
+    if (self.receiptRestoreInProgress && generation != self.receiptRestoreIdentityGeneration) {
+      superseded = [self.receiptRestoreBlocks copy];
+      [self.receiptRestoreBlocks removeAllObjects];
+      self.receiptRestoreInProgress = NO;
+    }
     if (completion) {
       [self.receiptRestoreBlocks addObject:completion];
     }
@@ -692,10 +699,12 @@ static BOOL QNLaunchNeedsCurrentIdentity(QONRequestTrigger trigger) {
       return;
     }
     self.receiptRestoreInProgress = YES;
-    generation = self.identityGeneration;
     self.receiptRestoreIdentityGeneration = generation;
   }
 
+  for (QNRestoreCompletionHandler oldCompletion in superseded) {
+    run_block_on_main(oldCompletion, @{}, [self identityCancellationError]);
+  }
   __weak QNProductCenterManager *weakSelf = self;
   [self.storeKitService receipt:^(NSString *receipt) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -718,6 +727,9 @@ static BOOL QNLaunchNeedsCurrentIdentity(QONRequestTrigger trigger) {
   BOOL current;
   NSUInteger completedGeneration;
   @synchronized (self) {
+    if (!self.receiptRestoreInProgress || generation != self.receiptRestoreIdentityGeneration) {
+      return;
+    }
     current = generation == self.identityGeneration;
     if (current && !error) {
       [self handleUserSwitchIfNeededWithResult:result];

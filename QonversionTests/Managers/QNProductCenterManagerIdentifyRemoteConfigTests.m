@@ -143,6 +143,54 @@
   [store stopMocking];
 }
 
+- (void)testNewReceiptRestoreDoesNotJoinTheLoggedOutAccountsRestore {
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  [_manager setApiClient:_mockClient];
+  NSMutableArray<QNStoreKitServiceReceiptFetchWithReceiptCompletionHandler> *receipts = [NSMutableArray new];
+  OCMStub([store receipt:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNStoreKitServiceReceiptFetchWithReceiptCompletionHandler block;
+    [invocation getArgument:&block atIndex:2];
+    [receipts addObject:[block copy]];
+  });
+  __block QNAPIClientDictCompletionHandler launch;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerRestore completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler block;
+    [invocation getArgument:&block atIndex:3];
+    launch = [block copy];
+  });
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  __block NSUInteger oldCallbacks = 0;
+  __block NSUInteger newCallbacks = 0;
+  [_manager restoreReceipt:^(NSDictionary *result, NSError *error) {
+    oldCallbacks++;
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+  }];
+  [_manager logout];
+  [_manager restoreReceipt:^(NSDictionary *result, NSError *error) {
+    newCallbacks++;
+    XCTAssertNil(error);
+  }];
+  XCTAssertEqual(oldCallbacks, 1u);
+  XCTAssertEqual(receipts.count, 2u);
+  if (receipts.count != 2u) return;
+
+  receipts[0](@"old-receipt");
+  [self waitForIdentityCallbacks];
+  XCTAssertNil(launch);
+  XCTAssertEqual(newCallbacks, 0u);
+  receipts[1](@"new-receipt");
+  [self waitForIdentityCallbacks];
+  XCTAssertNotNil(launch);
+  if (launch) {
+    launch(@{@"success": @YES, @"data": @{@"uid": @"installation_uid"}}, nil);
+    [self waitForIdentityCallbacks];
+  }
+  XCTAssertEqual(oldCallbacks, 1u);
+  XCTAssertEqual(newCallbacks, 1u);
+  [store stopMocking];
+}
+
 - (void)testEntitlementDrainWaitsIfIdentifyStartsBeforeItTakesTheQueue {
   _manager.launchingFinished = YES;
   [_manager setValue:@{@"old-access": [QONEntitlement new]} forKey:@"entitlements"];

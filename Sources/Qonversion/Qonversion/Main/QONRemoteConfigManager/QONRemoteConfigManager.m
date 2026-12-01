@@ -290,6 +290,13 @@ static NSString *const kEmptyContextKey = @"";
     }
     QONRemoteConfig *baseline = remoteConfig;
     QONRemoteConfigCompletionHandler deliverToAll = ^(QONRemoteConfig * _Nullable freshConfig, NSError * _Nullable retryError) {
+      if ([retryError.domain isEqualToString:NSURLErrorDomain] && retryError.code == NSURLErrorCancelled) {
+        for (QONRemoteConfigCompletionHandler waiter in waiters) {
+          waiter(nil, retryError);
+        }
+        completion(nil, retryError);
+        return;
+      }
       QONRemoteConfig *result = freshConfig ?: baseline;
       for (QONRemoteConfigCompletionHandler waiter in waiters) {
         waiter(result, nil);
