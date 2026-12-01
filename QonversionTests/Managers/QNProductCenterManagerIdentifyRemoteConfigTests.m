@@ -561,6 +561,34 @@
   OCMVerify([_mockIdentityManager identify:@"cached" completion:OCMOCK_ANY]);
 }
 
+- (void)testRestoreUidSwitchCancelsAnIdentifyAlreadySentForTheOldAccount {
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  OCMReject([_mockUserInfoService storeIdentity:@"old_identity_uid"]);
+  __block QNIdentityCompletionHandler reply;
+  OCMStub([_mockIdentityManager identify:@"login" completion:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained QNIdentityCompletionHandler block;
+      [invocation getArgument:&block atIndex:3];
+      reply = [block copy];
+    });
+  _manager.launchingFinished = YES;
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"Already-issued identity cancelled"];
+  [_manager identify:@"login" completion:^(QONUser *user, NSError *error) {
+    XCTAssertNil(user);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [cancelled fulfill];
+  }];
+  XCTAssertNotNil(reply);
+  [_manager handleUserSwitchIfNeededWithResult:[QNMapper fillLaunchResult:@{@"uid": @"restored_uid"}]];
+  if (reply) {
+    reply(@"old_identity_uid", nil);
+  }
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  [self waitForIdentityCallbacks];
+  OCMVerify([_mockUserInfoService storeIdentity:@"restored_uid"]);
+  OCMVerifyAll(_mockUserInfoService);
+}
+
 - (void)testCoalescedIdentifyCallbackCanLogoutBeforeTheNextCallback {
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
   OCMStub(([_mockIdentityManager identify:@"login"
