@@ -53,6 +53,7 @@
 - (void)handleRestoreCompletedTransactionsFinished;
 - (void)handleRestoreCompletedTransactionsFailed:(NSError *)error;
 - (void)handleRestoredTransactions:(NSArray<SKPaymentTransaction *> *)transactions;
+- (void)handlePurchasedTransaction:(SKPaymentTransaction *)transaction forProduct:(SKProduct *)product;
 - (void)handleUserSwitchIfNeededWithResult:(QONLaunchResult *)result;
 - (void)actualizeEntitlements:(QONEntitlementsCompletionHandler)completion;
 
@@ -577,6 +578,72 @@
   [self waitForIdentityCallbacks];
   XCTAssertEqual(_manager.restoredTransactions.count, 0u);
   [_manager handleRestoreCompletedTransactionsFailed:[NSError errorWithDomain:@"test" code:42 userInfo:nil]];
+  [store stopMocking];
+}
+
+- (void)testRestoredPurchaseReplyAfterLogoutCannotReplaceLaunchState {
+  id store = OCMClassMock([QNStoreKitService class]);
+  _manager.storeKitService = store;
+  [_manager setApiClient:_mockClient];
+  id product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"restored-product");
+  id transaction = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStateRestored);
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  __block QNAPIClientDictCompletionHandler purchaseReply;
+  OCMStub([_mockClient purchaseRequestWith:product transaction:transaction receipt:OCMOCK_ANY purchaseOptions:OCMOCK_ANY requestTrigger:QONRequestTriggerSyncHistoricalData completion:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained QNAPIClientDictCompletionHandler block;
+      [invocation getArgument:&block atIndex:7];
+      purchaseReply = [block copy];
+    });
+
+  [_manager handlePurchasedTransaction:transaction forProduct:product];
+  [self waitForIdentityCallbacks];
+  XCTAssertNotNil(purchaseReply);
+  [_manager logout];
+  QONLaunchResult *currentLaunch = [QONLaunchResult new];
+  _manager.launchResult = currentLaunch;
+  if (purchaseReply) {
+    purchaseReply(@{@"success": @YES, @"data": @{@"uid": @"previous-account", @"timestamp": @1}}, nil);
+  }
+  [self waitForIdentityCallbacks];
+  XCTAssertEqual(_manager.launchResult, currentLaunch);
+  [store stopMocking];
+}
+
+- (void)testStoreKitRestoreStaysBusyUntilTerminalCallbackDespiteEarlySuccess {
+  id store = OCMClassMock([QNStoreKitService class]);
+  _manager.storeKitService = store;
+  [_manager setApiClient:_mockClient];
+  id product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"restored-product");
+  id transaction = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStateRestored);
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  NSDictionary *response = @{@"success": @YES, @"data": @{@"uid": @"current-account"}};
+  OCMStub(([_mockClient purchaseRequestWith:product transaction:transaction receipt:OCMOCK_ANY purchaseOptions:OCMOCK_ANY requestTrigger:QONRequestTriggerSyncHistoricalData completion:[OCMArg invokeBlockWithArgs:response, [NSNull null], nil]]));
+  OCMReject([_mockClient launchRequest:QONRequestTriggerSyncHistoricalData completion:OCMOCK_ANY]);
+
+  __block BOOL firstRestoreSucceeded = NO;
+  [_manager restoreTransactions:^(NSDictionary *result, NSError *error) {
+    XCTAssertNil(error);
+    firstRestoreSucceeded = YES;
+  }];
+  [self waitForIdentityCallbacks];
+  [_manager handlePurchasedTransaction:transaction forProduct:product];
+  [self waitForIdentityCallbacks];
+  [self waitForIdentityCallbacks];
+  XCTAssertTrue(firstRestoreSucceeded);
+  [_manager logout];
+
+  __block BOOL nextRestoreRejected = NO;
+  [_manager restoreTransactions:^(NSDictionary *result, NSError *error) {
+    nextRestoreRejected = [error.localizedDescription containsString:@"still finishing"];
+  }];
+  XCTAssertTrue(nextRestoreRejected);
+  [_manager handleRestoreCompletedTransactionsFinished];
+  OCMVerifyAll(_mockClient);
   [store stopMocking];
 }
 

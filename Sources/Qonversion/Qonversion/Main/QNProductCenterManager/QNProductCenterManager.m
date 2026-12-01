@@ -71,6 +71,8 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 @property (nonatomic, assign) NSUInteger launchesInProgress;
 @property (nonatomic, assign) BOOL productsLoading;
 @property (nonatomic, assign) BOOL restoreInProgress;
+@property (atomic, assign) BOOL storeKitRestoreInProgress;
+@property (atomic, assign) NSUInteger historicalRestoreAttempt;
 @property (nonatomic, assign) NSUInteger historicalRestoreGeneration;
 @property (nonatomic, assign) BOOL receiptRestoreInProgress;
 @property (nonatomic, assign) BOOL receiptRestoreLaunchInProgress;
@@ -783,12 +785,14 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       }
       return;
     }
-    if (!self.restoreInProgress) {
+    if (!self.restoreInProgress && !self.storeKitRestoreInProgress) {
       if (completion) {
         [self.restorePurchasesBlocks addObject:completion];
       }
       self.awaitingRestoreResult = YES;
       self.restoreInProgress = YES;
+      self.storeKitRestoreInProgress = YES;
+      self.historicalRestoreAttempt++;
       self.historicalRestoreGeneration = self.accountGeneration;
       self.restoredTransactions = nil;
 
@@ -797,6 +801,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
         if ([self isRestoringCurrentAccount]) {
           [self.storeKitService restore];
         } else {
+          @synchronized (self) {
+            self.storeKitRestoreInProgress = NO;
+          }
           [self executeRestoreBlocksWithResult:@{} error:[self identityCancellationError]];
         }
       });
@@ -1302,18 +1309,18 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 }
 
 - (void)handlePurchasedTransaction:(SKPaymentTransaction *)transaction forProduct:(SKProduct *)product {
+  if (transaction.transactionState == SKPaymentTransactionStateRestored) {
+    [self syncRestoredTransaction:transaction product:product];
+    return;
+  }
+
   __block __weak QNProductCenterManager *weakSelf = self;
   
   [self.storeKitService receipt:^(NSString * receipt) {
     NSDictionary *allPurchaseOptions = [weakSelf actualPurchaseOptions];
     QONPurchaseOptions *purchaseOptions = allPurchaseOptions[product.productIdentifier];
 
-    QONRequestTrigger requestTrigger = QONRequestTriggerPurchase;
-    if (transaction.transactionState == SKPaymentTransactionStateRestored) {
-      requestTrigger = QONRequestTriggerSyncHistoricalData;
-    }
-
-    __block NSURLRequest *request = [weakSelf.apiClient purchaseRequestWith:product transaction:transaction receipt:receipt purchaseOptions:purchaseOptions requestTrigger:requestTrigger completion:^(NSDictionary * _Nullable dict, NSError * _Nullable error) {
+    __block NSURLRequest *request = [weakSelf.apiClient purchaseRequestWith:product transaction:transaction receipt:receipt purchaseOptions:purchaseOptions requestTrigger:QONRequestTriggerPurchase completion:^(NSDictionary * _Nullable dict, NSError * _Nullable error) {
       QONPurchaseResultCompletionHandler _purchasingBlock = weakSelf.purchasingBlocks[product.productIdentifier];
       @synchronized (weakSelf) {
         [weakSelf.purchasingBlocks removeObjectForKey:product.productIdentifier];
@@ -1321,13 +1328,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       
       [weakSelf removePurchaseOptionsForStoreProductId:product.productIdentifier];
       
-      if (transaction.transactionIdentifier != nil) {
-        if (error && [QNUtils shouldPurchaseRequestBeRetried:error]) {
-          [weakSelf.apiClient storeRequestForRetry:request transactionId:transaction.transactionIdentifier];
-        } else {
-          [weakSelf.apiClient removeStoredRequestForTransactionId:transaction.transactionIdentifier];
-        }
-      }
+      [weakSelf updateRetryForRequest:request transaction:transaction error:error];
 
       QNMapperObject *result = [QNMapper mapperObjectFrom:dict];
       NSError *resultError = error ?: result.error;
@@ -1364,50 +1365,106 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
         }
         run_block_on_main(_purchasingBlock, purchaseResult);
       } else {
-        if (transaction.transactionState == SKPaymentTransactionStateRestored) {
-          // One successful restored purchase result from API is enough to assume that the receipt is successfully handled by the backend
-          if (!resultError) {
-            [weakSelf handleRestoreResult:launchResult.entitlements error:nil];
-          }
-        } else {
-          NSDictionary<NSString *, QONEntitlement *> *resultEntitlements = launchResult.entitlements;
-          BOOL shouldNotify = NO;
-          if (resultError) {
-            if ([weakSelf shouldCalculateEntitlementsForError:resultError]) {
-              resultEntitlements = [weakSelf calculateEntitlementsForTransactions:@[transaction] products:@[product]];
-              shouldNotify = YES;
-            }
-          } else {
+        NSDictionary<NSString *, QONEntitlement *> *resultEntitlements = launchResult.entitlements;
+        BOOL shouldNotify = NO;
+        if (resultError) {
+          if ([weakSelf shouldCalculateEntitlementsForError:resultError]) {
+            resultEntitlements = [weakSelf calculateEntitlementsForTransactions:@[transaction] products:@[product]];
             shouldNotify = YES;
           }
-          if (shouldNotify) {
-            // Single listener: adapter pattern handles legacy EntitlementsUpdateListener
-            QONPurchaseResult *deferredResult = [QONPurchaseResult successWithEntitlements:resultEntitlements transaction:transaction];
-            [weakSelf.deferredPurchasesListener deferredPurchaseCompleted:deferredResult];
-          }
+        } else {
+          shouldNotify = YES;
+        }
+        if (shouldNotify) {
+          // Single listener: adapter pattern handles legacy EntitlementsUpdateListener
+          QONPurchaseResult *deferredResult = [QONPurchaseResult successWithEntitlements:resultEntitlements transaction:transaction];
+          [weakSelf.deferredPurchasesListener deferredPurchaseCompleted:deferredResult];
         }
       }
     }];
   }];
 }
 
+- (void)syncRestoredTransaction:(SKPaymentTransaction *)transaction product:(SKProduct *)product {
+  NSUInteger generation = self.accountGeneration;
+  NSUInteger attempt = self.storeKitRestoreInProgress ? self.historicalRestoreAttempt : 0;
+  __weak QNProductCenterManager *weakSelf = self;
+  [self.storeKitService receipt:^(NSString *receipt) {
+    // Receipt callbacks can run synchronously under StoreKit's lock.
+    dispatch_async(dispatch_get_main_queue(), ^{
+      QNProductCenterManager *manager = weakSelf;
+      @synchronized (manager) {
+        if (generation != manager.accountGeneration) {
+          return;
+        }
+        QONPurchaseOptions *options = [manager actualPurchaseOptions][product.productIdentifier];
+        __block NSURLRequest *request = [manager.apiClient purchaseRequestWith:product
+                                                                  transaction:transaction
+                                                                      receipt:receipt
+                                                              purchaseOptions:options
+                                                               requestTrigger:QONRequestTriggerSyncHistoricalData
+                                                                   completion:^(NSDictionary *dict, NSError *error) {
+          dispatch_async(dispatch_get_main_queue(), ^{
+            QNProductCenterManager *manager = weakSelf;
+            [manager updateRetryForRequest:request transaction:transaction error:error];
+            QNMapperObject *mapped = [QNMapper mapperObjectFrom:dict];
+            if (error || mapped.error) {
+              return;
+            }
+            if (manager.launchMode == QONLaunchModeSubscriptionManagement) {
+              [manager.storeKitService finishTransaction:transaction];
+            }
+            QONLaunchResult *result = [QNMapper fillLaunchResult:mapped.data];
+            @synchronized (manager) {
+              if (generation != manager.accountGeneration) {
+                return;
+              }
+              manager.user = [QNMapper fillUser:mapped.data];
+              manager.launchResult = result;
+              manager.launchError = nil;
+              [manager storeLaunchResultIfNeeded:result];
+            }
+            [manager finishEarlyHistoricalRestore:result.entitlements generation:generation attempt:attempt];
+          });
+        }];
+      }
+    });
+  }];
+}
+
+- (void)updateRetryForRequest:(NSURLRequest *)request transaction:(SKPaymentTransaction *)transaction error:(NSError *)error {
+  NSString *transactionID = transaction.transactionIdentifier;
+  if (!transactionID) {
+    return;
+  }
+  if (error && [QNUtils shouldPurchaseRequestBeRetried:error]) {
+    [self.apiClient storeRequestForRetry:request transactionId:transactionID];
+  } else {
+    [self.apiClient removeStoredRequestForTransactionId:transactionID];
+  }
+}
+
 - (BOOL)shouldCalculateEntitlementsForError:(NSError *)error {
   return (error.code >= kInternalServerErrorFirstCode && error.code <= kInternalServerErrorLastCode) || [QNUtils isConnectionError:error];
 }
 
-- (void)handleRestoreResult:(NSDictionary<NSString *, QONEntitlement *> *)entitlements error:(NSError *)error {
-  if (!self.awaitingRestoreResult || ![self isRestoringCurrentAccount]) {
-    return;
+- (void)finishEarlyHistoricalRestore:(NSDictionary<NSString *, QONEntitlement *> *)entitlements
+                          generation:(NSUInteger)generation
+                             attempt:(NSUInteger)attempt {
+  @synchronized (self) {
+    if (!self.awaitingRestoreResult || attempt == 0 || attempt != self.historicalRestoreAttempt ||
+        generation != self.accountGeneration || ![self isRestoringCurrentAccount]) {
+      return;
+    }
+    self.awaitingRestoreResult = NO;
   }
-  self.awaitingRestoreResult = NO;
-  
-  self.restoredTransactions = nil;
-  
-  [self executeRestoreBlocksWithResult:entitlements error:error];
+  // StoreKit still owns the untagged terminal callback after the API succeeds.
+  [self executeRestoreBlocksWithResult:entitlements error:nil];
 }
 
 - (void)handleRestoreCompletedTransactionsFinished {
   @synchronized (self) {
+    self.storeKitRestoreInProgress = NO;
     if (!self.awaitingRestoreResult) {
       return;
     }
@@ -1453,6 +1510,13 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 }
 
 - (void)handleRestoreCompletedTransactionsFailed:(NSError *)error {
+  @synchronized (self) {
+    self.storeKitRestoreInProgress = NO;
+    if (!self.awaitingRestoreResult) {
+      return;
+    }
+    self.awaitingRestoreResult = NO;
+  }
   [self executeRestoreBlocksWithResult:@{} error:error];
 }
 

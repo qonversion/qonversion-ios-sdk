@@ -19,7 +19,14 @@
       return;
     }
 
-    id data = [dict isKindOfClass:NSDictionary.class] ? dict[@"data"] : nil;
+    NSDictionary *response = [dict isKindOfClass:NSDictionary.class] ? dict : nil;
+    id success = response[@"success"];
+    if (success && (![success isKindOfClass:NSNumber.class] || ![success boolValue])) {
+      completion(nil, [QONErrors errorWithQONErrorCode:QONErrorCodeInternalError]);
+      return;
+    }
+
+    id data = response[@"data"];
     id identityID = [data isKindOfClass:NSDictionary.class] ? data[@"anon_id"] : nil;
     if ([identityID isKindOfClass:NSString.class] && [identityID length] > 0) {
       completion(identityID, nil);
