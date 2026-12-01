@@ -266,16 +266,23 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 - (void)identify:(NSString *)identityId completion:(nullable QONUserInfoCompletionHandler)completion {
   NSArray<QONUserInfoCompletionHandler> *cachedCompletions;
   NSUInteger cachedGeneration;
+  QONUser *cachedUser = nil;
+  NSError *cachedError = nil;
   @synchronized (self) {
     self.unhandledLogoutAvailable = NO;
     NSString *currentIdentityId = [self.userInfoService obtainCustomIdentityUserID];
     // An older SDK could cache the external ID on the installation UID.
-    BOOL canUseCachedIdentity = !self.identityInProgress &&
+    BOOL canUseCachedIdentity = self.launchingFinished && !self.identityInProgress &&
       [currentIdentityId isEqualToString:identityId] && [self.userInfoService hasSwitchedFromOriginalUser];
     [self addIdentityCompletion:identityId completion:completion];
     if (canUseCachedIdentity) {
       cachedCompletions = [self takeIdentityCompletions:identityId];
       cachedGeneration = self.identityGeneration;
+      if (cachedCompletions.count > 0) {
+        [self actualizeUserInfo];
+        cachedUser = self.user;
+        cachedError = self.launchError;
+      }
     } else {
 
       NSString *pendingID = self.pendingIdentityUserID;
@@ -318,11 +325,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   }
 
   if (cachedCompletions.count > 0) {
-    [self userInfo:^(QONUser *user, NSError *error) {
-      dispatch_async(dispatch_get_main_queue(), ^{
-        [self deliverIdentityCompletions:cachedCompletions generation:cachedGeneration user:user error:error];
-      });
-    }];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [self deliverIdentityCompletions:cachedCompletions generation:cachedGeneration user:cachedUser error:cachedError];
+    });
   }
 }
 
