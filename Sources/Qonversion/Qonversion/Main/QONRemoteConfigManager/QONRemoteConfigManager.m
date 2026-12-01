@@ -183,6 +183,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   QONRemoteConfig *cachedConfig;
   NSUInteger generationAtStart;
   @synchronized (self) {
+    generationAtStart = self.cacheGeneration;
     current = [self loadingStateForContextKey:contextKey] == loadingState;
     if (current) {
       if (!isUserStable || loadingState.isInProgress) {
@@ -192,7 +193,6 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
       cachedConfig = loadingState.loadedConfig;
       if (!cachedConfig) {
         loadingState.isInProgress = YES;
-        generationAtStart = self.cacheGeneration;
       }
     }
   }
