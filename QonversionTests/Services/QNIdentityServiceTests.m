@@ -149,6 +149,21 @@
   XCTAssertNotNil(returnedError);
 }
 
+- (void)testNumericTrueCanReturnAnIdentity {
+  NSDictionary *response = @{@"success": @1, @"data": @{@"anon_id": @"linked_uid"}};
+  OCMStub(([self.mockApiClient createIdentityForUserID:@"login"
+                                           anonUserID:@"uid_anonymous"
+                                           completion:[OCMArg invokeBlockWithArgs:response, [NSNull null], nil]]));
+
+  __block NSUInteger callbacks = 0;
+  [self.service identify:@"login" anonUserID:@"uid_anonymous" completion:^(NSString *result, NSError *error) {
+    callbacks++;
+    XCTAssertEqualObjects(result, @"linked_uid");
+    XCTAssertNil(error);
+  }];
+  XCTAssertEqual(callbacks, 1u);
+}
+
 - (void)testFailedEnvelopeCannotReturnAnIdentity {
   NSDictionary *response = @{@"success": @NO, @"data": @{@"anon_id": @"other-account"}};
   OCMStub(([self.mockApiClient createIdentityForUserID:@"login"
