@@ -37,11 +37,13 @@
 @interface QNProductCenterManager (IdentifyRemoteConfigTestPrivate)
 
 @property (nonatomic, assign) BOOL launchingFinished;
+@property (nonatomic, assign) BOOL awaitingRestoreResult;
 @property (nonatomic, strong) NSError *launchError;
 @property (nonatomic, strong) QNAPIClient *apiClient;
 @property (nonatomic, strong) QONLaunchResult *launchResult;
 
 - (void)processIdentity:(NSString *)identityId;
+- (void)handleRestoreCompletedTransactionsFinished;
 
 @end
 
@@ -321,6 +323,43 @@
   [self waitForIdentityCallbacks];
   XCTAssertTrue(_manager.launchingFinished);
   XCTAssertEqual(userInfoCalls, 1u);
+}
+
+- (void)testLastHistoricalRestoreLaunchCompletesQueuedUserInfo {
+  __block QNAPIClientDictCompletionHandler ordinaryLaunch;
+  __block QNAPIClientDictCompletionHandler historicalLaunch;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerInit completion:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained QNAPIClientDictCompletionHandler block;
+      [invocation getArgument:&block atIndex:3];
+      ordinaryLaunch = [block copy];
+    });
+  OCMStub([_mockClient launchRequest:QONRequestTriggerSyncHistoricalData completion:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained QNAPIClientDictCompletionHandler block;
+      [invocation getArgument:&block atIndex:3];
+      historicalLaunch = [block copy];
+    });
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  [_manager setApiClient:_mockClient];
+  [_manager launchWithTrigger:QONRequestTriggerInit completion:nil];
+  _manager.awaitingRestoreResult = YES;
+  [_manager handleRestoreCompletedTransactionsFinished];
+  XCTAssertNotNil(ordinaryLaunch);
+  XCTAssertNotNil(historicalLaunch);
+  if (!ordinaryLaunch || !historicalLaunch) return;
+
+  __block NSUInteger callbacks = 0;
+  [_manager userInfo:^(QONUser *user, NSError *error) {
+    XCTAssertNotNil(user);
+    XCTAssertNil(error);
+    callbacks++;
+  }];
+  NSDictionary *result = @{@"success": @YES, @"data": @{@"uid": @"installation_uid"}};
+  ordinaryLaunch(result, nil);
+  XCTAssertEqual(callbacks, 0u);
+  historicalLaunch(result, nil);
+  XCTAssertEqual(callbacks, 1u);
 }
 
 - (void)waitForIdentityCallbacks {

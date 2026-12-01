@@ -1285,6 +1285,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       weakSelf.launchResult = result;
       [weakSelf executeRestoreBlocksWithResult:result.entitlements error:error];
     }
+    [weakSelf executeUserBlocks];
   }];
 }
 
