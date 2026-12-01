@@ -51,6 +51,7 @@ typedef void(^QNStoreKitServiceReceiptFetchWithReceiptCompletionHandler)(NSStrin
 - (BOOL)paymentQueue:(SKPaymentQueue *)queue shouldAddStorePayment:(SKPayment *)payment forProduct:(SKProduct *)product;
 - (void)handleRestoredTransactions:(NSArray<SKPaymentTransaction *> *)transactions;
 - (void)handleExcessTransactions:(NSArray<SKPaymentTransaction *> *)transactions;
+- (void)handleTransactionsWithUnavailableProducts:(NSArray<SKPaymentTransaction *> *)transactions;
 #pragma clang diagnostic pop
 
 @end

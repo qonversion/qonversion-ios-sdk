@@ -121,6 +121,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 - (void)launchRequest:(QONRequestTrigger)requestTrigger
            completion:(QNAPIClientDictCompletionHandler)completion {
   NSDictionary *launchData = [self.requestSerializer launchData];
+  NSDictionary *enrichedData = [self enrichParameters:launchData];
 
   [self.rateLimiter validateRateLimit:QONRateLimitedRequestTypeInit
                                params:launchData
@@ -130,7 +131,6 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       return;
     }
 
-    NSDictionary *enrichedData = [self enrichParameters:launchData];
     NSURLRequest *request = [self.requestBuilder makeInitRequestWith:enrichedData requestTrigger:requestTrigger];
     [self processDictRequest:request completion:completion];
   }];

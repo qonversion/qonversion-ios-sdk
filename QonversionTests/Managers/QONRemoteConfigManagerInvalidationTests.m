@@ -222,6 +222,53 @@
   XCTAssertNil(self.manager.loadingStates[@"ctx"].loadedConfig);
 }
 
+- (void)testCallerWaitingForIdentityDoesNotJoinThePreviousUsersLoad {
+  __block BOOL stable = YES;
+  OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
+    [invocation setReturnValue:&stable];
+  });
+  OCMStub([self.mockUserPropertiesManager forceSendProperties:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QONUserPropertiesEmptyCompletionHandler completion;
+    [invocation getArgument:&completion atIndex:2];
+    if (completion) {
+      completion();
+    }
+  });
+  __block QONRemoteConfigCompletionHandler serviceReply;
+  OCMStub([self.mockService loadRemoteConfig:@"paywall" completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QONRemoteConfigCompletionHandler completion;
+    [invocation getArgument:&completion atIndex:3];
+    serviceReply = [completion copy];
+  });
+  QONRemoteConfig *previous = OCMClassMock([QONRemoteConfig class]);
+  QONRemoteConfig *fresh = OCMClassMock([QONRemoteConfig class]);
+  __block NSUInteger deliveries = 0;
+  [self.manager obtainRemoteConfigWithContextKey:@"paywall" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertEqual(config, previous);
+    deliveries++;
+  }];
+  XCTAssertNotNil(serviceReply);
+  stable = NO;
+  [self.manager obtainRemoteConfigWithContextKey:@"paywall" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertEqual(config, fresh);
+    XCTAssertNil(error);
+    deliveries++;
+  }];
+  if (serviceReply) {
+    serviceReply(previous, nil);
+  }
+  XCTAssertEqual(deliveries, 1u);
+  serviceReply = nil;
+  [self.manager invalidateRemoteConfigsCache];
+  stable = YES;
+  [self.manager handlePendingRequests];
+  XCTAssertNotNil(serviceReply);
+  if (serviceReply) {
+    serviceReply(fresh, nil);
+  }
+  XCTAssertEqual(deliveries, 2u);
+}
+
 - (void)testCacheHitDrainsQueuedCompletions {
   // given - a warm state that still carries a queued completion (e.g. a list
   // load cached into a state whose own load never fired it, or a completion

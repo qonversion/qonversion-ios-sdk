@@ -55,16 +55,17 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 }
 
 - (void)handlePendingRequests {
-  NSArray<NSString *> *keys;
+  NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *statesWithWaiters = [NSMutableDictionary new];
   @synchronized (self) {
-    keys = self.loadingStates.allKeys;
+    [self.loadingStates enumerateKeysAndObjectsUsingBlock:^(NSString *key, QONRemoteConfigLoadingState *state, BOOL *stop) {
+      if (state.completionsAwaitingStableUser.count > 0) {
+        statesWithWaiters[key] = state;
+      }
+    }];
   }
-  for (NSString *contextKey in keys) {
-    QONRemoteConfigLoadingState *loadingState = [self loadingStateForContextKey:contextKey];
-    if (loadingState && loadingState.completions.count > 0) {
-      [self obtainRemoteConfigWithContextKey:contextKey
-                                  completion:^(QONRemoteConfig * _Nullable remoteConfig, NSError * _Nullable error) {}];
-    }
+  for (NSString *contextKey in statesWithWaiters) {
+    [self obtainRemoteConfigWithContextKey:contextKey expectedState:statesWithWaiters[contextKey]
+                                completion:^(QONRemoteConfig *remoteConfig, NSError *error) {}];
   }
 
   NSArray<QONRemoteConfigListRequestData *> *requestsToSend;
@@ -86,7 +87,9 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     for (QONRemoteConfigLoadingState *state in self.loadingStates.allValues) {
       state.retryBaseline = nil;
       [completions addObjectsFromArray:state.completions];
+      [completions addObjectsFromArray:state.completionsAwaitingStableUser];
       [state.completions removeAllObjects];
+      [state.completionsAwaitingStableUser removeAllObjects];
     }
   }
   if (completions.count > 0) {
@@ -118,6 +121,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     [self.activeRequests removeAllObjects];
     for (QONRemoteConfigLoadingState *state in self.loadingStates.allValues) {
       [state.completions removeAllObjects];
+      [state.completionsAwaitingStableUser removeAllObjects];
     }
     self.loadingStates = [NSMutableDictionary new];
     cancelledLists = [self.listRequests copy];
@@ -149,15 +153,29 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 }
 
 - (void)obtainRemoteConfigWithContextKey:(NSString * _Nullable)contextKey completion:(QONRemoteConfigCompletionHandler)callback {
+  [self obtainRemoteConfigWithContextKey:contextKey expectedState:nil completion:callback];
+}
+
+- (void)obtainRemoteConfigWithContextKey:(NSString *)contextKey
+                          expectedState:(QONRemoteConfigLoadingState *)expectedState
+                             completion:(QONRemoteConfigCompletionHandler)callback {
   QONRemoteConfigLoadingState *loadingState;
   NSUUID *requestID = [NSUUID UUID];
+  BOOL registered;
   @synchronized (self) {
     loadingState = [self loadingStateForContextKey:contextKey];
-    if (!loadingState) {
-      loadingState = [QONRemoteConfigLoadingState new];
-      self.loadingStates[contextKey ?: kEmptyContextKey] = loadingState;
+    registered = !expectedState || loadingState == expectedState;
+    if (registered) {
+      if (!loadingState) {
+        loadingState = [QONRemoteConfigLoadingState new];
+        self.loadingStates[contextKey ?: kEmptyContextKey] = loadingState;
+      }
+      self.activeRequests[requestID] = [^(NSError *error) { callback(nil, error); } copy];
     }
-    self.activeRequests[requestID] = [^(NSError *error) { callback(nil, error); } copy];
+  }
+  if (!registered) {
+    run_block_on_main(callback, nil, [self targetingCancellationError]);
+    return;
   }
 
   __weak QONRemoteConfigManager *weakSelf = self;
@@ -181,10 +199,16 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     current = [self loadingStateForContextKey:contextKey] == loadingState;
     if (current) {
       queued = !isUserStable || loadingState.isInProgress;
-      if (queued) {
-        recheckStability = !isUserStable && !loadingState.isInProgress;
-        [loadingState.completions addObject:completion];
+      if (!isUserStable) {
+        recheckStability = YES;
+        [loadingState.completionsAwaitingStableUser addObject:completion];
       } else {
+        [loadingState.completions addObjectsFromArray:loadingState.completionsAwaitingStableUser];
+        [loadingState.completionsAwaitingStableUser removeAllObjects];
+      }
+      if (isUserStable && queued) {
+        [loadingState.completions addObject:completion];
+      } else if (!queued) {
         cachedConfig = loadingState.loadedConfig;
         if (cachedConfig) {
           cachedWaiters = [loadingState.completions copy];
@@ -329,7 +353,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
       }
       completion(result, nil);
     };
-    [self obtainRemoteConfigWithContextKey:contextKey completion:deliverToAll];
+    [self obtainRemoteConfigWithContextKey:contextKey expectedState:loadingState completion:deliverToAll];
     return;
   }
   [self completeRemoteConfigWaiters:waiters remoteConfig:remoteConfig error:nil];
@@ -356,7 +380,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 
 - (void)loadRemoteConfigList:(QONRemoteConfigListRequestData *)request states:(NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *)states {
   if (![self usesLoadingStates:states]) {
-    request.completion(nil, [self targetingCancellationError]);
+    run_block_on_main(request.completion, nil, [self targetingCancellationError]);
     return;
   }
   if (![self.productCenterManager isUserStable]) {
@@ -368,7 +392,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
       }
     }
     if (!queued) {
-      request.completion(nil, [self targetingCancellationError]);
+      run_block_on_main(request.completion, nil, [self targetingCancellationError]);
     } else if ([self.productCenterManager isUserStable]) {
       [self handlePendingRequests];
     }
@@ -385,7 +409,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     }
   }
   if (!registered) {
-    request.completion(nil, [self targetingCancellationError]);
+    run_block_on_main(request.completion, nil, [self targetingCancellationError]);
     return;
   }
   QONRemoteConfigListCompletionHandler callback = ^(QONRemoteConfigList *configs, NSError *error) {
@@ -503,6 +527,10 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 
   return ^(QONRemoteConfigList * _Nullable remoteConfigList, NSError * _Nullable error) {
     if (error) {
+      if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
+        deliver(nil, error);
+        return;
+      }
       [weakSelf actualizeFallbackData];
       if (weakSelf.fallbackData.remoteConfigList) {
         if (contextKeys) {

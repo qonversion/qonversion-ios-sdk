@@ -15,6 +15,7 @@
   self = [super init];
   if (self) {
     _completions = [NSMutableArray new];
+    _completionsAwaitingStableUser = [NSMutableArray new];
   }
   return self;
 }
