@@ -65,7 +65,7 @@ static NSString *const kEmptyContextKey = @"";
   }
 
   NSArray<QONRemoteConfigListRequestData *> *requestsToSend;
-  NSDictionary *states;
+  NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *states;
   @synchronized (self) {
     requestsToSend = [self.listRequests copy];
     [self.listRequests removeAllObjects];
@@ -73,15 +73,7 @@ static NSString *const kEmptyContextKey = @"";
   }
 
   for (QONRemoteConfigListRequestData *listRequest in requestsToSend) {
-    if (![self usesLoadingStates:states]) {
-      listRequest.completion(nil, [self accountCancellationError]);
-      continue;
-    }
-    if (listRequest.contextKeys) {
-      [self obtainRemoteConfigListWithContextKeys:listRequest.contextKeys includeEmptyContextKey:listRequest.includeEmptyContextKey completion:listRequest.completion];
-    } else {
-      [self obtainRemoteConfigList:listRequest.completion];
-    }
+    [self loadRemoteConfigList:listRequest states:states];
   }
 }
 
@@ -368,6 +360,10 @@ static NSString *const kEmptyContextKey = @"";
 }
 
 - (void)loadRemoteConfigList:(QONRemoteConfigListRequestData *)request states:(NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *)states {
+  if (![self usesLoadingStates:states]) {
+    request.completion(nil, [self accountCancellationError]);
+    return;
+  }
   if (![self.productCenterManager isUserStable]) {
     @synchronized (self) {
       if (self.loadingStates == states) {
