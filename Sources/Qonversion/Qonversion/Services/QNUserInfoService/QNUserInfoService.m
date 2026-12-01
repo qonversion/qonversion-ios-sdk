@@ -13,6 +13,7 @@
 #import "QNUserInfoMapperInterface.h"
 #import "QNAPIClient.h"
 
+static NSString *const kVerifiedIdentityBinding = @"com.qonversion.keys.verifiedIdentityBinding";
 
 @implementation QNUserInfoService
 
@@ -42,10 +43,16 @@
   [self.localStorage setString:userID forKey:kKeyQUserDefaultsUserID];
 }
 
-- (BOOL)hasSwitchedFromOriginalUser {
+- (BOOL)hasVerifiedIdentityOnSwitchedUser {
   NSString *originalUserID = [self.localStorage loadStringForKey:kKeyQUserDefaultsOriginalUserID];
   NSString *currentUserID = [self.localStorage loadStringForKey:kKeyQUserDefaultsUserID];
-  return originalUserID.length > 0 && currentUserID.length > 0 && ![originalUserID isEqualToString:currentUserID];
+  if (originalUserID.length == 0 || currentUserID.length == 0 || [originalUserID isEqualToString:currentUserID]) {
+    return NO;
+  }
+  id binding = [self.localStorage loadObjectForKey:kVerifiedIdentityBinding];
+  return [binding isKindOfClass:NSDictionary.class] &&
+    [currentUserID isEqual:binding[@"uid"]] &&
+    [[self obtainCustomIdentityUserID] isEqual:binding[@"externalID"]];
 }
 
 - (BOOL)logoutIfNeeded {
@@ -64,6 +71,7 @@
 - (void)deleteUser {
   [self.localStorage removeObjectForKey:kKeyQUserDefaultsUserID];
   [self.localStorage removeObjectForKey:kKeyQUserDefaultsOriginalUserID];
+  [self.localStorage removeObjectForKey:kVerifiedIdentityBinding];
 }
 
 - (NSString *)obtainCustomIdentityUserID {
@@ -72,6 +80,12 @@
 
 - (void)storeCustomIdentityUserID:(NSString *)userID {
   [self.localStorage setString:userID forKey:kKeyQUserDefaultsIdentityUserID];
+  NSString *uid = userID.length > 0 ? [self.localStorage loadStringForKey:kKeyQUserDefaultsUserID] : nil;
+  if (uid.length > 0) {
+    [self.localStorage storeObject:@{@"uid": uid, @"externalID": userID} forKey:kVerifiedIdentityBinding];
+  } else {
+    [self.localStorage removeObjectForKey:kVerifiedIdentityBinding];
+  }
 }
 
 #pragma mark - Private

@@ -506,6 +506,19 @@
   XCTAssertEqual(singleCalls, 1);
 }
 
+- (void)testTargetingChangeCancelsAQueuedConfig {
+  OCMStub([self.mockProductCenterManager isUserStable]).andReturn(NO);
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"Queued config was cancelled"];
+  [self.manager obtainRemoteConfigWithContextKey:@"paywall" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertNil(config);
+    XCTAssertEqualObjects(error.domain, NSURLErrorDomain);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [cancelled fulfill];
+  }];
+  [self.manager userHasBeenChanged];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+}
+
 - (void)testRateLimitedLoadDeliversBundledFallback {
   // given - a bundled fallback exists and a load is in flight
   [self stubUserStableAndImmediatePropertiesFlush];

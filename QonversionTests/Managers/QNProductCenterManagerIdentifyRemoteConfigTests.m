@@ -103,10 +103,19 @@
   OCMVerify([_mockIdentityManager identify:identityId completion:OCMOCK_ANY]);
 }
 
+- (void)testLegacyCachedExternalIDOnAnUnverifiedSwitchedUserRetriesIdentify {
+  NSString *identityId = @"login";
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(identityId);
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"restored_uid");
+  _manager.launchingFinished = YES;
+  [_manager identify:identityId completion:nil];
+  OCMVerify([_mockIdentityManager identify:identityId completion:OCMOCK_ANY]);
+}
+
 - (void)testCachedExternalIDOnSwitchedUserSkipsNetwork {
   NSString *identityId = @"login";
   OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(identityId);
-  OCMStub([_mockUserInfoService hasSwitchedFromOriginalUser]).andReturn(YES);
+  OCMStub([_mockUserInfoService hasVerifiedIdentityOnSwitchedUser]).andReturn(YES);
   _manager.launchingFinished = YES;
   OCMReject([_mockIdentityManager identify:OCMOCK_ANY completion:OCMOCK_ANY]);
 
@@ -220,7 +229,7 @@
   OCMVerify([_mockUserInfoService storeIdentity:linkedUID]);
   OCMVerify([_mockUserInfoService storeCustomIdentityUserID:identityId]);
   OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(identityId);
-  OCMStub([_mockUserInfoService hasSwitchedFromOriginalUser]).andReturn(YES);
+  OCMStub([_mockUserInfoService hasVerifiedIdentityOnSwitchedUser]).andReturn(YES);
   __block NSError *reportedError;
   [_manager identify:identityId completion:^(QONUser *user, NSError *error) {
     XCTAssertNil(user);
@@ -251,7 +260,7 @@
   NSError *identityError = [NSError errorWithDomain:@"test" code:42 userInfo:nil];
   OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(@"cached");
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"linked_uid");
-  OCMStub([_mockUserInfoService hasSwitchedFromOriginalUser]).andReturn(YES);
+  OCMStub([_mockUserInfoService hasVerifiedIdentityOnSwitchedUser]).andReturn(YES);
   OCMStub(([_mockIdentityManager identify:@"active"
                                completion:[OCMArg invokeBlockWithArgs:[NSNull null], identityError, nil]]));
   OCMReject([_mockIdentityManager identify:@"cached" completion:OCMOCK_ANY]);
@@ -329,7 +338,7 @@
   NSString *identityId = @"login";
   NSError *launchError = [NSError errorWithDomain:@"test" code:42 userInfo:nil];
   OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(identityId);
-  OCMStub([_mockUserInfoService hasSwitchedFromOriginalUser]).andReturn(YES);
+  OCMStub([_mockUserInfoService hasVerifiedIdentityOnSwitchedUser]).andReturn(YES);
   OCMStub(([_mockClient launchRequest:QONRequestTriggerIdentify
                           completion:[OCMArg invokeBlockWithArgs:[NSNull null], launchError, nil]]));
   [_manager setApiClient:_mockClient];
@@ -351,7 +360,7 @@
 - (void)testRestoreUidSwitchForcesIdentifyToRevalidateTheExternalID {
   __block NSString *cachedIdentity = @"cached";
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
-  OCMStub([_mockUserInfoService hasSwitchedFromOriginalUser]).andReturn(YES);
+  OCMStub([_mockUserInfoService hasVerifiedIdentityOnSwitchedUser]).andReturn(YES);
   OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained NSString *value = cachedIdentity;
     [invocation setReturnValue:&value];

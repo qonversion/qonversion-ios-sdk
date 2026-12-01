@@ -282,7 +282,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     NSString *currentIdentityId = [self.userInfoService obtainCustomIdentityUserID];
     // An older SDK could cache the external ID on the installation UID.
     BOOL canUseCachedIdentity = self.launchingFinished && !self.restoreInProgress && !self.identityInProgress && !self.launchError &&
-      [currentIdentityId isEqualToString:identityId] && [self.userInfoService hasSwitchedFromOriginalUser];
+      [currentIdentityId isEqualToString:identityId] && [self.userInfoService hasVerifiedIdentityOnSwitchedUser];
     [self addIdentityCompletion:identityId completion:completion];
     if (canUseCachedIdentity) {
       cachedCompletions = [self takeIdentityCompletions:identityId];
@@ -317,7 +317,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
               return;
             }
             NSString *cachedID = [manager.userInfoService obtainCustomIdentityUserID];
-            if (![cachedID isEqualToString:identityId] || ![manager.userInfoService hasSwitchedFromOriginalUser]) {
+            if (![cachedID isEqualToString:identityId] || ![manager.userInfoService hasVerifiedIdentityOnSwitchedUser]) {
               [manager processIdentity:identityId];
               return;
             }

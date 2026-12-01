@@ -81,7 +81,7 @@ static NSString *const kEmptyContextKey = @"";
       // stale success. Cleared before the drain so a re-entrant path cannot
       // re-read it.
       loadingState.retryBaseline = nil;
-      [self executeRemoteConfigCompletionsWithContextKey:contextKey remoteConfig:nil error:error];
+      [self executeRemoteConfigCompletionsWithLoadingState:loadingState remoteConfig:nil error:error];
     }
   }
 }
@@ -98,8 +98,27 @@ static NSString *const kEmptyContextKey = @"";
 }
 
 - (void)userHasBeenChanged {
-  [self bumpCacheGeneration];
-  self.loadingStates = [NSMutableDictionary new];
+  NSMutableArray<QONRemoteConfigCompletionHandler> *cancelled = [NSMutableArray new];
+  @synchronized (self) {
+    self.cacheGeneration++;
+    for (QONRemoteConfigLoadingState *state in self.loadingStates.allValues) {
+      [cancelled addObjectsFromArray:state.completions];
+      [state.completions removeAllObjects];
+    }
+    self.loadingStates = [NSMutableDictionary new];
+  }
+  if (cancelled.count > 0) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      NSError *error = [self targetingCancellationError];
+      for (QONRemoteConfigCompletionHandler completion in cancelled) {
+        completion(nil, error);
+      }
+    });
+  }
+}
+
+- (NSError *)targetingCancellationError {
+  return [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil];
 }
 
 // The increment is a read-modify-write: user changes fire from network
@@ -111,17 +130,35 @@ static NSString *const kEmptyContextKey = @"";
   }
 }
 
-- (void)obtainRemoteConfigWithContextKey:(NSString * _Nullable)contextKey completion:(QONRemoteConfigCompletionHandler)completion {
-  QONRemoteConfigLoadingState *loadingState = [self loadingStateForContextKey:contextKey];
-  if (loadingState == nil) {
-    loadingState = [QONRemoteConfigLoadingState new];
-    self.loadingStates[contextKey ?: kEmptyContextKey] = loadingState;
+- (void)obtainRemoteConfigWithContextKey:(NSString * _Nullable)contextKey completion:(QONRemoteConfigCompletionHandler)callback {
+  QONRemoteConfigLoadingState *loadingState;
+  @synchronized (self) {
+    loadingState = [self loadingStateForContextKey:contextKey];
+    if (!loadingState) {
+      loadingState = [QONRemoteConfigLoadingState new];
+      self.loadingStates[contextKey ?: kEmptyContextKey] = loadingState;
+    }
   }
 
+  __weak QONRemoteConfigManager *weakSelf = self;
+  __weak QONRemoteConfigLoadingState *weakState = loadingState;
+  QONRemoteConfigCompletionHandler completion = ^(QONRemoteConfig *config, NSError *error) {
+    QONRemoteConfigLoadingState *state = weakState;
+    if (state && [weakSelf loadingStateForContextKey:contextKey] == state) {
+      callback(config, error);
+    } else {
+      callback(nil, [weakSelf targetingCancellationError]);
+    }
+  };
   BOOL isUserStable = [self.productCenterManager isUserStable];
   if (!isUserStable || loadingState.isInProgress) {
-    [loadingState.completions addObject:completion];
-    
+    @synchronized (self) {
+      if ([self loadingStateForContextKey:contextKey] == loadingState) {
+        [loadingState.completions addObject:completion];
+        return;
+      }
+    }
+    completion(nil, [self targetingCancellationError]);
     return;
   }
   
@@ -139,16 +176,18 @@ static NSString *const kEmptyContextKey = @"";
     // completion queued while the user was unstable meets a warm cache on
     // replay) — drain them together with the direct caller, or they never
     // fire at all.
-    [self executeRemoteConfigCompletionsWithContextKey:contextKey remoteConfig:cachedConfig error:nil];
+    [self executeRemoteConfigCompletionsWithLoadingState:loadingState remoteConfig:cachedConfig error:nil];
     return completion(cachedConfig, nil);
   }
   
   loadingState.isInProgress = YES;
   NSUInteger generationAtStart = self.cacheGeneration;
 
-  __block __weak QONRemoteConfigManager *weakSelf = self;
-
   [self.userPropertiesManager forceSendProperties:^{
+    if ([weakSelf loadingStateForContextKey:contextKey] != loadingState) {
+      completion(nil, [weakSelf targetingCancellationError]);
+      return;
+    }
     [weakSelf.remoteConfigService loadRemoteConfig:contextKey completion:^(QONRemoteConfig * _Nullable remoteConfig, NSError * _Nullable error) {
       loadingState.isInProgress = NO;
       if (error) {
@@ -181,6 +220,10 @@ static NSString *const kEmptyContextKey = @"";
 }
 
 - (void)fireRemoteConfig:(QONRemoteConfig *)remoteConfig contextKey:(NSString *)contextKey loadingState:(QONRemoteConfigLoadingState *)loadingState error:(NSError *)error generation:(NSUInteger)generation isFallback:(BOOL)isFallback completion:(QONRemoteConfigCompletionHandler)completion {
+  if ([self loadingStateForContextKey:contextKey] != loadingState) {
+    completion(nil, [self targetingCancellationError]);
+    return;
+  }
   if (error) {
     QONRemoteConfig *baseline = loadingState.retryBaseline;
     loadingState.retryBaseline = nil;
@@ -188,11 +231,11 @@ static NSString *const kEmptyContextKey = @"";
       // A failed retry of a superseded load degrades to the baseline — a
       // real user-specific evaluation seconds old — for everyone, including
       // callers who joined during the retry window.
-      [self executeRemoteConfigCompletionsWithContextKey:contextKey remoteConfig:baseline error:nil];
+      [self executeRemoteConfigCompletionsWithLoadingState:loadingState remoteConfig:baseline error:nil];
       completion(baseline, nil);
       return;
     }
-    [self executeRemoteConfigCompletionsWithContextKey:contextKey remoteConfig:nil error:error];
+    [self executeRemoteConfigCompletionsWithLoadingState:loadingState remoteConfig:nil error:error];
     completion(nil, error);
     return;
   }
@@ -207,7 +250,7 @@ static NSString *const kEmptyContextKey = @"";
     QONRemoteConfig *baseline = loadingState.retryBaseline;
     loadingState.retryBaseline = nil;
     QONRemoteConfig *result = baseline ?: remoteConfig;
-    [self executeRemoteConfigCompletionsWithContextKey:contextKey remoteConfig:result error:nil];
+    [self executeRemoteConfigCompletionsWithLoadingState:loadingState remoteConfig:result error:nil];
     completion(result, nil);
     return;
   }
@@ -240,8 +283,11 @@ static NSString *const kEmptyContextKey = @"";
     // handlers prefer it over both the error and the bundled fallback,
     // reaching late joiners queued during the retry window too.
     loadingState.retryBaseline = remoteConfig;
-    NSArray<QONRemoteConfigCompletionHandler> *waiters = [loadingState.completions copy];
-    [loadingState.completions removeAllObjects];
+    NSArray<QONRemoteConfigCompletionHandler> *waiters;
+    @synchronized (self) {
+      waiters = [loadingState.completions copy];
+      [loadingState.completions removeAllObjects];
+    }
     QONRemoteConfig *baseline = remoteConfig;
     QONRemoteConfigCompletionHandler deliverToAll = ^(QONRemoteConfig * _Nullable freshConfig, NSError * _Nullable retryError) {
       QONRemoteConfig *result = freshConfig ?: baseline;
@@ -253,7 +299,7 @@ static NSString *const kEmptyContextKey = @"";
     [self obtainRemoteConfigWithContextKey:contextKey completion:deliverToAll];
     return;
   }
-  [self executeRemoteConfigCompletionsWithContextKey:contextKey remoteConfig:remoteConfig error:nil];
+  [self executeRemoteConfigCompletionsWithLoadingState:loadingState remoteConfig:remoteConfig error:nil];
   completion(remoteConfig, nil);
 }
 
@@ -350,21 +396,21 @@ static NSString *const kEmptyContextKey = @"";
   }
 }
 
-- (void)executeRemoteConfigCompletionsWithContextKey:(NSString *)contextKey remoteConfig:(QONRemoteConfig *)remoteConfig error:(NSError *)error {
-  QONRemoteConfigLoadingState *loadingState = [self loadingStateForContextKey:contextKey];
-  if (loadingState) {
-    NSArray *completions = [loadingState.completions copy];
+- (void)executeRemoteConfigCompletionsWithLoadingState:(QONRemoteConfigLoadingState *)loadingState remoteConfig:(QONRemoteConfig *)remoteConfig error:(NSError *)error {
+  NSArray<QONRemoteConfigCompletionHandler> *completions;
+  @synchronized (self) {
+    completions = [loadingState.completions copy];
     [loadingState.completions removeAllObjects];
-    
-    for (QONRemoteConfigCompletionHandler completion in completions) {
-      completion(remoteConfig, error);
-    }
+  }
+  for (QONRemoteConfigCompletionHandler completion in completions) {
+    completion(remoteConfig, error);
   }
 }
 
 - (QONRemoteConfigLoadingState *)loadingStateForContextKey:(NSString *)contextKey {
-  NSString *key = contextKey ?: kEmptyContextKey;
-  return self.loadingStates[key];
+  @synchronized (self) {
+    return self.loadingStates[contextKey ?: kEmptyContextKey];
+  }
 }
 
 - (QONRemoteConfigListCompletionHandler)remoteConfigListCompletionWrapper:(QONRemoteConfigListCompletionHandler)completion contextKeys:(NSArray *)contextKeys includeEmptyContextKey:(BOOL)includeEmptyContextKey {
