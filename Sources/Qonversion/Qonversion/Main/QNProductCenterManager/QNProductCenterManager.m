@@ -812,15 +812,14 @@ typedef void (^QNIdentityLaunchCompletionHandler)(QONLaunchResult *result, NSErr
       }
       self.awaitingRestoreResult = YES;
       self.restoreInProgress = YES;
-      self.storeKitRestoreInProgress = YES;
       self.restoredTransactions = nil;
       NSUInteger generation = self.identityGeneration;
       dispatch_async(dispatch_get_main_queue(), ^{
         @synchronized (self) {
-          if (!self.storeKitRestoreInProgress || !self.awaitingRestoreResult || generation != self.identityGeneration) {
-            self.storeKitRestoreInProgress = NO;
+          if (!self.awaitingRestoreResult || generation != self.identityGeneration) {
             return;
           }
+          self.storeKitRestoreInProgress = YES;
         }
         [self.storeKitService restore];
       });
@@ -1473,6 +1472,9 @@ typedef void (^QNIdentityLaunchCompletionHandler)(QONLaunchResult *result, NSErr
 
 - (void)handleRestoreCompletedTransactionsFinished {
   @synchronized (self) {
+    if (!self.storeKitRestoreInProgress) {
+      return;
+    }
     self.storeKitRestoreInProgress = NO;
     if (!self.awaitingRestoreResult) {
       return;
@@ -1519,6 +1521,9 @@ typedef void (^QNIdentityLaunchCompletionHandler)(QONLaunchResult *result, NSErr
   NSArray<QNRestoreCompletionHandler> *completions;
   NSUInteger generation;
   @synchronized (self) {
+    if (!self.storeKitRestoreInProgress) {
+      return;
+    }
     self.storeKitRestoreInProgress = NO;
     if (!self.awaitingRestoreResult) {
       return;

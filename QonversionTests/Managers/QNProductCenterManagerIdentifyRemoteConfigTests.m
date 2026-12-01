@@ -395,6 +395,34 @@
   [store stopMocking];
 }
 
+- (void)testNewAccountCanRestoreBeforeAnAbandonedStoreKitCallStarts {
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  __block NSUInteger restoreCalls = 0;
+  OCMStub([store restore]).andDo(^(NSInvocation *invocation) {
+    restoreCalls++;
+  });
+  __block NSUInteger oldCallbacks = 0;
+  __block NSUInteger newCallbacks = 0;
+  [_manager restoreTransactions:^(NSDictionary *result, NSError *error) {
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    oldCallbacks++;
+  }];
+  [_manager logout];
+  [_manager restoreTransactions:^(NSDictionary *result, NSError *error) {
+    XCTAssertEqual(error.code, 42);
+    newCallbacks++;
+  }];
+  XCTAssertEqual(restoreCalls, 0u);
+  [self waitForIdentityCallbacks];
+  XCTAssertEqual(restoreCalls, 1u);
+  XCTAssertEqual(oldCallbacks, 1u);
+  XCTAssertEqual(newCallbacks, 0u);
+  [_manager handleRestoreCompletedTransactionsFailed:[NSError errorWithDomain:@"test" code:42 userInfo:nil]];
+  XCTAssertEqual(newCallbacks, 1u);
+  [store stopMocking];
+}
+
 - (void)testNewAccountCanRestoreWhilePreviousHistoricalRequestIsStillPending {
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];
