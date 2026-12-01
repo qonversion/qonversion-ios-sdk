@@ -52,7 +52,11 @@ static NSString *const kEmptyContextKey = @"";
 }
 
 - (void)handlePendingRequests {
-  for (NSString *contextKey in self.loadingStates) {
+  NSArray<NSString *> *keys;
+  @synchronized (self) {
+    keys = self.loadingStates.allKeys;
+  }
+  for (NSString *contextKey in keys) {
     QONRemoteConfigLoadingState *loadingState = [self loadingStateForContextKey:contextKey];
     if (loadingState && loadingState.completions.count > 0) {
       [self obtainRemoteConfigWithContextKey:contextKey
@@ -60,15 +64,16 @@ static NSString *const kEmptyContextKey = @"";
     }
   }
 
-  NSArray<QONRemoteConfigListRequestData *> *requestsToSend = [self.listRequests copy];
-  [self.listRequests removeAllObjects];
+  NSArray<QONRemoteConfigListRequestData *> *requestsToSend;
+  NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *states;
+  @synchronized (self) {
+    requestsToSend = [self.listRequests copy];
+    [self.listRequests removeAllObjects];
+    states = self.loadingStates;
+  }
 
   for (QONRemoteConfigListRequestData *listRequest in requestsToSend) {
-    if (listRequest.contextKeys) {
-      [self obtainRemoteConfigListWithContextKeys:listRequest.contextKeys includeEmptyContextKey:listRequest.includeEmptyContextKey completion:listRequest.completion];
-    } else {
-      [self obtainRemoteConfigList:listRequest.completion];
-    }
+    [self loadRemoteConfigList:listRequest states:states];
   }
 }
 
@@ -98,7 +103,17 @@ static NSString *const kEmptyContextKey = @"";
 }
 
 - (void)userHasBeenChanged {
+  [self resetTargetingForAccountChangeCancellingQueuedLists:YES];
+}
+
+- (void)userHasBeenIdentified {
+  // Lists queued during identify follow its destination account.
+  [self resetTargetingForAccountChangeCancellingQueuedLists:NO];
+}
+
+- (void)resetTargetingForAccountChangeCancellingQueuedLists:(BOOL)cancelQueuedLists {
   NSMutableArray<QONRemoteConfigCompletionHandler> *cancelled = [NSMutableArray new];
+  NSArray<QONRemoteConfigListRequestData *> *cancelledLists = nil;
   @synchronized (self) {
     self.cacheGeneration++;
     for (QONRemoteConfigLoadingState *state in self.loadingStates.allValues) {
@@ -106,12 +121,19 @@ static NSString *const kEmptyContextKey = @"";
       [state.completions removeAllObjects];
     }
     self.loadingStates = [NSMutableDictionary new];
+    if (cancelQueuedLists) {
+      cancelledLists = [self.listRequests copy];
+      [self.listRequests removeAllObjects];
+    }
   }
-  if (cancelled.count > 0) {
+  if (cancelled.count > 0 || cancelledLists.count > 0) {
     dispatch_async(dispatch_get_main_queue(), ^{
       NSError *error = [self targetingCancellationError];
       for (QONRemoteConfigCompletionHandler completion in cancelled) {
         completion(nil, error);
+      }
+      for (QONRemoteConfigListRequestData *request in cancelledLists) {
+        request.completion(nil, error);
       }
     });
   }
@@ -311,63 +333,83 @@ static NSString *const kEmptyContextKey = @"";
 }
 
 - (void)obtainRemoteConfigListWithContextKeys:(NSArray<NSString *> *)contextKeys includeEmptyContextKey:(BOOL)includeEmptyContextKey completion:(QONRemoteConfigListCompletionHandler)completion {
-  NSMutableArray *allKeys = [contextKeys mutableCopy];
+  NSMutableArray<NSString *> *allKeys = [contextKeys mutableCopy];
   if (includeEmptyContextKey) {
     [allKeys addObject:kEmptyContextKey];
   }
   NSMutableArray<QONRemoteConfig *> *configs = [NSMutableArray new];
-  for (NSString *contextKey in allKeys) {
-    QONRemoteConfigLoadingState *loadingState = [self loadingStateForContextKey:contextKey];
-    if (loadingState && loadingState.loadedConfig) {
-      [configs addObject:loadingState.loadedConfig];
-    } else {
-      break;
+  NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *states;
+  @synchronized (self) {
+    states = self.loadingStates;
+    for (NSString *contextKey in allKeys) {
+      QONRemoteConfig *config = states[contextKey].loadedConfig;
+      if (!config) {
+        break;
+      }
+      [configs addObject:config];
     }
   }
 
   if (configs.count == allKeys.count) {
-    // Same as the single-key cache hit: serve the cached list, but flush
-    // pending properties so they are not swallowed by the hit. Gated on user
-    // stability (parity with the single-key path, which checks stability before
-    // its cache hit) so the flush cannot POST mid-identify to a switching uid.
     if ([self.productCenterManager isUserStable]) {
       [self.userPropertiesManager forceSendProperties:nil];
     }
-    QONRemoteConfigList *remoteConfigList = [[QONRemoteConfigList alloc] initWithRemoteConfigs:configs];
-    return completion(remoteConfigList, nil);
-  }
-
-  BOOL isUserStable = [self.productCenterManager isUserStable];
-  if (!isUserStable) {
-    QONRemoteConfigListRequestData *requestData = [[QONRemoteConfigListRequestData alloc] initWithContextKeys:contextKeys includeEmptyContextKey:includeEmptyContextKey completion:completion];
-    [self.listRequests addObject:requestData];
-    
+    if ([self usesLoadingStates:states]) {
+      completion([[QONRemoteConfigList alloc] initWithRemoteConfigs:configs], nil);
+    } else {
+      completion(nil, [self targetingCancellationError]);
+    }
     return;
   }
-  
-  __block __weak QONRemoteConfigManager *weakSelf = self;
-  
-  [self.userPropertiesManager forceSendProperties:^{
-    QONRemoteConfigListCompletionHandler completionWrapper = [weakSelf remoteConfigListCompletionWrapper:completion contextKeys:contextKeys includeEmptyContextKey:includeEmptyContextKey];
-    [weakSelf.remoteConfigService loadRemoteConfigList:contextKeys includeEmptyContextKey:includeEmptyContextKey completion:completionWrapper];
-  }];
+
+  QONRemoteConfigListRequestData *request = [[QONRemoteConfigListRequestData alloc] initWithContextKeys:contextKeys includeEmptyContextKey:includeEmptyContextKey completion:completion];
+  [self loadRemoteConfigList:request states:states];
 }
 
 - (void)obtainRemoteConfigList:(QONRemoteConfigListCompletionHandler)completion {
-  BOOL isUserStable = [self.productCenterManager isUserStable];
-  if (!isUserStable) {
-    QONRemoteConfigListRequestData *requestData = [[QONRemoteConfigListRequestData alloc] initWithCompletion:completion];
-    [self.listRequests addObject:requestData];
-    
+  NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *states;
+  @synchronized (self) {
+    states = self.loadingStates;
+  }
+  QONRemoteConfigListRequestData *request = [[QONRemoteConfigListRequestData alloc] initWithCompletion:completion];
+  [self loadRemoteConfigList:request states:states];
+}
+
+- (void)loadRemoteConfigList:(QONRemoteConfigListRequestData *)request states:(NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *)states {
+  if (![self usesLoadingStates:states]) {
+    request.completion(nil, [self targetingCancellationError]);
     return;
   }
-  
-  __block __weak QONRemoteConfigManager *weakSelf = self;
-  
+  if (![self.productCenterManager isUserStable]) {
+    @synchronized (self) {
+      if (self.loadingStates == states) {
+        [self.listRequests addObject:request];
+        return;
+      }
+    }
+    request.completion(nil, [self targetingCancellationError]);
+    return;
+  }
+
+  QONRemoteConfigListCompletionHandler completion = [self remoteConfigListCompletionWrapper:request.completion contextKeys:request.contextKeys includeEmptyContextKey:request.includeEmptyContextKey states:states];
+  __weak QONRemoteConfigManager *weakSelf = self;
   [self.userPropertiesManager forceSendProperties:^{
-    QONRemoteConfigListCompletionHandler completionWrapper = [weakSelf remoteConfigListCompletionWrapper:completion contextKeys:nil includeEmptyContextKey:YES];
-    [weakSelf.remoteConfigService loadRemoteConfigList:completionWrapper];
+    if (![weakSelf usesLoadingStates:states]) {
+      request.completion(nil, [weakSelf targetingCancellationError]);
+      return;
+    }
+    if (request.contextKeys) {
+      [weakSelf.remoteConfigService loadRemoteConfigList:request.contextKeys includeEmptyContextKey:request.includeEmptyContextKey completion:completion];
+    } else {
+      [weakSelf.remoteConfigService loadRemoteConfigList:completion];
+    }
   }];
+}
+
+- (BOOL)usesLoadingStates:(NSDictionary *)states {
+  @synchronized (self) {
+    return self.loadingStates == states;
+  }
 }
 
 - (void)attachUserToExperiment:(NSString *)experimentId groupId:(NSString *)groupId completion:(QONExperimentAttachCompletionHandler)completion {
@@ -420,11 +462,17 @@ static NSString *const kEmptyContextKey = @"";
   }
 }
 
-- (QONRemoteConfigListCompletionHandler)remoteConfigListCompletionWrapper:(QONRemoteConfigListCompletionHandler)completion contextKeys:(NSArray *)contextKeys includeEmptyContextKey:(BOOL)includeEmptyContextKey {
-  NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *localLoadingStates = self.loadingStates;
+- (QONRemoteConfigListCompletionHandler)remoteConfigListCompletionWrapper:(QONRemoteConfigListCompletionHandler)completion contextKeys:(NSArray *)contextKeys includeEmptyContextKey:(BOOL)includeEmptyContextKey states:(NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *)localLoadingStates {
   NSUInteger generationAtStart = self.cacheGeneration;
 
   __block __weak QONRemoteConfigManager *weakSelf = self;
+  QONRemoteConfigListCompletionHandler deliver = ^(QONRemoteConfigList *configs, NSError *error) {
+    if ([weakSelf usesLoadingStates:localLoadingStates]) {
+      completion(configs, error);
+    } else {
+      completion(nil, [weakSelf targetingCancellationError]);
+    }
+  };
 
   return ^(QONRemoteConfigList * _Nullable remoteConfigList, NSError * _Nullable error) {
     if (error) {
@@ -441,26 +489,28 @@ static NSString *const kEmptyContextKey = @"";
         // targeting evaluation — deliver it without caching (see the
         // single-key path), so the next call retries the network.
         QONVERSION_LOG(@"⚠️ Serving the bundled fallback remote config list — not a fresh targeting evaluation (%@)", error.localizedDescription);
-        completion(remoteConfigList, nil);
+        deliver(remoteConfigList, nil);
       } else {
-        completion(nil, error);
+        deliver(nil, error);
       }
       return;
     }
 
-    if (remoteConfigList && generationAtStart == weakSelf.cacheGeneration) {
+    @synchronized (weakSelf) {
       // Cache only when no invalidation happened while the list load was in
       // flight — pre-attach evaluations must not be re-cached as fresh. The
       // list is still delivered below either way.
-      for (QONRemoteConfig *remoteConfig in remoteConfigList.remoteConfigs) {
-        NSString *contextKey = remoteConfig.source.contextKey ?: kEmptyContextKey;
-        QONRemoteConfigLoadingState *loadingState = localLoadingStates[contextKey] ?: [QONRemoteConfigLoadingState new];
-        loadingState.loadedConfig = remoteConfig;
-        localLoadingStates[contextKey] = loadingState;
+      if (remoteConfigList && weakSelf.loadingStates == localLoadingStates && generationAtStart == weakSelf.cacheGeneration) {
+        for (QONRemoteConfig *remoteConfig in remoteConfigList.remoteConfigs) {
+          NSString *contextKey = remoteConfig.source.contextKey ?: kEmptyContextKey;
+          QONRemoteConfigLoadingState *loadingState = localLoadingStates[contextKey] ?: [QONRemoteConfigLoadingState new];
+          loadingState.loadedConfig = remoteConfig;
+          localLoadingStates[contextKey] = loadingState;
+        }
       }
     }
 
-    completion(remoteConfigList, nil);
+    deliver(remoteConfigList, nil);
   };
 }
 

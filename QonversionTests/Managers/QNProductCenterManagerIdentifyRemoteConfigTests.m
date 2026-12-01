@@ -46,6 +46,7 @@
 
 - (void)processIdentity:(NSString *)identityId;
 - (void)handleUserSwitchIfNeededWithResult:(QONLaunchResult *)result;
+- (void)handleRestoreCompletedTransactionsFinished;
 
 @end
 
@@ -217,6 +218,45 @@
   [store stopMocking];
 }
 
+- (void)testNewReceiptRestoreDrainsEntitlementsBeforeAnObsoleteLaunchReplies {
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  [_manager setApiClient:_mockClient];
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  NSMutableArray<QNAPIClientDictCompletionHandler> *replies = [NSMutableArray new];
+  OCMStub([_mockClient launchRequest:QONRequestTriggerRestore completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler block;
+    [invocation getArgument:&block atIndex:3];
+    [replies addObject:[block copy]];
+  });
+
+  [_manager restoreReceipt:nil];
+  [self waitForIdentityCallbacks];
+  [_manager logout];
+  [_manager restoreReceipt:nil];
+  [self waitForIdentityCallbacks];
+  XCTAssertEqual(replies.count, 2u);
+  if (replies.count != 2u) return;
+
+  __block BOOL checked = NO;
+  [_manager checkEntitlements:^(NSDictionary<NSString *, QONEntitlement *> *entitlements, NSError *error) {
+    XCTAssertNil(error);
+    XCTAssertTrue(entitlements[@"premium"].isActive);
+    checked = YES;
+  }];
+  replies[1](@{@"success": @YES, @"data": @{
+    @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[@{@"id": @"premium", @"active": @YES}]
+  }}, nil);
+  [self waitForIdentityCallbacks];
+  XCTAssertTrue(checked);
+  replies[0](@{@"success": @YES, @"data": @{@"uid": @"earlier_uid"}}, nil);
+  [self waitForIdentityCallbacks];
+  OCMVerify(never(), [_mockUserInfoService storeIdentity:@"earlier_uid"]);
+  [store stopMocking];
+}
+
 - (void)testEntitlementDrainWaitsIfIdentifyStartsBeforeItTakesTheQueue {
   _manager.launchingFinished = YES;
   [_manager setValue:@{@"old-access": [QONEntitlement new]} forKey:@"entitlements"];
@@ -235,6 +275,56 @@
   XCTAssertTrue(identityStarted);
   XCTAssertFalse(entitlementsDelivered);
   OCMVerify([_mockIdentityManager identify:@"login" completion:OCMOCK_ANY]);
+}
+
+- (void)testInitReplyFromBeforeLogoutCannotReplaceTheLaunchCache {
+  __block QNAPIClientDictCompletionHandler reply;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerInit completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler block;
+    [invocation getArgument:&block atIndex:3];
+    reply = [block copy];
+  });
+  [_manager setApiClient:_mockClient];
+  __block BOOL cancelled = NO;
+  [_manager launchWithTrigger:QONRequestTriggerInit completion:^(QONLaunchResult *result, NSError *error) {
+    cancelled = error.code == NSURLErrorCancelled;
+  }];
+  [_manager logout];
+  QONLaunchResult *current = [QONLaunchResult new];
+  [_manager setValue:current forKey:@"launchResult"];
+  XCTAssertNotNil(reply);
+  if (reply) {
+    reply(@{@"success": @YES, @"data": @{@"uid": @"previous_uid", @"timestamp": @1}}, nil);
+  }
+  XCTAssertTrue(cancelled);
+  XCTAssertEqual([_manager valueForKey:@"launchResult"], current);
+}
+
+- (void)testHistoricalRestoreReplyCannotSwitchTheUidAfterLogout {
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  [_manager setApiClient:_mockClient];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  __block QNAPIClientDictCompletionHandler reply;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerSyncHistoricalData completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler block;
+    [invocation getArgument:&block atIndex:3];
+    reply = [block copy];
+  });
+  __block BOOL cancelled = NO;
+  [_manager restoreTransactions:^(NSDictionary *entitlements, NSError *error) {
+    cancelled = error.code == NSURLErrorCancelled;
+  }];
+  [_manager handleRestoreCompletedTransactionsFinished];
+  [_manager logout];
+  XCTAssertNotNil(reply);
+  if (reply) {
+    reply(@{@"success": @YES, @"data": @{@"uid": @"earlier_uid"}}, nil);
+  }
+  [self waitForIdentityCallbacks];
+  OCMVerify(never(), [_mockUserInfoService storeIdentity:@"earlier_uid"]);
+  XCTAssertTrue(cancelled);
+  [store stopMocking];
 }
 
 - (void)testLegacyCachedExternalIDOnAnUnverifiedSwitchedUserRetriesIdentify {
@@ -455,7 +545,8 @@
   __block NSUInteger userInfoCalls = 0;
   [_manager userInfo:^(QONUser *user, NSError *error) {
     userInfoCalls++;
-    XCTAssertNil(error);
+    XCTAssertNil(user);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
   }];
   ordinaryLaunch(@{@"success": @YES, @"data": @{@"uid": @"original"}}, nil);
   XCTAssertEqual(userInfoCalls, 0u);
