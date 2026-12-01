@@ -50,7 +50,7 @@
   __block NSString *resultString;
   __block NSError *resultError;
   
-  NSDictionary *data = @{@"data": @{@"anon_id": identityID}};
+  NSDictionary *data = @{@"success": @YES, @"data": @{@"anon_id": identityID}};
   
   TestBlock testBlock = ^(NSInvocation *invocation) {
     void(^completioinBlock)(NSDictionary *data, NSError *error);
@@ -112,7 +112,7 @@
 
 - (void)testResponseWithUidDoesNotOverrideTransportError {
   NSError *transportError = [NSError errorWithDomain:@"test.transport" code:503 userInfo:nil];
-  NSDictionary *response = @{@"data": @{@"anon_id": @"uid_anonymous"}};
+  NSDictionary *response = @{@"success": @YES, @"data": @{@"anon_id": @"uid_anonymous"}};
   OCMStub(([self.mockApiClient createIdentityForUserID:@"login"
                                            anonUserID:@"uid_anonymous"
                                            completion:[OCMArg invokeBlockWithArgs:response, transportError, nil]]));
@@ -131,7 +131,7 @@
 }
 
 - (void)testResponseWithMalformedDataReturnsAnError {
-  NSDictionary *response = @{@"data": [NSNull null]};
+  NSDictionary *response = @{@"success": @YES, @"data": [NSNull null]};
   OCMStub(([self.mockApiClient createIdentityForUserID:@"login"
                                            anonUserID:@"uid_anonymous"
                                            completion:[OCMArg invokeBlockWithArgs:response, [NSNull null], nil]]));
@@ -164,6 +164,21 @@
   XCTAssertEqual(callbacks, 1u);
 }
 
+- (void)testEnvelopeWithoutSuccessCannotReturnAnIdentity {
+  NSDictionary *response = @{@"data": @{@"anon_id": @"other-account"}};
+  OCMStub(([self.mockApiClient createIdentityForUserID:@"login"
+                                           anonUserID:@"uid_anonymous"
+                                           completion:[OCMArg invokeBlockWithArgs:response, [NSNull null], nil]]));
+
+  __block NSUInteger callbacks = 0;
+  [self.service identify:@"login" anonUserID:@"uid_anonymous" completion:^(NSString *result, NSError *error) {
+    callbacks++;
+    XCTAssertNil(result);
+    XCTAssertNotNil(error);
+  }];
+  XCTAssertEqual(callbacks, 1u);
+}
+
 - (void)testFailureIdentity_emptyID {
   // given
   NSString *userID = @"random_user_id";
@@ -174,7 +189,7 @@
   __block NSString *resultString;
   __block NSError *resultError;
   
-  NSDictionary *data = @{@"data": @{@"anon_id": identityID}};
+  NSDictionary *data = @{@"success": @YES, @"data": @{@"anon_id": identityID}};
   
   TestBlock testBlock = ^(NSInvocation *invocation) {
     void(^completioinBlock)(NSDictionary *data, NSError *error);

@@ -35,6 +35,10 @@ static NSString * const kLaunchResult = @"qonversion.launch.result";
 static NSString * const kLaunchResultTimeStamp = @"qonversion.launch.result.timestamp";
 static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.suite";
 
+static BOOL QNHasUserID(id value) {
+  return [value isKindOfClass:NSString.class] && [value length] > 0;
+}
+
 typedef struct {
   NSUInteger accountGeneration;
   NSUInteger restoreAttempt;
@@ -422,7 +426,7 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
             }
             manager.accountGeneration++;
             [[QNAPIClient shared] setUserID:result];
-            [manager.remoteConfigManager userHasBeenChanged];
+            [manager.remoteConfigManager userHasBeenIdentified];
             [manager resetActualPermissionsCache];
             [manager launchWithTrigger:QONRequestTriggerIdentify completion:^(QONLaunchResult *result, NSError *error) {
               [weakSelf finishIdentity:identityId generation:generation error:error];
@@ -833,11 +837,13 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
         if (!error) {
           [self handleUserSwitchIfNeededWithResult:result];
         }
-        [self storeLaunchResultIfNeeded:result];
-        self.launchResult = result;
+        if (!error || (QNHasUserID(result.uid) && [result.uid isEqualToString:[self.userInfoService obtainUserID]])) {
+          [self storeLaunchResultIfNeeded:result];
+          self.launchResult = result;
+          entitlements = result.entitlements ?: @{};
+        }
         self.launchError = error;
         launchError = error;
-        entitlements = result.entitlements ?: @{};
       }
       completedGeneration = self.accountGeneration;
     }
@@ -1314,6 +1320,7 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 
 - (void)launchTrackingAccount:(QONRequestTrigger)requestTrigger completion:(QNAccountLaunchCompletionHandler)completion {
   BOOL identityLaunch = requestTrigger == QONRequestTriggerIdentify;
+  BOOL restoreLaunch = requestTrigger == QONRequestTriggerRestore || requestTrigger == QONRequestTriggerSyncHistoricalData;
   QNLaunchContext context;
   @synchronized (self) {
     self.launchingFinished = NO;
@@ -1368,6 +1375,14 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
         completion([[QONLaunchResult alloc] init], result.error, context);
         return;
       }
+      if (restoreLaunch) {
+        id uid = [result.data isKindOfClass:NSDictionary.class] ? result.data[@"uid"] : nil;
+        if (!QNHasUserID(uid)) {
+          NSError *invalid = [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
+          completion([QONLaunchResult new], invalid, context);
+          return;
+        }
+      }
 
       @synchronized (manager) {
         obsolete = context.accountGeneration != manager.accountGeneration;
@@ -1392,7 +1407,7 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     };
 
     // Identity and restore may start a launch under the account state lock.
-    if (identityLaunch || requestTrigger == QONRequestTriggerRestore || requestTrigger == QONRequestTriggerSyncHistoricalData) {
+    if (identityLaunch || restoreLaunch) {
       dispatch_async(dispatch_get_main_queue(), handleResponse);
     } else {
       handleResponse();
@@ -1525,6 +1540,12 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
             QONPurchaseResultCompletionHandler completion = nil;
             @synchronized (manager) {
               if (generation != manager.accountGeneration) {
+                // This request was already sent for its original SDK user.
+                [manager updateRetryForRequest:request transaction:transaction error:error];
+                if (!error && manager.launchMode == QONLaunchModeSubscriptionManagement &&
+                    ![QNMapper mapperObjectFrom:dict].error) {
+                  [manager.storeKitService finishTransaction:transaction];
+                }
                 [manager discardObsoletePurchase:transaction productID:productID purchase:purchase];
                 return;
               }
@@ -1636,8 +1657,7 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
                 return;
               }
               id uid = [mapped.data isKindOfClass:NSDictionary.class] ? mapped.data[@"uid"] : nil;
-              if (![uid isKindOfClass:NSString.class] || [uid length] == 0 ||
-                  ![uid isEqualToString:[manager.userInfoService obtainUserID]]) {
+              if (!QNHasUserID(uid) || ![uid isEqualToString:[manager.userInfoService obtainUserID]]) {
                 // Only a restore launch may adopt a different UID and publish its entitlements.
                 return;
               }
@@ -1926,7 +1946,7 @@ typedef void (^QNAccountLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (void)handleUserSwitchIfNeededWithResult:(QONLaunchResult *)result {
-  if (result.uid.length == 0) {
+  if (!QNHasUserID(result.uid)) {
     return;
   }
   NSArray<QONUserInfoCompletionHandler> *cancelled;

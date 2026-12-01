@@ -9,6 +9,7 @@
 #import "QNIdentityService.h"
 #import "QNAPIClient.h"
 #import "QONErrors.h"
+#import <CoreFoundation/CoreFoundation.h>
 
 @implementation QNIdentityService
 
@@ -21,7 +22,7 @@
 
     NSDictionary *response = [dict isKindOfClass:NSDictionary.class] ? dict : nil;
     id success = response[@"success"];
-    if (success && (![success isKindOfClass:NSNumber.class] || ![success boolValue])) {
+    if (success != (__bridge id)kCFBooleanTrue) {
       completion(nil, [QONErrors errorWithQONErrorCode:QONErrorCodeInternalError]);
       return;
     }

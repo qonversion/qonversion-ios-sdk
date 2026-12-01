@@ -562,6 +562,34 @@
   [self waitForExpectationsWithTimeout:1 handler:nil];
 }
 
+- (void)testQueuedRemoteConfigListFollowsASuccessfulIdentify {
+  __block BOOL stable = NO;
+  OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
+    BOOL value = stable;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([self.mockUserPropertiesManager forceSendProperties:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained dispatch_block_t completion;
+    [invocation getArgument:&completion atIndex:2];
+    if (completion) {
+      completion();
+    }
+  });
+  QONRemoteConfigList *identifiedList = [[QONRemoteConfigList alloc] initWithRemoteConfigs:@[]];
+  OCMStub(([self.mockService loadRemoteConfigList:[OCMArg invokeBlockWithArgs:identifiedList, [NSNull null], nil]]));
+  __block NSUInteger callbacks = 0;
+  [self.manager obtainRemoteConfigList:^(QONRemoteConfigList *configs, NSError *error) {
+    XCTAssertNil(error);
+    XCTAssertEqual(configs, identifiedList);
+    callbacks++;
+  }];
+  XCTAssertEqual(callbacks, 0u);
+  [self.manager userHasBeenIdentified];
+  stable = YES;
+  [self.manager handlePendingRequests];
+  XCTAssertEqual(callbacks, 1u);
+}
+
 - (void)testUserSwitchDuringPropertiesFlushDoesNotSendOldRemoteConfigList {
   OCMStub([self.mockProductCenterManager isUserStable]).andReturn(YES);
   __block dispatch_block_t flushed;

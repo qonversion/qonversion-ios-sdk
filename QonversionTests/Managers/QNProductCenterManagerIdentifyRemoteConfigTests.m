@@ -571,6 +571,39 @@
   [store stopMocking];
 }
 
+- (void)testReceiptRestoreRejectsResponseWithoutUID {
+  [self assertRestoreRejectsResponseWithoutUID:YES];
+}
+
+- (void)testHistoricalRestoreRejectsResponseWithoutUID {
+  [self assertRestoreRejectsResponseWithoutUID:NO];
+}
+
+- (void)assertRestoreRejectsResponseWithoutUID:(BOOL)receiptRestore {
+  id store = OCMClassMock([QNStoreKitService class]);
+  _manager.storeKitService = store;
+  [_manager setApiClient:_mockClient];
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  QONRequestTrigger trigger = receiptRestore ? QONRequestTriggerRestore : QONRequestTriggerSyncHistoricalData;
+  NSDictionary *response = @{@"success": @YES, @"data": @{@"timestamp": @1}};
+  OCMStub(([_mockClient launchRequest:trigger completion:[OCMArg invokeBlockWithArgs:response, [NSNull null], nil]]));
+  XCTestExpectation *failed = [self expectationWithDescription:@"Restore validates response ownership"];
+  QNRestoreCompletionHandler completion = ^(NSDictionary *entitlements, NSError *error) {
+    XCTAssertEqual(entitlements.count, 0u);
+    XCTAssertEqual(error.code, QONErrorCodeResponseParsingFailed);
+    [failed fulfill];
+  };
+  if (receiptRestore) {
+    [_manager restoreReceipt:completion];
+  } else {
+    [_manager restoreTransactions:completion];
+    [self waitForIdentityCallbacks];
+    [_manager handleRestoreCompletedTransactionsFinished];
+  }
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  [store stopMocking];
+}
+
 - (void)testFailedHistoricalRestoreCannotCarryTransactionsAcrossLogout {
   id store = OCMClassMock([QNStoreKitService class]);
   _manager.storeKitService = store;
@@ -1013,6 +1046,7 @@
 - (void)testObsoletePurchasedTransactionDoesNotReplaceNewAccountState {
   id store = OCMClassMock([QNStoreKitService class]);
   _manager.storeKitService = store;
+  _manager.launchMode = QONLaunchModeSubscriptionManagement;
   [_manager setApiClient:_mockClient];
   id product = OCMClassMock([SKProduct class]);
   OCMStub([product productIdentifier]).andReturn(@"purchase-product");
@@ -1038,6 +1072,7 @@
   }
   [self waitForIdentityCallbacks];
   XCTAssertEqual(_manager.launchResult, currentLaunch);
+  OCMVerify([store finishTransaction:transaction]);
   [store stopMocking];
 }
 

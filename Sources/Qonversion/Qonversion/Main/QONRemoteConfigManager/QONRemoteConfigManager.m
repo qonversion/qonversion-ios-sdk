@@ -105,8 +105,17 @@ static NSString *const kEmptyContextKey = @"";
 }
 
 - (void)userHasBeenChanged {
+  [self resetTargetingForAccountChangeCancellingQueuedLists:YES];
+}
+
+- (void)userHasBeenIdentified {
+  // Lists queued during identify follow its destination account.
+  [self resetTargetingForAccountChangeCancellingQueuedLists:NO];
+}
+
+- (void)resetTargetingForAccountChangeCancellingQueuedLists:(BOOL)cancelQueuedLists {
   NSMutableArray<QONRemoteConfigCompletionHandler> *cancelled = [NSMutableArray new];
-  NSArray<QONRemoteConfigListRequestData *> *cancelledLists;
+  NSArray<QONRemoteConfigListRequestData *> *cancelledLists = nil;
   @synchronized (self) {
     self.cacheGeneration++;
     for (QONRemoteConfigLoadingState *state in self.loadingStates.allValues) {
@@ -114,8 +123,10 @@ static NSString *const kEmptyContextKey = @"";
       [state.completions removeAllObjects];
     }
     self.loadingStates = [NSMutableDictionary new];
-    cancelledLists = [self.listRequests copy];
-    [self.listRequests removeAllObjects];
+    if (cancelQueuedLists) {
+      cancelledLists = [self.listRequests copy];
+      [self.listRequests removeAllObjects];
+    }
   }
   if (cancelled.count > 0 || cancelledLists.count > 0) {
     dispatch_async(dispatch_get_main_queue(), ^{
