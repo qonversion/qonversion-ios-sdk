@@ -398,6 +398,52 @@
   OCMVerifyAll(_mockLocalStorage);
 }
 
+- (void)testEarlierPermissionRefreshCannotOverwriteARestoreOnTheSameUid {
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  [_manager setApiClient:_mockClient];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  __block QNAPIClientDictCompletionHandler permissionReply;
+  __block QNAPIClientDictCompletionHandler restoreReply;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerActualizePermissions completion:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained QNAPIClientDictCompletionHandler block;
+      [invocation getArgument:&block atIndex:3];
+      permissionReply = [block copy];
+    });
+  OCMStub([_mockClient launchRequest:QONRequestTriggerRestore completion:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained QNAPIClientDictCompletionHandler block;
+      [invocation getArgument:&block atIndex:3];
+      restoreReply = [block copy];
+    });
+
+  __block NSUInteger callbacks = 0;
+  [_manager launchWithTrigger:QONRequestTriggerActualizePermissions completion:^(QONLaunchResult *result, NSError *error) {
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    callbacks++;
+  }];
+  [_manager restoreReceipt:nil];
+  [self waitForIdentityCallbacks];
+  XCTAssertNotNil(restoreReply);
+  if (restoreReply) {
+    restoreReply(@{@"success": @YES, @"data": @{
+      @"uid": @"installation_uid", @"timestamp": @2, @"permissions": @[@{@"id": @"restored", @"active": @YES}]
+    }}, nil);
+  }
+  XCTAssertNotNil(permissionReply);
+  if (permissionReply) {
+    permissionReply(@{@"success": @YES, @"data": @{
+      @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[@{@"id": @"earlier", @"active": @YES}]
+    }}, nil);
+  }
+  XCTAssertEqual(callbacks, 1u);
+  XCTAssertNotNil(_manager.launchResult.entitlements[@"restored"]);
+  XCTAssertNil(_manager.launchResult.entitlements[@"earlier"]);
+  [store stopMocking];
+}
+
 - (void)testCachedExternalIDOnOriginalUserRetriesIdentify {
   NSString *identityId = @"login";
   OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(identityId);

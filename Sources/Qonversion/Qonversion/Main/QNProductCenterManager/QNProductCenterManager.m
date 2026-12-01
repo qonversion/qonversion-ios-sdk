@@ -35,6 +35,8 @@ static NSString * const kLaunchResult = @"qonversion.launch.result";
 static NSString * const kLaunchResultTimeStamp = @"qonversion.launch.result.timestamp";
 static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.suite";
 
+typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSError *error, NSUInteger sequence);
+
 @interface QNProductCenterManager() <QNStoreKitServiceDelegate>
 
 @property (nonatomic, strong) id<QONDeferredPurchasesListener> deferredPurchasesListener;
@@ -76,6 +78,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 @property (nonatomic, assign) BOOL identityInProgress;
 @property (nonatomic, assign) NSUInteger identityGeneration;
 @property (nonatomic, assign) NSUInteger launchSequence;
+@property (nonatomic, assign) NSUInteger publishedLaunchSequence;
 @property (nonatomic, copy) NSString *activeIdentityUserID;
 @property (nonatomic, assign) BOOL unhandledLogoutAvailable;
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
@@ -248,7 +251,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     generation = self.identityGeneration;
   }
   
-  [self launch:requestTrigger identityGeneration:generation completion:^(QONLaunchResult * _Nonnull result, NSError * _Nullable error) {
+  [self launch:requestTrigger identityGeneration:generation completion:^(QONLaunchResult *result, NSError *error, NSUInteger sequence) {
     QNProductCenterManager *manager = weakSelf;
     if (requestTrigger == QONRequestTriggerRestore) {
       run_block_on_main(completion, result, error);
@@ -257,7 +260,8 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     BOOL requiresCurrentIdentity = [manager launchRequiresCurrentIdentity:requestTrigger];
     BOOL obsolete;
     @synchronized (manager) {
-      obsolete = requiresCurrentIdentity && generation != manager.identityGeneration;
+      obsolete = requiresCurrentIdentity && (generation != manager.identityGeneration ||
+          (sequence != 0 && sequence < manager.publishedLaunchSequence));
       if (!obsolete) {
         if (!error) {
           [manager storeLaunchResultIfNeeded:result];
@@ -268,7 +272,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     }
     if (obsolete) {
       if (requestTrigger != QONRequestTriggerIdentify) {
-        run_block_on_main(completion, [QONLaunchResult new], [manager identityCancellationError]);
+        if (requestTrigger != QONRequestTriggerProducts) {
+          run_block_on_main(completion, [QONLaunchResult new], [manager identityCancellationError]);
+        }
         [manager handlePendingRequests:nil];
         [manager resumeProductsAfterInterruptedLaunch];
       }
@@ -1197,12 +1203,16 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   @synchronized (self) {
     generation = self.identityGeneration;
   }
-  [self launch:requestTrigger identityGeneration:generation completion:completion];
+  [self launch:requestTrigger identityGeneration:generation completion:^(QONLaunchResult *result, NSError *error, NSUInteger sequence) {
+    if (completion) {
+      completion(result, error);
+    }
+  }];
 }
 
 - (void)launch:(QONRequestTrigger)requestTrigger
 identityGeneration:(NSUInteger)generation
-    completion:(QONLaunchCompletionHandler)completion {
+    completion:(QNTrackedLaunchCompletionHandler)completion {
   BOOL identityLaunch = requestTrigger == QONRequestTriggerIdentify;
   BOOL requiresCurrentIdentity = [self launchRequiresCurrentIdentity:requestTrigger];
   NSUInteger sequence = 0;
@@ -1218,7 +1228,8 @@ identityGeneration:(NSUInteger)generation
       QNProductCenterManager *manager = weakSelf;
       BOOL obsolete;
       @synchronized (manager) {
-        obsolete = requiresCurrentIdentity && generation != manager.identityGeneration;
+        obsolete = requiresCurrentIdentity && (generation != manager.identityGeneration ||
+          (sequence != 0 && sequence < manager.publishedLaunchSequence));
         if (!identityLaunch && sequence == manager.launchSequence) {
           manager.launchingFinished = YES;
           [[NSNotificationCenter defaultCenter] postNotificationName:kLaunchIsFinishedNotification object:manager];
@@ -1226,7 +1237,7 @@ identityGeneration:(NSUInteger)generation
       }
       if (obsolete) {
         if (!identityLaunch && completion) {
-          completion([QONLaunchResult new], [manager identityCancellationError]);
+          completion([QONLaunchResult new], [manager identityCancellationError], sequence);
         }
         return;
       }
@@ -1245,13 +1256,13 @@ identityGeneration:(NSUInteger)generation
             launchResult = [QNMapper fillLaunchResult:mappedResult.data];
           }
         }
-        completion(launchResult, error);
+        completion(launchResult, error, sequence);
         return;
       }
 
       QNMapperObject *result = [QNMapper mapperObjectFrom:dict];
       if (result.error) {
-        completion([[QONLaunchResult alloc] init], result.error);
+        completion([[QONLaunchResult alloc] init], result.error, sequence);
         return;
       }
 
@@ -1261,14 +1272,18 @@ identityGeneration:(NSUInteger)generation
         if (![uid isKindOfClass:NSString.class] || [uid length] == 0 || ![uid isEqualToString:currentUID] ||
             ![manager hasCompletePermissions:result.data[@"permissions"]]) {
           NSError *invalid = [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
-          completion([QONLaunchResult new], invalid);
+          completion([QONLaunchResult new], invalid, sequence);
           return;
         }
       }
 
       @synchronized (manager) {
-        obsolete = requiresCurrentIdentity && generation != manager.identityGeneration;
+        obsolete = requiresCurrentIdentity && (generation != manager.identityGeneration ||
+          (sequence != 0 && sequence < manager.publishedLaunchSequence));
         if (!obsolete) {
+          if (sequence != 0 && requiresCurrentIdentity) {
+            manager.publishedLaunchSequence = sequence;
+          }
           manager.user = [QNMapper fillUser:result.data];
           manager.productsEntitlementsRelation = [QNMapper mapProductsEntitlementsRelation:result.data];
           [manager.persistentStorage storeObject:manager.productsEntitlementsRelation forKey:kKeyQUserDefaultsProductsPermissionsRelation];
@@ -1276,13 +1291,13 @@ identityGeneration:(NSUInteger)generation
       }
       if (obsolete) {
         if (!identityLaunch) {
-          completion([QONLaunchResult new], [manager identityCancellationError]);
+          completion([QONLaunchResult new], [manager identityCancellationError], sequence);
         }
         return;
       }
 
       QONLaunchResult *launchResult = [QNMapper fillLaunchResult:result.data];
-      completion(launchResult, nil);
+      completion(launchResult, nil, sequence);
 
       static dispatch_once_t onceToken;
       dispatch_once(&onceToken, ^{
@@ -1622,19 +1637,21 @@ identityGeneration:(NSUInteger)generation
 }
 
 - (NSDictionary<NSString *, QONEntitlement *> * _Nullable)getActualEntitlementsForDefaultState:(BOOL)defaultState {
-  if (self.entitlements) {
+  @synchronized (self) {
+    if (self.entitlements) {
+      return self.entitlements;
+    }
+
+    NSDictionary<NSString *, QONEntitlement *> *entitlements = [self.persistentStorage loadObjectForKey:kKeyQUserDefaultsPermissions];
+    NSTimeInterval cachedPermissionsTimestamp = [self cachedPermissionsTimestamp];
+    BOOL isCacheOutdated = [QNUtils isPermissionsOutdatedForDefaultState:defaultState cacheDataTimeInterval:cachedPermissionsTimestamp cacheLifetime:self.cacheLifetime];
+
+    if (!isCacheOutdated) {
+      self.entitlements = entitlements;
+    }
+
     return self.entitlements;
   }
-  
-  NSDictionary<NSString *, QONEntitlement *> *entitlements = [self.persistentStorage loadObjectForKey:kKeyQUserDefaultsPermissions];
-  NSTimeInterval cachedPermissionsTimestamp = [self cachedPermissionsTimestamp];
-  BOOL isCacheOutdated = [QNUtils isPermissionsOutdatedForDefaultState:defaultState cacheDataTimeInterval:cachedPermissionsTimestamp cacheLifetime:self.cacheLifetime];
-
-  if (!isCacheOutdated) {
-    self.entitlements = entitlements;
-  }
-  
-  return self.entitlements;
 }
 
 - (NSTimeInterval)cachedPermissionsTimestamp {
