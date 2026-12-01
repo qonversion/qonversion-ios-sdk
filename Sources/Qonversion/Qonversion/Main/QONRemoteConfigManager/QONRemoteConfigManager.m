@@ -21,11 +21,13 @@
 #import "QNUtils.h"
 
 static NSString *const kEmptyContextKey = @"";
+typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 
 @interface QONRemoteConfigManager ()
 
 @property (nonatomic, strong) NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *loadingStates;
 @property (nonatomic, strong) NSMutableArray<QONRemoteConfigListRequestData *> *listRequests;
+@property (nonatomic, strong) NSMutableDictionary<NSUUID *, QONRemoteConfigCancellationHandler> *activeRequests;
 @property (nonatomic, strong) QONFallbackObject *fallbackData;
 
 // Bumped on every cache invalidation (attach/detach, user change). Loads
@@ -45,6 +47,7 @@ static NSString *const kEmptyContextKey = @"";
     _remoteConfigService = [QONRemoteConfigService new];
     _loadingStates = [NSMutableDictionary new];
     _listRequests = [NSMutableArray new];
+    _activeRequests = [NSMutableDictionary new];
     _fallbackService = [QONFallbackService new];
   }
   
@@ -112,12 +115,13 @@ static NSString *const kEmptyContextKey = @"";
 }
 
 - (void)resetTargetingForAccountChangeCancellingQueuedLists:(BOOL)cancelQueuedLists {
-  NSMutableArray<QONRemoteConfigCompletionHandler> *cancelled = [NSMutableArray new];
+  NSArray<QONRemoteConfigCancellationHandler> *cancelled;
   NSArray<QONRemoteConfigListRequestData *> *cancelledLists = nil;
   @synchronized (self) {
     self.cacheGeneration++;
+    cancelled = self.activeRequests.allValues;
+    [self.activeRequests removeAllObjects];
     for (QONRemoteConfigLoadingState *state in self.loadingStates.allValues) {
-      [cancelled addObjectsFromArray:state.completions];
       [state.completions removeAllObjects];
     }
     self.loadingStates = [NSMutableDictionary new];
@@ -129,8 +133,8 @@ static NSString *const kEmptyContextKey = @"";
   if (cancelled.count > 0 || cancelledLists.count > 0) {
     dispatch_async(dispatch_get_main_queue(), ^{
       NSError *error = [self targetingCancellationError];
-      for (QONRemoteConfigCompletionHandler completion in cancelled) {
-        completion(nil, error);
+      for (QONRemoteConfigCancellationHandler cancellation in cancelled) {
+        cancellation(error);
       }
       for (QONRemoteConfigListRequestData *request in cancelledLists) {
         request.completion(nil, error);
@@ -141,6 +145,14 @@ static NSString *const kEmptyContextKey = @"";
 
 - (NSError *)targetingCancellationError {
   return [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil];
+}
+
+- (BOOL)takeActiveRequest:(NSUUID *)requestID {
+  @synchronized (self) {
+    BOOL active = self.activeRequests[requestID] != nil;
+    [self.activeRequests removeObjectForKey:requestID];
+    return active;
+  }
 }
 
 // The increment is a read-modify-write: user changes fire from network
@@ -154,17 +166,22 @@ static NSString *const kEmptyContextKey = @"";
 
 - (void)obtainRemoteConfigWithContextKey:(NSString * _Nullable)contextKey completion:(QONRemoteConfigCompletionHandler)callback {
   QONRemoteConfigLoadingState *loadingState;
+  NSUUID *requestID = [NSUUID UUID];
   @synchronized (self) {
     loadingState = [self loadingStateForContextKey:contextKey];
     if (!loadingState) {
       loadingState = [QONRemoteConfigLoadingState new];
       self.loadingStates[contextKey ?: kEmptyContextKey] = loadingState;
     }
+    self.activeRequests[requestID] = [^(NSError *error) { callback(nil, error); } copy];
   }
 
   __weak QONRemoteConfigManager *weakSelf = self;
   __weak QONRemoteConfigLoadingState *weakState = loadingState;
   QONRemoteConfigCompletionHandler completion = ^(QONRemoteConfig *config, NSError *error) {
+    if (![weakSelf takeActiveRequest:requestID]) {
+      return;
+    }
     QONRemoteConfigLoadingState *state = weakState;
     if (state && [weakSelf loadingStateForContextKey:contextKey] == state) {
       callback(config, error);
@@ -391,11 +408,28 @@ static NSString *const kEmptyContextKey = @"";
     return;
   }
 
-  QONRemoteConfigListCompletionHandler completion = [self remoteConfigListCompletionWrapper:request.completion contextKeys:request.contextKeys includeEmptyContextKey:request.includeEmptyContextKey states:states];
   __weak QONRemoteConfigManager *weakSelf = self;
+  NSUUID *requestID = [NSUUID UUID];
+  BOOL registered;
+  @synchronized (self) {
+    registered = self.loadingStates == states;
+    if (registered) {
+      self.activeRequests[requestID] = [^(NSError *error) { request.completion(nil, error); } copy];
+    }
+  }
+  if (!registered) {
+    request.completion(nil, [self targetingCancellationError]);
+    return;
+  }
+  QONRemoteConfigListCompletionHandler callback = ^(QONRemoteConfigList *configs, NSError *error) {
+    if ([weakSelf takeActiveRequest:requestID]) {
+      request.completion(configs, error);
+    }
+  };
+  QONRemoteConfigListCompletionHandler completion = [self remoteConfigListCompletionWrapper:callback contextKeys:request.contextKeys includeEmptyContextKey:request.includeEmptyContextKey states:states];
   [self.userPropertiesManager forceSendProperties:^{
     if (![weakSelf usesLoadingStates:states]) {
-      request.completion(nil, [weakSelf targetingCancellationError]);
+      callback(nil, [weakSelf targetingCancellationError]);
       return;
     }
     if (request.contextKeys) {
