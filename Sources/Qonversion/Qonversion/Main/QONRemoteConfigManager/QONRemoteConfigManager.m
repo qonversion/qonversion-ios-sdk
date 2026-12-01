@@ -183,6 +183,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   BOOL queued = NO;
   BOOL recheckStability = NO;
   QONRemoteConfig *cachedConfig;
+  NSArray<QONRemoteConfigCompletionHandler> *cachedWaiters;
   NSUInteger generationAtStart;
   @synchronized (self) {
     generationAtStart = self.cacheGeneration;
@@ -194,7 +195,11 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
         [loadingState.completions addObject:completion];
       } else {
         cachedConfig = loadingState.loadedConfig;
-        if (!cachedConfig) {
+        if (cachedConfig) {
+          cachedWaiters = [loadingState.completions copy];
+          [loadingState.completions removeAllObjects];
+          loadingState.retryBaseline = nil;
+        } else {
           loadingState.isInProgress = YES;
         }
       }
@@ -216,15 +221,12 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     // call must still reach the server — otherwise a cache hit swallows both
     // the property flush and the request.
     [self.userPropertiesManager forceSendProperties:nil];
-    // A retry resolved by a warm cache consumes its stashed baseline — a
-    // leftover stash must not resurface on a later, unrelated failure.
-    loadingState.retryBaseline = nil;
     // Queued completions can be stranded on a warm state (e.g. a list load
     // re-caches a key whose superseded single-key load was re-issued, or a
     // completion queued while the user was unstable meets a warm cache on
     // replay) — drain them together with the direct caller, or they never
     // fire at all.
-    [self executeRemoteConfigCompletionsWithLoadingState:loadingState remoteConfig:cachedConfig error:nil];
+    [self completeRemoteConfigWaiters:cachedWaiters remoteConfig:cachedConfig error:nil];
     return completion(cachedConfig, nil);
   }
   
@@ -234,9 +236,6 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
       return;
     }
     [weakSelf.remoteConfigService loadRemoteConfig:contextKey completion:^(QONRemoteConfig * _Nullable remoteConfig, NSError * _Nullable error) {
-      @synchronized (weakSelf) {
-        loadingState.isInProgress = NO;
-      }
       if (error) {
         BOOL cancelled = [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled;
         if (!cancelled && error.shouldFireFallback) {
@@ -268,23 +267,32 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 }
 
 - (void)fireRemoteConfig:(QONRemoteConfig *)remoteConfig contextKey:(NSString *)contextKey loadingState:(QONRemoteConfigLoadingState *)loadingState error:(NSError *)error generation:(NSUInteger)generation isFallback:(BOOL)isFallback completion:(QONRemoteConfigCompletionHandler)completion {
-  if ([self loadingStateForContextKey:contextKey] != loadingState) {
+  NSArray<QONRemoteConfigCompletionHandler> *waiters;
+  QONRemoteConfig *baseline;
+  BOOL current;
+  @synchronized (self) {
+    current = [self loadingStateForContextKey:contextKey] == loadingState;
+    waiters = [loadingState.completions copy];
+    [loadingState.completions removeAllObjects];
+    baseline = loadingState.retryBaseline;
+    loadingState.retryBaseline = nil;
+    loadingState.isInProgress = NO;
+  }
+  if (!current) {
     completion(nil, [self targetingCancellationError]);
     return;
   }
   if (error) {
-    QONRemoteConfig *baseline = loadingState.retryBaseline;
-    loadingState.retryBaseline = nil;
     BOOL cancelled = [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled;
     if (baseline && !cancelled) {
       // A failed retry of a superseded load degrades to the baseline — a
       // real user-specific evaluation seconds old — for everyone, including
       // callers who joined during the retry window.
-      [self executeRemoteConfigCompletionsWithLoadingState:loadingState remoteConfig:baseline error:nil];
+      [self completeRemoteConfigWaiters:waiters remoteConfig:baseline error:nil];
       completion(baseline, nil);
       return;
     }
-    [self executeRemoteConfigCompletionsWithLoadingState:loadingState remoteConfig:nil error:error];
+    [self completeRemoteConfigWaiters:waiters remoteConfig:nil error:error];
     completion(nil, error);
     return;
   }
@@ -296,16 +304,12 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     // invalidation. No re-issue either: the network just failed. A stashed
     // retry baseline outranks the bundle: a real user-specific evaluation
     // seconds old beats shipped-in-binary defaults.
-    QONRemoteConfig *baseline = loadingState.retryBaseline;
-    loadingState.retryBaseline = nil;
     QONRemoteConfig *result = baseline ?: remoteConfig;
-    [self executeRemoteConfigCompletionsWithLoadingState:loadingState remoteConfig:result error:nil];
+    [self completeRemoteConfigWaiters:waiters remoteConfig:result error:nil];
     completion(result, nil);
     return;
   }
 
-  // A successful (or delivered-as-is) response supersedes any stashed baseline.
-  loadingState.retryBaseline = nil;
   NSUInteger currentGeneration = self.cacheGeneration;
   if (generation == currentGeneration) {
     // Cache only when no invalidation happened while the load was in flight —
@@ -332,12 +336,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     // handlers prefer it over both the error and the bundled fallback,
     // reaching late joiners queued during the retry window too.
     loadingState.retryBaseline = remoteConfig;
-    NSArray<QONRemoteConfigCompletionHandler> *waiters;
-    @synchronized (self) {
-      waiters = [loadingState.completions copy];
-      [loadingState.completions removeAllObjects];
-    }
-    QONRemoteConfig *baseline = remoteConfig;
+    QONRemoteConfig *retryBaseline = remoteConfig;
     QONRemoteConfigCompletionHandler deliverToAll = ^(QONRemoteConfig * _Nullable freshConfig, NSError * _Nullable retryError) {
       if ([retryError.domain isEqualToString:NSURLErrorDomain] && retryError.code == NSURLErrorCancelled) {
         for (QONRemoteConfigCompletionHandler waiter in waiters) {
@@ -346,7 +345,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
         completion(nil, retryError);
         return;
       }
-      QONRemoteConfig *result = freshConfig ?: baseline;
+      QONRemoteConfig *result = freshConfig ?: retryBaseline;
       for (QONRemoteConfigCompletionHandler waiter in waiters) {
         waiter(result, nil);
       }
@@ -355,7 +354,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     [self obtainRemoteConfigWithContextKey:contextKey completion:deliverToAll];
     return;
   }
-  [self executeRemoteConfigCompletionsWithLoadingState:loadingState remoteConfig:remoteConfig error:nil];
+  [self completeRemoteConfigWaiters:waiters remoteConfig:remoteConfig error:nil];
   completion(remoteConfig, nil);
 }
 
@@ -497,13 +496,9 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   }
 }
 
-- (void)executeRemoteConfigCompletionsWithLoadingState:(QONRemoteConfigLoadingState *)loadingState remoteConfig:(QONRemoteConfig *)remoteConfig error:(NSError *)error {
-  NSArray<QONRemoteConfigCompletionHandler> *completions;
-  @synchronized (self) {
-    completions = [loadingState.completions copy];
-    [loadingState.completions removeAllObjects];
-  }
-  for (QONRemoteConfigCompletionHandler completion in completions) {
+- (void)completeRemoteConfigWaiters:(NSArray<QONRemoteConfigCompletionHandler> *)waiters
+                       remoteConfig:(QONRemoteConfig *)remoteConfig error:(NSError *)error {
+  for (QONRemoteConfigCompletionHandler completion in waiters) {
     completion(remoteConfig, error);
   }
 }
