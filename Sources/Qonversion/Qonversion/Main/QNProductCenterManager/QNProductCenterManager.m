@@ -68,6 +68,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 @property (nonatomic, copy) NSDictionary<NSString *, QONPurchaseOptions *> *processingPurchaseOptions;
 
 @property (nonatomic, assign) BOOL launchingFinished;
+@property (nonatomic, assign) NSUInteger launchesInProgress;
 @property (nonatomic, assign) BOOL productsLoading;
 @property (nonatomic, assign) BOOL restoreInProgress;
 @property (nonatomic, assign) BOOL receiptRestoreInProgress;
@@ -370,30 +371,32 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   NSArray<QONUserInfoCompletionHandler> *completions;
   NSArray<QONEntitlementsCompletionHandler> *entitlementCompletions = nil;
   QONUser *user = nil;
+  BOOL anotherIdentityIsPending;
   @synchronized (self) {
     if (generation != self.identityGeneration) {
       return;
     }
     self.identityInProgress = NO;
     self.activeIdentityUserID = nil;
-    if ([self.pendingIdentityUserID isEqualToString:identityId]) {
+    anotherIdentityIsPending = self.pendingIdentityUserID && ![self.pendingIdentityUserID isEqualToString:identityId];
+    if (!anotherIdentityIsPending) {
       self.pendingIdentityUserID = nil;
     }
     completions = [self takeIdentityCompletions:identityId];
-    if (error) {
+    if (error && !anotherIdentityIsPending) {
       entitlementCompletions = [self.entitlementsBlocks copy];
       [self.entitlementsBlocks removeAllObjects];
-    } else {
+    } else if (!error) {
       [self actualizeUserInfo];
       user = self.user;
     }
   }
 
-  if (error) {
+  if (error && !anotherIdentityIsPending) {
     [self.remoteConfigManager userChangingRequestFailedWithError:error];
     [self fireEntitlementsBlocks:entitlementCompletions result:@{} error:error];
   }
-  [self handlePendingRequests:error];
+  [self handlePendingRequests:anotherIdentityIsPending ? nil : error];
 
   [self deliverIdentityCompletions:completions generation:generation user:user error:error];
 }
@@ -412,12 +415,14 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     self.pendingIdentityUserID = nil;
     if (interruptedLaunch) {
       self.identityLaunchInProgress = NO;
-      self.launchingFinished = YES;
+      self.launchesInProgress--;
+      self.launchingFinished = self.launchesInProgress == 0;
     }
     canFinishUserInfo = interruptedIdentity && self.launchingFinished;
     pendingCompletions = self.pendingIdentityBlocks.allValues;
     [self.pendingIdentityBlocks removeAllObjects];
 
+    BOOL hadIdentity = [self.userInfoService obtainCustomIdentityUserID].length > 0;
     [self.userInfoService storeCustomIdentityUserID:nil];
     if ([self.identityManager logoutIfNeeded]) {
       self.unhandledLogoutAvailable = YES;
@@ -425,6 +430,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       NSString *userID = [self.userInfoService obtainUserID];
       [[QNAPIClient shared] setUserID:userID];
       [self resetActualPermissionsCache];
+    } else if (hadIdentity) {
+      // Identity-targeted configurations may change even when the UID does not.
+      [self.remoteConfigManager invalidateRemoteConfigsCache];
     }
   }
 
@@ -754,7 +762,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   QONUser *user;
   NSError *error;
   @synchronized (self) {
-    if (self.userInfoBlocks.count == 0) {
+    if (!self.launchingFinished || self.userInfoBlocks.count == 0) {
       return;
     }
     blocks = [self.userInfoBlocks copy];
@@ -1011,7 +1019,10 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   NSUInteger generation;
   @synchronized (self) {
     self.launchingFinished = NO;
-    self.identityLaunchInProgress = identityLaunch;
+    self.launchesInProgress++;
+    if (identityLaunch) {
+      self.identityLaunchInProgress = YES;
+    }
     generation = self.identityGeneration;
   }
 
@@ -1023,8 +1034,11 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
         if (identityLaunch && generation != manager.identityGeneration) {
           return;
         }
-        manager.launchingFinished = YES;
-        manager.identityLaunchInProgress = NO;
+        manager.launchesInProgress--;
+        manager.launchingFinished = manager.launchesInProgress == 0;
+        if (identityLaunch) {
+          manager.identityLaunchInProgress = NO;
+        }
       }
       [[NSNotificationCenter defaultCenter] postNotificationName:kLaunchIsFinishedNotification object:manager];
 
@@ -1589,7 +1603,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     if (pendingID) {
       self.pendingIdentityUserID = nil;
       [self identify:pendingID completion:nil];
-      return;
+      if (self.identityInProgress) {
+        return;
+      }
     }
     shouldHandleLogout = self.unhandledLogoutAvailable;
   }

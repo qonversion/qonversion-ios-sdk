@@ -114,12 +114,14 @@
 }
 
 - (void)testLogoutClearsCachedExternalIDEvenWhenUserIDDoesNotChange {
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(@"login");
   OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(NO);
   OCMReject([_mockRemoteConfigManager userHasBeenChanged]);
 
   [_manager logout];
 
   OCMVerify([_mockUserInfoService storeCustomIdentityUserID:nil]);
+  OCMVerify([_mockRemoteConfigManager invalidateRemoteConfigsCache]);
   OCMVerifyAll(_mockRemoteConfigManager);
 }
 
@@ -251,9 +253,11 @@
   OCMStub(([_mockIdentityManager identify:@"active"
                                completion:[OCMArg invokeBlockWithArgs:[NSNull null], identityError, nil]]));
   OCMReject([_mockIdentityManager identify:@"cached" completion:OCMOCK_ANY]);
+  OCMReject([_mockRemoteConfigManager userChangingRequestFailedWithError:identityError]);
   _manager.launchingFinished = YES;
   XCTestExpectation *active = [self expectationWithDescription:@"Active callback fails"];
   XCTestExpectation *queued = [self expectationWithDescription:@"Queued cached callback succeeds"];
+  XCTestExpectation *entitlements = [self expectationWithDescription:@"Entitlements follow the queued identity"];
 
   [_manager identify:@"active" completion:^(QONUser *user, NSError *error) {
     XCTAssertEqualObjects(error, identityError);
@@ -264,9 +268,59 @@
     XCTAssertNil(error);
     [queued fulfill];
   }];
+  [_manager checkEntitlements:^(NSDictionary *result, NSError *error) {
+    XCTAssertNotNil(result);
+    XCTAssertNil(error);
+    [entitlements fulfill];
+  }];
 
   [self waitForExpectationsWithTimeout:1 handler:nil];
   OCMVerifyAll(_mockIdentityManager);
+  OCMVerify([_mockRemoteConfigManager handlePendingRequests]);
+  OCMVerifyAll(_mockRemoteConfigManager);
+}
+
+- (void)testLogoutCancelsIdentityLaunchWhileAnotherLaunchCanFinish {
+  __block QNAPIClientDictCompletionHandler identityLaunch;
+  __block QNAPIClientDictCompletionHandler ordinaryLaunch;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerIdentify completion:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained QNAPIClientDictCompletionHandler block;
+      [invocation getArgument:&block atIndex:3];
+      identityLaunch = [block copy];
+    });
+  OCMStub([_mockClient launchRequest:QONRequestTriggerInit completion:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained QNAPIClientDictCompletionHandler block;
+      [invocation getArgument:&block atIndex:3];
+      ordinaryLaunch = [block copy];
+    });
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"original");
+  OCMStub(([_mockIdentityManager identify:@"login"
+                               completion:[OCMArg invokeBlockWithArgs:@"linked", [NSNull null], nil]]));
+  [_manager setApiClient:_mockClient];
+  _manager.launchingFinished = YES;
+  [_manager identify:@"login" completion:nil];
+  [self waitForIdentityCallbacks];
+  [_manager launchWithTrigger:QONRequestTriggerInit completion:nil];
+  XCTAssertNotNil(identityLaunch);
+  XCTAssertNotNil(ordinaryLaunch);
+  if (!identityLaunch || !ordinaryLaunch) return;
+
+  __block NSUInteger userInfoCalls = 0;
+  [_manager userInfo:^(QONUser *user, NSError *error) {
+    userInfoCalls++;
+    XCTAssertNil(error);
+  }];
+  ordinaryLaunch(@{@"success": @YES, @"data": @{@"uid": @"original"}}, nil);
+  XCTAssertEqual(userInfoCalls, 0u);
+
+  [_manager logout];
+  XCTAssertEqual(userInfoCalls, 1u);
+  identityLaunch(@{@"success": @YES, @"data": @{@"uid": @"linked"}}, nil);
+  [self waitForIdentityCallbacks];
+  XCTAssertTrue(_manager.launchingFinished);
+  XCTAssertEqual(userInfoCalls, 1u);
 }
 
 - (void)waitForIdentityCallbacks {
