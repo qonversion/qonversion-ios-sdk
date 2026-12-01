@@ -19,7 +19,7 @@
       return;
     }
 
-    id data = dict[@"data"];
+    id data = [dict isKindOfClass:NSDictionary.class] ? dict[@"data"] : nil;
     id identityID = [data isKindOfClass:NSDictionary.class] ? data[@"anon_id"] : nil;
     if ([identityID isKindOfClass:NSString.class] && [identityID length] > 0) {
       completion(identityID, nil);

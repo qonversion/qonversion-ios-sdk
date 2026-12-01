@@ -76,6 +76,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 @property (nonatomic, assign) BOOL identityInProgress;
 @property (nonatomic, assign) BOOL identityLaunchInProgress;
 @property (atomic, assign) NSUInteger identityGeneration;
+@property (atomic, assign) NSUInteger accountGeneration;
 @property (nonatomic, assign) BOOL unhandledLogoutAvailable;
 @property (nonatomic, copy) NSString *activeIdentityUserID;
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
@@ -231,14 +232,15 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 }
 
 - (void)launchWithTrigger:(QONRequestTrigger)requestTrigger completion:(nullable QONLaunchCompletionHandler)completion {
-  NSUInteger generation = self.identityGeneration;
+  NSUInteger generation = self.accountGeneration;
+  NSUInteger logoutGeneration = self.identityGeneration;
   __weak QNProductCenterManager *weakSelf = self;
 
   [self launch:requestTrigger completion:^(QONLaunchResult *result, NSError *error) {
     QNProductCenterManager *manager = weakSelf;
     BOOL obsolete;
     @synchronized (manager) {
-      obsolete = generation != manager.identityGeneration;
+      obsolete = generation != manager.accountGeneration;
       if (!obsolete) {
         [manager storeLaunchResultIfNeeded:result];
         manager.launchResult = result;
@@ -247,7 +249,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     }
 
     if (obsolete) {
-      if (requestTrigger != QONRequestTriggerIdentify) {
+      if (requestTrigger != QONRequestTriggerIdentify || logoutGeneration == manager.identityGeneration) {
         QONLaunchResult *cancelledResult = [QONLaunchResult new];
         NSError *cancellation = [manager identityCancellationError];
         run_block_on_main(completion, cancelledResult, cancellation);
@@ -268,9 +270,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     
     if (completion) {
       QONLaunchCompletionHandler guardedCompletion = ^(QONLaunchResult *value, NSError *error) {
-        if (generation == manager.identityGeneration) {
+        if (generation == manager.accountGeneration) {
           completion(value, error);
-        } else if (requestTrigger != QONRequestTriggerIdentify) {
+        } else if (requestTrigger != QONRequestTriggerIdentify || logoutGeneration == manager.identityGeneration) {
           completion([QONLaunchResult new], [manager identityCancellationError]);
         }
       };
@@ -334,10 +336,16 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
             return;
           }
           @synchronized (manager) {
-            if (generation == manager.identityGeneration) {
+            if (generation != manager.identityGeneration) {
+              return;
+            }
+            NSString *cachedID = [manager.userInfoService obtainCustomIdentityUserID];
+            if (![cachedID isEqualToString:identityId] || ![manager.userInfoService hasSwitchedFromOriginalUser]) {
               [manager processIdentity:identityId];
+              return;
             }
           }
+          [manager finishIdentity:identityId generation:generation error:nil];
         }];
       } else {
         [self processIdentity:identityId];
@@ -371,6 +379,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
           [manager.userInfoService storeCustomIdentityUserID:identityId];
 
           if (![currentUserID isEqualToString:result]) {
+            manager.accountGeneration++;
             [[QNAPIClient shared] setUserID:result];
             [manager.remoteConfigManager userHasBeenChanged];
             [manager resetActualPermissionsCache];
@@ -429,6 +438,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   BOOL canFinishUserInfo;
   @synchronized (self) {
     self.identityGeneration++;
+    self.accountGeneration++;
     interruptedIdentity = self.identityInProgress;
     interruptedLaunch = self.identityLaunchInProgress;
     self.identityInProgress = NO;
@@ -667,7 +677,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   }
   
   self.receiptRestoreInProgress = YES;
-  NSUInteger generation = self.identityGeneration;
+  NSUInteger generation = self.accountGeneration;
   
   __block __weak QNProductCenterManager *weakSelf = self;
   [self.storeKitService receipt:^(NSString * _Nonnull receipt) {
@@ -676,7 +686,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       NSArray<QNRestoreCompletionHandler> *completions;
       NSDictionary *entitlements = result.entitlements;
       @synchronized (manager) {
-        if (generation != manager.identityGeneration) {
+        if (generation != manager.accountGeneration) {
           error = [manager identityCancellationError];
           entitlements = @{};
         } else if (!error) {
@@ -1043,13 +1053,15 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     completion:(void (^)(QONLaunchResult * _Nullable result, NSError * _Nullable error))completion {
   BOOL identityLaunch = requestTrigger == QONRequestTriggerIdentify;
   NSUInteger generation;
+  NSUInteger logoutGeneration;
   @synchronized (self) {
     self.launchingFinished = NO;
     self.launchesInProgress++;
     if (identityLaunch) {
       self.identityLaunchInProgress = YES;
     }
-    generation = self.identityGeneration;
+    generation = self.accountGeneration;
+    logoutGeneration = self.identityGeneration;
   }
 
   __weak QNProductCenterManager *weakSelf = self;
@@ -1058,8 +1070,8 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       QNProductCenterManager *manager = weakSelf;
       BOOL obsolete;
       @synchronized (manager) {
-        obsolete = generation != manager.identityGeneration;
-        if (identityLaunch && obsolete) {
+        obsolete = generation != manager.accountGeneration;
+        if (identityLaunch && logoutGeneration != manager.identityGeneration) {
           return;
         }
         manager.launchesInProgress--;
@@ -1098,7 +1110,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       }
 
       @synchronized (manager) {
-        obsolete = generation != manager.identityGeneration;
+        obsolete = generation != manager.accountGeneration;
         if (!obsolete) {
           manager.user = [QNMapper fillUser:result.data];
           manager.productsEntitlementsRelation = [QNMapper mapProductsEntitlementsRelation:result.data];
@@ -1303,13 +1315,13 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
   NSArray *restoredTransactionsCopy = [self.restoredTransactions copy];
   self.restoredTransactions = nil;
-  NSUInteger generation = self.identityGeneration;
+  NSUInteger generation = self.accountGeneration;
   __weak QNProductCenterManager *weakSelf = self;
   [self launch:QONRequestTriggerSyncHistoricalData completion:^(QONLaunchResult *result, NSError *error) {
     QNProductCenterManager *manager = weakSelf;
     NSDictionary<NSString *, QONEntitlement *> *entitlements = @{};
     @synchronized (manager) {
-      if (generation != manager.identityGeneration) {
+      if (generation != manager.accountGeneration) {
         error = [manager identityCancellationError];
       } else if (error && [manager shouldCalculateEntitlementsForError:error]) {
         NSArray<SKProduct *> *products = [manager.storeKitService getLoadedProducts];
@@ -1482,6 +1494,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     // A restore UID alone does not confirm the cached external ID's association.
     [self.userInfoService storeCustomIdentityUserID:nil];
     [self.userInfoService storeIdentity:result.uid];
+    self.accountGeneration++;
     [[QNAPIClient shared] setUserID:result.uid];
     [self.remoteConfigManager userHasBeenChanged];
     [self resetActualPermissionsCache];

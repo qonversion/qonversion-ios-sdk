@@ -403,6 +403,44 @@
   OCMVerifyAll(_mockLocalStorage);
 }
 
+- (void)testOldAccountLaunchCannotOverwriteTheResultOfIdentify {
+  __block QNAPIClientDictCompletionHandler ordinaryLaunch;
+  __block QNAPIClientDictCompletionHandler identifiedLaunch;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerActualizePermissions completion:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained QNAPIClientDictCompletionHandler block;
+      [invocation getArgument:&block atIndex:3];
+      ordinaryLaunch = [block copy];
+    });
+  OCMStub([_mockClient launchRequest:QONRequestTriggerIdentify completion:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained QNAPIClientDictCompletionHandler block;
+      [invocation getArgument:&block atIndex:3];
+      identifiedLaunch = [block copy];
+    });
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  OCMStub(([_mockIdentityManager identify:@"login"
+                               completion:[OCMArg invokeBlockWithArgs:@"linked_uid", [NSNull null], nil]]));
+  [_manager setApiClient:_mockClient];
+  _manager.launchingFinished = YES;
+  [_manager identify:@"login" completion:nil];
+  __block NSError *reportedError;
+  [_manager launchWithTrigger:QONRequestTriggerActualizePermissions completion:^(QONLaunchResult *result, NSError *error) {
+    reportedError = error;
+  }];
+  [self waitForIdentityCallbacks];
+  XCTAssertNotNil(ordinaryLaunch);
+  XCTAssertNotNil(identifiedLaunch);
+  if (!ordinaryLaunch || !identifiedLaunch) return;
+
+  identifiedLaunch(@{@"success": @YES, @"data": @{@"uid": @"linked_uid", @"timestamp": @123}}, nil);
+  [self waitForIdentityCallbacks];
+  XCTAssertEqualObjects(_manager.launchResult.uid, @"linked_uid");
+  ordinaryLaunch(@{@"success": @YES, @"data": @{@"uid": @"installation_uid", @"timestamp": @124}}, nil);
+  XCTAssertEqualObjects(_manager.launchResult.uid, @"linked_uid");
+  XCTAssertEqual(reportedError.code, NSURLErrorCancelled);
+}
+
 - (void)testLatestCachedIdentitySupersedesAnOlderRestoreWaiter {
   OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(@"cached");
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"linked");
