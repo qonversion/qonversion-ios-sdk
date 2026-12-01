@@ -31,7 +31,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)attachUserToRemoteConfiguration:(NSString *)remoteConfigurationId completion:(QONRemoteConfigurationAttachCompletionHandler)completion;
 - (void)detachUserFromRemoteConfiguration:(NSString *)remoteConfigurationId completion:(QONRemoteConfigurationAttachCompletionHandler)completion;
 - (void)userHasBeenChanged;
-- (void)userHasBeenIdentified;
 
 /**
  Marks every cached remote config stale so the next load fetches a fresh
