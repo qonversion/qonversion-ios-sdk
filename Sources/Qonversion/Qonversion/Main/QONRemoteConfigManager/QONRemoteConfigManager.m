@@ -99,7 +99,25 @@ static NSString *const kEmptyContextKey = @"";
 
 - (void)userHasBeenChanged {
   [self bumpCacheGeneration];
+  NSDictionary<NSString *, QONRemoteConfigLoadingState *> *previousStates = self.loadingStates;
   self.loadingStates = [NSMutableDictionary new];
+  NSMutableArray<QONRemoteConfigCompletionHandler> *cancelled = [NSMutableArray new];
+  for (QONRemoteConfigLoadingState *state in previousStates.allValues) {
+    [cancelled addObjectsFromArray:state.completions];
+    [state.completions removeAllObjects];
+  }
+  if (cancelled.count > 0) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      NSError *error = [self accountCancellationError];
+      for (QONRemoteConfigCompletionHandler completion in cancelled) {
+        completion(nil, error);
+      }
+    });
+  }
+}
+
+- (NSError *)accountCancellationError {
+  return [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil];
 }
 
 // The increment is a read-modify-write: user changes fire from network
@@ -181,6 +199,10 @@ static NSString *const kEmptyContextKey = @"";
 }
 
 - (void)fireRemoteConfig:(QONRemoteConfig *)remoteConfig contextKey:(NSString *)contextKey loadingState:(QONRemoteConfigLoadingState *)loadingState error:(NSError *)error generation:(NSUInteger)generation isFallback:(BOOL)isFallback completion:(QONRemoteConfigCompletionHandler)completion {
+  if ([self loadingStateForContextKey:contextKey] != loadingState) {
+    completion(nil, [self accountCancellationError]);
+    return;
+  }
   if (error) {
     QONRemoteConfig *baseline = loadingState.retryBaseline;
     loadingState.retryBaseline = nil;
@@ -243,7 +265,16 @@ static NSString *const kEmptyContextKey = @"";
     NSArray<QONRemoteConfigCompletionHandler> *waiters = [loadingState.completions copy];
     [loadingState.completions removeAllObjects];
     QONRemoteConfig *baseline = remoteConfig;
+    __weak QONRemoteConfigManager *weakSelf = self;
     QONRemoteConfigCompletionHandler deliverToAll = ^(QONRemoteConfig * _Nullable freshConfig, NSError * _Nullable retryError) {
+      if ([weakSelf loadingStateForContextKey:contextKey] != loadingState) {
+        NSError *cancelled = [weakSelf accountCancellationError];
+        for (QONRemoteConfigCompletionHandler waiter in waiters) {
+          waiter(nil, cancelled);
+        }
+        completion(nil, cancelled);
+        return;
+      }
       QONRemoteConfig *result = freshConfig ?: baseline;
       for (QONRemoteConfigCompletionHandler waiter in waiters) {
         waiter(result, nil);
@@ -374,6 +405,10 @@ static NSString *const kEmptyContextKey = @"";
   __block __weak QONRemoteConfigManager *weakSelf = self;
 
   return ^(QONRemoteConfigList * _Nullable remoteConfigList, NSError * _Nullable error) {
+    if (weakSelf.loadingStates != localLoadingStates) {
+      completion(nil, [weakSelf accountCancellationError]);
+      return;
+    }
     if (error) {
       [weakSelf actualizeFallbackData];
       if (weakSelf.fallbackData.remoteConfigList) {
