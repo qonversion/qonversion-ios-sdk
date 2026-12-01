@@ -243,8 +243,11 @@ static BOOL QNLaunchNeedsCurrentIdentity(QONRequestTrigger trigger) {
 }
 
 - (BOOL)isRestoringForIdentity {
-  return self.restoreInProgress ||
-    (self.receiptRestoreInProgress && self.receiptRestoreIdentityGeneration == self.identityGeneration);
+  return self.restoreInProgress || [self isRestoringReceiptForIdentity];
+}
+
+- (BOOL)isRestoringReceiptForIdentity {
+  return self.receiptRestoreInProgress && self.receiptRestoreIdentityGeneration == self.identityGeneration;
 }
 
 - (void)launchWithTrigger:(QONRequestTrigger)requestTrigger completion:(nullable QONLaunchCompletionHandler)completion {
@@ -252,6 +255,10 @@ static BOOL QNLaunchNeedsCurrentIdentity(QONRequestTrigger trigger) {
 
   [self launchTrackingIdentity:requestTrigger completion:^(QONLaunchResult *result, NSError *error, NSUInteger generation) {
     QNProductCenterManager *manager = weakSelf;
+    if (requestTrigger == QONRequestTriggerRestore) {
+      run_block_on_main(completion, result, error);
+      return;
+    }
     BOOL obsolete;
     @synchronized (manager) {
       if (requestTrigger == QONRequestTriggerIdentify && generation != manager.identityGeneration) {
@@ -521,7 +528,7 @@ static BOOL QNLaunchNeedsCurrentIdentity(QONRequestTrigger trigger) {
   QONUser *user;
   NSError *error;
   @synchronized (self) {
-    if (!self.launchingFinished) {
+    if (!self.launchingFinished || [self isRestoringReceiptForIdentity]) {
       [self.userInfoBlocks addObject:completion];
       return;
     }
@@ -724,6 +731,7 @@ static BOOL QNLaunchNeedsCurrentIdentity(QONRequestTrigger trigger) {
 
 - (void)finishReceiptRestore:(QONLaunchResult *)result error:(NSError *)error generation:(NSUInteger)generation {
   NSArray<QNRestoreCompletionHandler> *completions;
+  NSDictionary<NSString *, QONEntitlement *> *entitlements = @{};
   BOOL current;
   NSUInteger completedGeneration;
   @synchronized (self) {
@@ -731,18 +739,33 @@ static BOOL QNLaunchNeedsCurrentIdentity(QONRequestTrigger trigger) {
       return;
     }
     current = generation == self.identityGeneration;
-    if (current && !error) {
-      [self handleUserSwitchIfNeededWithResult:result];
+    if (current) {
+      if (!error) {
+        [self handleUserSwitchIfNeededWithResult:result];
+      }
+      if (!error || [[self.userInfoService obtainUserID] isEqual:result.uid]) {
+        [self storeLaunchResultIfNeeded:result];
+        self.launchResult = result;
+        entitlements = result.entitlements ?: @{};
+        if (!error) {
+          self.entitlements = entitlements;
+        }
+      }
+      self.launchError = error;
     }
     completedGeneration = self.identityGeneration;
     self.receiptRestoreInProgress = NO;
     completions = [self.receiptRestoreBlocks copy];
     [self.receiptRestoreBlocks removeAllObjects];
   }
+  [self executeUserBlocks];
+  if (current && !self.productsLoading && [self.storeKitService getLoadedProducts].count == 0) {
+    [self loadProducts];
+  }
   [self handlePendingRequests:current ? error : nil];
   for (QNRestoreCompletionHandler completion in completions) {
     BOOL canDeliver = current && completedGeneration == self.identityGeneration;
-    run_block_on_main(completion, canDeliver ? result.entitlements : @{}, canDeliver ? error : [self identityCancellationError]);
+    run_block_on_main(completion, canDeliver ? entitlements : @{}, canDeliver ? error : [self identityCancellationError]);
   }
 }
 
@@ -855,7 +878,7 @@ static BOOL QNLaunchNeedsCurrentIdentity(QONRequestTrigger trigger) {
   QONUser *user;
   NSError *error;
   @synchronized (self) {
-    if (!self.launchingFinished || self.userInfoBlocks.count == 0) {
+    if (!self.launchingFinished || [self isRestoringReceiptForIdentity] || self.userInfoBlocks.count == 0) {
       return;
     }
     blocks = [self.userInfoBlocks copy];
@@ -1174,6 +1197,14 @@ static BOOL QNLaunchNeedsCurrentIdentity(QONRequestTrigger trigger) {
       if (result.error) {
         completion([[QONLaunchResult alloc] init], result.error, generation);
         return;
+      }
+      if (requestTrigger == QONRequestTriggerRestore) {
+        id uid = [result.data isKindOfClass:NSDictionary.class] ? result.data[@"uid"] : nil;
+        if (![uid isKindOfClass:NSString.class] || [uid length] == 0) {
+          NSError *invalid = [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
+          completion([QONLaunchResult new], invalid, generation);
+          return;
+        }
       }
 
       @synchronized (manager) {

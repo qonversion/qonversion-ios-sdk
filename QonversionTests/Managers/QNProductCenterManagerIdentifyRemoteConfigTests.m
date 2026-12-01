@@ -191,6 +191,32 @@
   [store stopMocking];
 }
 
+- (void)testEntitlementWaiterReceivesAccessFromTheRestoredUid {
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  [_manager setApiClient:_mockClient];
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  NSDictionary *permission = @{@"id": @"premium", @"active": @YES, @"source": @"appstore"};
+  NSDictionary *response = @{@"success": @YES, @"data": @{
+    @"uid": @"restored_uid", @"timestamp": @1, @"permissions": @[permission]
+  }};
+  OCMStub(([_mockClient launchRequest:QONRequestTriggerRestore completion:[OCMArg invokeBlockWithArgs:response, [NSNull null], nil]]));
+
+  [_manager restoreReceipt:nil];
+  XCTestExpectation *checked = [self expectationWithDescription:@"Entitlements after the UID switch"];
+  [_manager checkEntitlements:^(NSDictionary<NSString *, QONEntitlement *> *entitlements, NSError *error) {
+    XCTAssertNil(error);
+    XCTAssertTrue(entitlements[@"premium"].isActive);
+    [checked fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerify([_mockUserInfoService storeIdentity:@"restored_uid"]);
+  [self waitForIdentityCallbacks];
+  [store stopMocking];
+}
+
 - (void)testEntitlementDrainWaitsIfIdentifyStartsBeforeItTakesTheQueue {
   _manager.launchingFinished = YES;
   [_manager setValue:@{@"old-access": [QONEntitlement new]} forKey:@"entitlements"];
