@@ -60,12 +60,14 @@
 - (void)testOriginalUserIsNotAnIdentitySwitch {
   OCMStub([self.mockLocalStorage loadStringForKey:[self originalUserIDKey]]).andReturn(@"installation_uid");
   OCMStub([self.mockLocalStorage loadStringForKey:[self storedUserIDKey]]).andReturn(@"installation_uid");
+  OCMStub([self.mockLocalStorage loadStringForKey:@"com.qonversion.keys.identityUserID"]).andReturn(@"login");
+  OCMStub([self.mockLocalStorage loadObjectForKey:@"com.qonversion.keys.verifiedIdentityBinding"]).andReturn(nil);
   OCMExpect([self.mockLocalStorage setString:@"login" forKey:@"com.qonversion.keys.identityUserID"]);
   OCMReject([self.mockLocalStorage storeObject:OCMOCK_ANY forKey:@"com.qonversion.keys.verifiedIdentityBinding"]);
   OCMExpect([self.mockLocalStorage removeObjectForKey:@"com.qonversion.keys.verifiedIdentityBinding"]);
 
   [self.service storeCustomIdentityUserID:@"login"];
-  XCTAssertFalse([self.service hasVerifiedIdentityOnSwitchedUser]);
+  XCTAssertFalse([self.service hasVerifiedIdentityBinding]);
   OCMVerifyAll(self.mockLocalStorage);
 }
 
@@ -74,7 +76,30 @@
   OCMStub([self.mockLocalStorage loadStringForKey:[self storedUserIDKey]]).andReturn(@"linked_uid");
   OCMStub([self.mockLocalStorage loadObjectForKey:@"com.qonversion.keys.verifiedIdentityBinding"]).andReturn(nil);
 
-  XCTAssertFalse([self.service hasVerifiedIdentityOnSwitchedUser]);
+  XCTAssertFalse([self.service hasVerifiedIdentityBinding]);
+}
+
+- (void)testVerificationCanPersistForTheInstallationUid {
+  OCMStub([self.mockLocalStorage loadStringForKey:[self originalUserIDKey]]).andReturn(@"installation_uid");
+  OCMStub([self.mockLocalStorage loadStringForKey:[self storedUserIDKey]]).andReturn(@"installation_uid");
+  OCMStub([self.mockLocalStorage loadStringForKey:@"com.qonversion.keys.identityUserID"]).andReturn(@"login");
+  NSString *key = @"com.qonversion.keys.verifiedIdentityBinding";
+  NSDictionary *expected = @{@"uid": @"installation_uid", @"externalID": @"login"};
+  __block NSDictionary *binding;
+  OCMStub([self.mockLocalStorage loadObjectForKey:key]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSDictionary *value = binding;
+    [invocation setReturnValue:&value];
+  });
+  OCMExpect([self.mockLocalStorage storeObject:expected forKey:key])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained NSDictionary *value;
+      [invocation getArgument:&value atIndex:2];
+      binding = value;
+    });
+  XCTAssertFalse([self.service hasVerifiedIdentityBinding]);
+  [self.service markCurrentIdentityBindingVerified];
+  XCTAssertTrue([self.service hasVerifiedIdentityBinding]);
+  OCMVerifyAll(self.mockLocalStorage);
 }
 
 - (void)testVerifiedBindingMatchesCurrentUidAndExternalId {
@@ -87,7 +112,7 @@
   OCMExpect([self.mockLocalStorage storeObject:binding forKey:@"com.qonversion.keys.verifiedIdentityBinding"]);
 
   [self.service storeCustomIdentityUserID:@"login"];
-  XCTAssertTrue([self.service hasVerifiedIdentityOnSwitchedUser]);
+  XCTAssertTrue([self.service hasVerifiedIdentityBinding]);
   OCMVerifyAll(self.mockLocalStorage);
 }
 
@@ -97,7 +122,7 @@
   NSDictionary *binding = @{@"uid": @"linked_uid", @"externalID": @"login"};
   OCMStub([self.mockLocalStorage loadObjectForKey:@"com.qonversion.keys.verifiedIdentityBinding"]).andReturn(binding);
 
-  XCTAssertFalse([self.service hasVerifiedIdentityOnSwitchedUser]);
+  XCTAssertFalse([self.service hasVerifiedIdentityBinding]);
 }
 
 - (void)testVerifiedBindingWithDifferentExternalIdIsRejected {
@@ -107,14 +132,14 @@
   NSDictionary *binding = @{@"uid": @"linked_uid", @"externalID": @"login"};
   OCMStub([self.mockLocalStorage loadObjectForKey:@"com.qonversion.keys.verifiedIdentityBinding"]).andReturn(binding);
 
-  XCTAssertFalse([self.service hasVerifiedIdentityOnSwitchedUser]);
+  XCTAssertFalse([self.service hasVerifiedIdentityBinding]);
 }
 
 - (void)testMissingOriginalUserDoesNotProveAnIdentitySwitch {
   OCMStub([self.mockLocalStorage loadStringForKey:[self originalUserIDKey]]).andReturn(nil);
   OCMStub([self.mockLocalStorage loadStringForKey:[self storedUserIDKey]]).andReturn(@"linked_uid");
 
-  XCTAssertFalse([self.service hasVerifiedIdentityOnSwitchedUser]);
+  XCTAssertFalse([self.service hasVerifiedIdentityBinding]);
 }
 
 - (void)testDeleteUser {

@@ -43,16 +43,24 @@ static NSString *const kVerifiedIdentityBinding = @"com.qonversion.keys.verified
   [self.localStorage setString:userID forKey:kKeyQUserDefaultsUserID];
 }
 
-- (BOOL)hasVerifiedIdentityOnSwitchedUser {
+- (BOOL)hasVerifiedIdentityBinding {
   NSString *originalUserID = [self.localStorage loadStringForKey:kKeyQUserDefaultsOriginalUserID];
   NSString *currentUserID = [self.localStorage loadStringForKey:kKeyQUserDefaultsUserID];
-  if (originalUserID.length == 0 || currentUserID.length == 0 || [originalUserID isEqualToString:currentUserID]) {
+  if (originalUserID.length == 0 || currentUserID.length == 0) {
     return NO;
   }
   id binding = [self.localStorage loadObjectForKey:kVerifiedIdentityBinding];
   return [binding isKindOfClass:NSDictionary.class] &&
     [currentUserID isEqual:binding[@"uid"]] &&
     [[self obtainCustomIdentityUserID] isEqual:binding[@"externalID"]];
+}
+
+- (void)markCurrentIdentityBindingVerified {
+  NSString *uid = [self.localStorage loadStringForKey:kKeyQUserDefaultsUserID];
+  NSString *externalID = [self obtainCustomIdentityUserID];
+  if (uid.length > 0 && externalID.length > 0) {
+    [self.localStorage storeObject:@{@"uid": uid, @"externalID": externalID} forKey:kVerifiedIdentityBinding];
+  }
 }
 
 - (BOOL)logoutIfNeeded {
@@ -84,7 +92,7 @@ static NSString *const kVerifiedIdentityBinding = @"com.qonversion.keys.verified
   NSString *installationUID = uid.length > 0 ? [self.localStorage loadStringForKey:kKeyQUserDefaultsOriginalUserID] : nil;
   if (uid.length > 0 && installationUID.length > 0 && ![uid isEqualToString:installationUID]) {
     [self.localStorage storeObject:@{@"uid": uid, @"externalID": userID} forKey:kVerifiedIdentityBinding];
-  } else {
+  } else if (![self hasVerifiedIdentityBinding]) {
     [self.localStorage removeObjectForKey:kVerifiedIdentityBinding];
   }
 }

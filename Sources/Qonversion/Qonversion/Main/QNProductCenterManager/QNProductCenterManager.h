@@ -19,6 +19,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithUserInfoService:(id<QNUserInfoServiceInterface>)userInfoService identityManager:(id<QNIdentityManagerInterface>)identityManager localStorage:(id<QNLocalStorage>)localStorage fallbackService:(QONFallbackService *)fallbackService;
 
 - (BOOL)isUserStable;
+- (BOOL)isTargetingIdentityChanging;
 - (void)beginIdentityBoundDelivery;
 - (void)endIdentityBoundDelivery;
 - (BOOL)deferTargetingMutationDuringDelivery:(dispatch_block_t)mutation;

@@ -125,6 +125,14 @@
   [_manager setApiClient:_mockClient];
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
   OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(@"login");
+  __block BOOL bindingVerified = NO;
+  OCMStub([_mockUserInfoService hasVerifiedIdentityBinding]).andDo(^(NSInvocation *invocation) {
+    BOOL value = bindingVerified;
+    [invocation setReturnValue:&value];
+  });
+  OCMExpect([_mockUserInfoService markCurrentIdentityBindingVerified]).andDo(^(NSInvocation *invocation) {
+    bindingVerified = YES;
+  });
   OCMStub(([_mockIdentityManager identify:@"login"
                                completion:[OCMArg invokeBlockWithArgs:@"installation_uid", [NSNull null], nil]]));
   __block QNAPIClientDictCompletionHandler refreshReply;
@@ -158,6 +166,15 @@
   [self waitForIdentityCallbacks];
   [self waitForIdentityCallbacks];
   XCTAssertEqual(callbacks, 1u);
+  XCTAssertTrue(bindingVerified);
+  XCTestExpectation *repeated = [self expectationWithDescription:@"The verified same-UID identity reuses access"];
+  [_manager identify:@"login" completion:^(QONUser *user, NSError *error) {
+    XCTAssertNil(error);
+    XCTAssertTrue(self.manager.launchResult.entitlements[@"premium"].isActive);
+    [repeated fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerify(times(1), [_mockIdentityManager identify:@"login" completion:OCMOCK_ANY]);
 }
 
 - (void)testLogoutOnTheInstallationUidRefreshesCachedEntitlements {
@@ -405,6 +422,13 @@
     XCTAssertTrue(refreshReturned);
     XCTAssertEqual(entitlements.count, 0u);
     XCTAssertEqualObjects(error, rateLimit);
+    dispatch_semaphore_t acquired = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+      @synchronized (self.manager) {
+        dispatch_semaphore_signal(acquired);
+      }
+    });
+    XCTAssertEqual(dispatch_semaphore_wait(acquired, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)), 0);
     [completed fulfill];
   };
   NSMutableArray *entitlements = [_manager valueForKey:@"entitlementsBlocks"];
@@ -923,6 +947,7 @@
   XCTAssertEqual(replies.count, 2u);
   if (replies.count == 2u) {
     replies[0](@{@"success": @YES, @"data": @{@"uid": @"previous_uid", @"timestamp": @1, @"permissions": @[]}}, nil);
+    [self waitForIdentityCallbacks];
     XCTAssertEqual(callbacks, 0u);
     replies[1](@{@"success": @YES, @"data": @{@"uid": @"current_uid", @"timestamp": @1, @"permissions": @[]}}, nil);
   }
@@ -2194,6 +2219,14 @@
 }
 
 - (void)testPaidPurchaseReportsMissingMetadataAndCanStillSettle {
+  [self assertPaidPurchaseWithUnavailableMetadataIsRemoved:NO];
+}
+
+- (void)testRemovingAPurchaseWaitingForMetadataReleasesTheSku {
+  [self assertPaidPurchaseWithUnavailableMetadataIsRemoved:YES];
+}
+
+- (void)assertPaidPurchaseWithUnavailableMetadataIsRemoved:(BOOL)removed {
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];
   [_manager setValue:@(QONLaunchModeSubscriptionManagement) forKey:@"launchMode"];
@@ -2227,11 +2260,24 @@
   OCMStub([transaction payment]).andReturn(payment);
   OCMStub([transaction transactionIdentifier]).andReturn(@"paid-before-metadata-failure");
   OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  NSString *firstToken = token;
+  if (removed) {
+    [_manager handleRemovedTransactions:@[transaction]];
+  }
   [_manager handleTransactionsWithUnavailableProducts:@[transaction]];
   XCTAssertEqual([XCTWaiter waitForExpectations:@[completed] timeout:1], XCTWaiterResultCompleted);
   NSDictionary *owners = [_manager valueForKey:@"paymentOwners"];
-  XCTAssertEqualObjects(owners[[token stringByAppendingString:@":example"]][@"uid"], @"installation_uid");
   OCMVerify(never(), [store finishTransaction:transaction]);
+  if (removed) {
+    XCTAssertNil(owners[[firstToken stringByAppendingString:@":example"]]);
+    NSDictionary *recorded = [_manager valueForKey:@"transactionOwnerUIDs"];
+    XCTAssertEqualObjects(recorded[@"paid-before-metadata-failure"], @"installation_uid");
+    [_manager purchaseWithResult:qonProduct options:nil completion:^(QONPurchaseResult *result) {}];
+    XCTAssertNotEqualObjects(token, firstToken);
+    [store stopMocking];
+    return;
+  }
+  XCTAssertEqualObjects(owners[[firstToken stringByAppendingString:@":example"]][@"uid"], @"installation_uid");
 
   OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
   NSDictionary *accepted = @{@"success": @YES, @"data": @{@"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[]}};
@@ -2935,6 +2981,15 @@
 }
 
 - (void)testOlderPurchaseReplyReturnsTheNewerVerifiedAccessToTheBuyer {
+  [self assertPurchaseAndOverlappingAccessReadWithAccessReplyFirst:YES];
+}
+
+- (void)testAccessReadStartedBeforeSettlementDoesNotEraseThePurchaseGrant {
+  [self assertPurchaseAndOverlappingAccessReadWithAccessReplyFirst:NO];
+}
+
+- (void)assertPurchaseAndOverlappingAccessReadWithAccessReplyFirst:(BOOL)accessReplyFirst {
+  _manager.launchingFinished = YES;
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];
   [_manager setValue:@(QONLaunchModeSubscriptionManagement) forKey:@"launchMode"];
@@ -2956,29 +3011,46 @@
   NSDictionary *revoked = @{@"success": @YES, @"data": @{
     @"uid": @"installation_uid", @"timestamp": @2, @"permissions": @[]
   }};
-  OCMStub(([_mockClient launchRequest:QONRequestTriggerActualizePermissions
-                  completion:[OCMArg invokeBlockWithArgs:revoked, [NSNull null], nil]]));
+  NSMutableArray<QNAPIClientDictCompletionHandler> *accessReplies = [NSMutableArray new];
+  OCMStub([_mockClient launchRequest:QONRequestTriggerActualizePermissions completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler reply;
+    [invocation getArgument:&reply atIndex:3];
+    [accessReplies addObject:[reply copy]];
+  });
 
   XCTestExpectation *completed = [[XCTestExpectation alloc] initWithDescription:@"Purchase settled"];
   NSMutableDictionary *purchasing = [_manager valueForKey:@"purchasingBlocks"];
   purchasing[@"example"] = [^(QONPurchaseResult *result) {
     XCTAssertTrue(result.isSuccessful);
-    XCTAssertEqualObjects(result.entitlements, @{});
+    XCTAssertEqual(result.entitlements[@"premium"].isActive, !accessReplyFirst);
     [completed fulfill];
   } copy];
   [_manager handlePurchasedTransaction:transaction forProduct:product];
   [self waitForIdentityCallbacks];
   [_manager actualizeEntitlements:^(NSDictionary *entitlements, NSError *error) {
     XCTAssertNil(error);
+    XCTAssertEqual([entitlements[@"premium"] isActive], !accessReplyFirst);
   }];
+  XCTAssertEqual(accessReplies.count, 1u);
+  if (accessReplyFirst && accessReplies.count > 0) {
+    accessReplies[0](revoked, nil);
+  }
   XCTAssertNotNil(purchaseReply);
   if (purchaseReply) {
     purchaseReply(@{@"success": @YES, @"data": @{
-      @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[@{@"id": @"revoked", @"active": @YES}]
+      @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[@{@"id": @"premium", @"active": @YES}]
     }}, nil);
   }
   XCTAssertEqual([XCTWaiter waitForExpectations:@[completed] timeout:1], XCTWaiterResultCompleted);
-  XCTAssertNil(_manager.launchResult.entitlements[@"revoked"]);
+  if (!accessReplyFirst && accessReplies.count > 0) {
+    accessReplies[0](revoked, nil);
+  }
+  XCTAssertEqual(_manager.launchResult.entitlements[@"premium"].isActive, !accessReplyFirst);
+  XCTAssertEqual(accessReplies.count, 2u);
+  if (accessReplies.count == 2) {
+    accessReplies[1](revoked, nil);
+  }
+  XCTAssertNil(_manager.launchResult.entitlements[@"premium"]);
   OCMVerify([store finishTransaction:transaction]);
   [store stopMocking];
 }
@@ -4488,7 +4560,7 @@
   NSString *identityId = @"login";
   OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(identityId);
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"switched_uid");
-  OCMStub([_mockUserInfoService hasVerifiedIdentityOnSwitchedUser]).andReturn(YES);
+  OCMStub([_mockUserInfoService hasVerifiedIdentityBinding]).andReturn(YES);
   _manager.launchingFinished = YES;
   OCMReject([_mockIdentityManager identify:OCMOCK_ANY completion:OCMOCK_ANY]);
 
@@ -4609,7 +4681,7 @@
   OCMVerify([_mockUserInfoService storeIdentity:linkedUID]);
   OCMVerify([_mockUserInfoService storeCustomIdentityUserID:identityId]);
   OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(identityId);
-  OCMStub([_mockUserInfoService hasVerifiedIdentityOnSwitchedUser]).andReturn(YES);
+  OCMStub([_mockUserInfoService hasVerifiedIdentityBinding]).andReturn(YES);
   __block NSError *reportedError;
   [_manager identify:identityId completion:^(QONUser *user, NSError *error) {
     XCTAssertNil(user);
@@ -4642,7 +4714,7 @@
   NSError *identityError = [NSError errorWithDomain:@"test" code:42 userInfo:nil];
   OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(@"cached");
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"linked_uid");
-  OCMStub([_mockUserInfoService hasVerifiedIdentityOnSwitchedUser]).andReturn(YES);
+  OCMStub([_mockUserInfoService hasVerifiedIdentityBinding]).andReturn(YES);
   OCMStub(([_mockIdentityManager identify:@"active"
                                completion:[OCMArg invokeBlockWithArgs:[NSNull null], identityError, nil]]));
   OCMReject([_mockIdentityManager identify:@"cached" completion:OCMOCK_ANY]);
@@ -4678,7 +4750,7 @@
   NSString *identityId = @"login";
   NSError *launchError = [NSError errorWithDomain:@"test" code:42 userInfo:nil];
   OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(identityId);
-  OCMStub([_mockUserInfoService hasVerifiedIdentityOnSwitchedUser]).andReturn(YES);
+  OCMStub([_mockUserInfoService hasVerifiedIdentityBinding]).andReturn(YES);
   OCMStub(([_mockClient launchRequest:QONRequestTriggerIdentify
                           completion:[OCMArg invokeBlockWithArgs:[NSNull null], launchError, nil]]));
   [_manager setApiClient:_mockClient];
@@ -4707,7 +4779,7 @@
   OCMStub([_mockUserInfoService storeIdentity:@"restored_uid"]).andDo(^(NSInvocation *invocation) {
     uid = @"restored_uid";
   });
-  OCMStub([_mockUserInfoService hasVerifiedIdentityOnSwitchedUser]).andReturn(YES);
+  OCMStub([_mockUserInfoService hasVerifiedIdentityBinding]).andReturn(YES);
   OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained NSString *value = cachedIdentity;
     [invocation setReturnValue:&value];

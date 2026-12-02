@@ -195,7 +195,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     if (![self takeActiveRequest:requestID]) {
       return NO;
     }
-    if (!*error && ![productCenter isUserStable]) {
+    if (!*error && [productCenter isTargetingIdentityChanging]) {
       *error = [self targetingCancellationError];
     }
     [productCenter beginIdentityBoundDelivery];
@@ -310,7 +310,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
       BOOL refetch;
       BOOL claimed = NO;
       @synchronized (productCenter) {
-        BOOL canUseCache = [productCenter isUserStable] && [self loadingStateForContextKey:contextKey] == loadingState;
+        BOOL canUseCache = ![productCenter isTargetingIdentityChanging] && [self loadingStateForContextKey:contextKey] == loadingState;
         refetch = canUseCache && ![self flushPropertiesForCacheGeneration:generationAtStart];
         error = canUseCache ? nil : [self targetingCancellationError];
         if (!refetch) {
@@ -343,7 +343,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   }
 
   [self.userPropertiesManager forceSendProperties:^{
-    if (![weakSelf.productCenterManager isUserStable] || [weakSelf loadingStateForContextKey:contextKey] != loadingState) {
+    if ([weakSelf.productCenterManager isTargetingIdentityChanging] || [weakSelf loadingStateForContextKey:contextKey] != loadingState) {
       [weakSelf fireRemoteConfig:nil contextKey:contextKey loadingState:loadingState error:[weakSelf targetingCancellationError]
                      generation:generationAtStart isFallback:NO completion:completion];
       return;
@@ -565,7 +565,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
         BOOL refetch = NO;
         BOOL claimed = NO;
         @synchronized (productCenter) {
-          if (![productCenter isUserStable] || ![self usesLoadingStates:requestStates]) {
+          if ([productCenter isTargetingIdentityChanging] || ![self usesLoadingStates:requestStates]) {
             error = [self targetingCancellationError];
           } else if (![self flushPropertiesForCacheGeneration:generation]) {
             refetch = YES;
@@ -590,7 +590,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 
   QONRemoteConfigListCompletionHandler completion = [self remoteConfigListCompletionWrapper:callback contextKeys:request.contextKeys includeEmptyContextKey:request.includeEmptyContextKey states:requestStates];
   [self.userPropertiesManager forceSendProperties:^{
-    if (![weakSelf.productCenterManager isUserStable] || ![weakSelf usesLoadingStates:requestStates]) {
+    if ([weakSelf.productCenterManager isTargetingIdentityChanging] || ![weakSelf usesLoadingStates:requestStates]) {
       callback(nil, [weakSelf targetingCancellationError]);
       return;
     }

@@ -121,6 +121,7 @@
   [self waitForExpectationsWithTimeout:3 handler:nil];
   OCMVerifyAll(retryObserver);
   [retryObserver stopMocking];
+  OCMVerify(never(), [delegate handleTransactionsWithUnavailableProducts:@[transaction]]);
 
   if (secondFailure) {
     OCMExpect([delegate handleTransactionsWithUnavailableProducts:@[transaction]]);
@@ -129,7 +130,13 @@
     XCTAssertEqual([[service valueForKey:@"processingTransactions"] count], 1u);
   }
   OCMExpect([delegate handlePurchasedTransaction:transaction forProduct:product]);
-  [service cacheProductAndProcessWaitingTransactions:product];
+  if (secondFailure) {
+    [service cacheProductAndProcessWaitingTransactions:product];
+  } else {
+    SKProductsResponse *response = OCMClassMock([SKProductsResponse class]);
+    OCMStub([response products]).andReturn(@[product]);
+    [(id<SKProductsRequestDelegate>)service productsRequest:retry didReceiveResponse:response];
+  }
 
   OCMVerifyAll(delegate);
   XCTAssertEqual([[service valueForKey:@"processingTransactions"] count], 0u);

@@ -227,6 +227,10 @@
   OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
     [invocation setReturnValue:&stable];
   });
+  OCMStub([self.mockProductCenterManager isTargetingIdentityChanging]).andDo(^(NSInvocation *invocation) {
+    BOOL changing = !stable;
+    [invocation setReturnValue:&changing];
+  });
   OCMStub([self.mockUserPropertiesManager forceSendProperties:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained QONUserPropertiesEmptyCompletionHandler completion;
     [invocation getArgument:&completion atIndex:2];
@@ -793,10 +797,22 @@
 }
 
 - (void)testNetworkConfigListCancelsWhileIdentifyIsUnstable {
+  [self assertNetworkConfigListDuringRefreshChangesIdentity:YES];
+}
+
+- (void)testNetworkConfigListDeliversDuringASameUserAccessRefresh {
+  [self assertNetworkConfigListDuringRefreshChangesIdentity:NO];
+}
+
+- (void)assertNetworkConfigListDuringRefreshChangesIdentity:(BOOL)identityChanges {
   __block BOOL stable = YES;
   OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
     BOOL current = stable;
     [invocation setReturnValue:&current];
+  });
+  OCMStub([self.mockProductCenterManager isTargetingIdentityChanging]).andDo(^(NSInvocation *invocation) {
+    BOOL changing = !stable && identityChanges;
+    [invocation setReturnValue:&changing];
   });
   OCMStub(([self.mockUserPropertiesManager forceSendProperties:[OCMArg invokeBlock]]));
   __block QONRemoteConfigListCompletionHandler reply;
@@ -805,12 +821,17 @@
     [invocation getArgument:&callback atIndex:2];
     reply = [callback copy];
   });
-  XCTestExpectation *cancelled = [self expectationWithDescription:@"The old network reply is cancelled during identify"];
+  XCTestExpectation *completed = [self expectationWithDescription:@"The network reply matches the targeting identity"];
   [self.manager obtainRemoteConfigList:^(QONRemoteConfigList *configs, NSError *error) {
-    XCTAssertNil(configs);
-    XCTAssertEqualObjects(error.domain, NSURLErrorDomain);
-    XCTAssertEqual(error.code, NSURLErrorCancelled);
-    [cancelled fulfill];
+    if (identityChanges) {
+      XCTAssertNil(configs);
+      XCTAssertEqualObjects(error.domain, NSURLErrorDomain);
+      XCTAssertEqual(error.code, NSURLErrorCancelled);
+    } else {
+      XCTAssertEqual(configs.remoteConfigs.count, 1u);
+      XCTAssertNil(error);
+    }
+    [completed fulfill];
   }];
 
   stable = NO;
@@ -835,9 +856,11 @@
   state.loadedConfig = OCMClassMock([QONRemoteConfig class]);
   self.manager.loadingStates[@"paywall"] = state;
   __block NSUInteger checks = 0;
-  OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
-    BOOL stable = ++checks == 1;
-    [invocation setReturnValue:&stable];
+  OCMStub([self.mockProductCenterManager isUserStable]).andReturn(YES);
+  OCMStub([self.mockProductCenterManager isTargetingIdentityChanging]).andDo(^(NSInvocation *invocation) {
+    checks++;
+    BOOL changing = YES;
+    [invocation setReturnValue:&changing];
   });
   XCTestExpectation *cancelled = [self expectationWithDescription:@"Old targeting snapshot is cancelled"];
   void (^check)(id, NSError *) = ^(id result, NSError *error) {
@@ -853,7 +876,7 @@
                                       completion:^(QONRemoteConfig *config, NSError *error) { check(config, error); }];
   }
   [self waitForExpectationsWithTimeout:1 handler:nil];
-  XCTAssertEqual(checks, 2u);
+  XCTAssertEqual(checks, 1u);
 }
 
 - (void)testInvalidatedSingleCacheHitReissuesBeforeDelivery {
@@ -928,12 +951,13 @@
   state.loadedConfig = OCMClassMock([QONRemoteConfig class]);
   self.manager.loadingStates[@"paywall"] = state;
   __block NSUInteger stabilityChecks = 0;
-  OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
-    if (++stabilityChecks == 2 && !duringPropertyFlush) {
+  OCMStub([self.mockProductCenterManager isUserStable]).andReturn(YES);
+  OCMStub([self.mockProductCenterManager isTargetingIdentityChanging]).andDo(^(NSInvocation *invocation) {
+    if (++stabilityChecks == 1 && !duringPropertyFlush) {
       [self.manager invalidateRemoteConfigsCache];
     }
-    BOOL stable = YES;
-    [invocation setReturnValue:&stable];
+    BOOL changing = NO;
+    [invocation setReturnValue:&changing];
   });
   OCMStub([self.mockUserPropertiesManager forceSendProperties:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained dispatch_block_t callback;
@@ -1084,6 +1108,10 @@
   __block BOOL stable = YES;
   OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
     [invocation setReturnValue:&stable];
+  });
+  OCMStub([self.mockProductCenterManager isTargetingIdentityChanging]).andDo(^(NSInvocation *invocation) {
+    BOOL changing = !stable;
+    [invocation setReturnValue:&changing];
   });
   __block dispatch_block_t flush;
   OCMStub([self.mockUserPropertiesManager forceSendProperties:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {

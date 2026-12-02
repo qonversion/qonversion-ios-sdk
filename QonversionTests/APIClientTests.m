@@ -187,7 +187,7 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
 }
 
 - (void)testPurchaseReplayRemovesTheRequestOnForbiddenResponse {
-  [self assertPurchaseReplayWithStatus:403 retainsRequest:NO];
+  [self assertPurchaseReplayWithStatus:403 retainsRequest:NO includesBody:NO];
 }
 
 - (void)testPurchaseReplayKeepsTheRequestWhenTheResponseHasNoData {

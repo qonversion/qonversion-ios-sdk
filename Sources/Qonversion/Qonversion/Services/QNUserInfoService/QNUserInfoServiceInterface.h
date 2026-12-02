@@ -13,7 +13,8 @@
 
 - (void)obtainUserInfo:(QONUserInfoCompletionHandler)completion;
 - (NSString *)obtainUserID;
-- (BOOL)hasVerifiedIdentityOnSwitchedUser;
+- (BOOL)hasVerifiedIdentityBinding;
+- (void)markCurrentIdentityBindingVerified;
 - (void)storeIdentity:(NSString *)userID;
 - (BOOL)logoutIfNeeded;
 - (void)deleteUser;

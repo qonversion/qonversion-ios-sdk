@@ -146,6 +146,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, assign) NSUInteger minimumIdentityAccessSequence;
 @property (nonatomic, assign) BOOL hasLocallyCalculatedEntitlements;
 @property (nonatomic, assign) NSUInteger publishedPurchaseSequence;
+@property (nonatomic, assign) NSUInteger purchaseAccessReadBoundary;
 @property (nonatomic, assign) BOOL productsRetryInProgress;
 @property (nonatomic, copy) NSString *activeIdentityUserID;
 @property (nonatomic, assign) BOOL unhandledLogoutAvailable;
@@ -316,9 +317,14 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 
 - (BOOL)isUserStable {
   @synchronized (self) {
-    return self.launchingFinished && ![self isRestoringForIdentity] &&
-      !self.identityInProgress && self.deferredIdentityMutations == 0 &&
-      self.pendingIdentityUserID.length == 0 && !self.unhandledLogoutAvailable;
+    return self.launchingFinished && ![self isTargetingIdentityChanging];
+  }
+}
+
+- (BOOL)isTargetingIdentityChanging {
+  @synchronized (self) {
+    return [self isRestoringForIdentity] || self.identityInProgress || self.deferredIdentityMutations > 0 ||
+      self.pendingIdentityUserID.length > 0 || self.unhandledLogoutAvailable;
   }
 }
 
@@ -405,12 +411,15 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     @synchronized (manager) {
       BOOL permissionsRefresh = QNLaunchPublishesAccess(requestTrigger);
       NSUInteger publishedSequence = permissionsRefresh ? [manager latestAccessPublicationSequence] : manager.publishedLaunchSequence;
-      BOOL olderAccess = permissionsRefresh && sequence < publishedSequence;
+      BOOL readOverlappedPurchase = permissionsRefresh && sequence > manager.publishedAccessSequence &&
+        sequence <= manager.purchaseAccessReadBoundary;
+      BOOL olderAccess = permissionsRefresh && (sequence < publishedSequence || readOverlappedPurchase);
       BOOL suppliesCatalog = requestTrigger == QONRequestTriggerInit && !error &&
         [manager canApplyCatalogData:data sequence:sequence];
       BOOL currentGeneration = generation == manager.identityGeneration;
-      obsolete = !currentGeneration || (sequence < publishedSequence && !suppliesCatalog);
-      if (requestTrigger == QONRequestTriggerIdentify && currentGeneration && sequence < manager.publishedAccessSequence &&
+      obsolete = !currentGeneration || ((sequence < publishedSequence || readOverlappedPurchase) && !suppliesCatalog);
+      if (requestTrigger == QONRequestTriggerIdentify && currentGeneration &&
+          (sequence < manager.publishedAccessSequence || readOverlappedPurchase) &&
           !manager.hasLocallyCalculatedEntitlements &&
           [manager.launchResult.uid isEqualToString:[manager.userInfoService obtainUserID]]) {
         newerIdentifyResult = manager.launchResult;
@@ -426,6 +435,12 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           newerOrdinaryResult.entitlements = manager.entitlements;
         }
         newerOrdinaryError = permissionsRefresh ? nil : manager.launchError;
+      }
+      if (currentGeneration && readOverlappedPurchase && requestTrigger != QONRequestTriggerIdentify &&
+          !manager.needsEntitlementRefresh) {
+        manager.needsEntitlementRefresh = YES;
+        manager.entitlementRefreshAfterSequence = MAX(manager.entitlementRefreshAfterSequence, manager.purchaseAccessReadBoundary);
+        manager.settlementAccessRefreshPending = YES;
       }
       if (!obsolete) {
         validatedPartialAccess = error && requestTrigger == QONRequestTriggerActualizePermissions &&
@@ -560,7 +575,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     // An older SDK could cache the external ID on the installation UID.
     BOOL canUseCachedIdentity = self.launchingFinished && ![self isRestoringForIdentity] && !self.identityInProgress && !self.launchError &&
       !self.needsEntitlementRefresh && [currentIdentityId isEqualToString:identityId] &&
-      [self.userInfoService hasVerifiedIdentityOnSwitchedUser];
+      [self.userInfoService hasVerifiedIdentityBinding];
     [self addIdentityCompletion:identityId completion:completion];
     if (canUseCachedIdentity) {
       cachedCompletions = [self takeIdentityCompletions:identityId];
@@ -596,7 +611,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
             }
             NSString *cachedID = [manager.userInfoService obtainCustomIdentityUserID];
             if (manager.needsEntitlementRefresh || ![cachedID isEqualToString:identityId] ||
-                ![manager.userInfoService hasVerifiedIdentityOnSwitchedUser]) {
+                ![manager.userInfoService hasVerifiedIdentityBinding]) {
               [manager processIdentity:identityId];
               return;
             }
@@ -634,7 +649,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           NSString *currentIdentityID = [manager.userInfoService obtainCustomIdentityUserID];
           BOOL changesUID = ![currentUserID isEqualToString:result];
           BOOL revalidatesCachedIdentity = [currentIdentityID isEqualToString:identityId] &&
-            ![manager.userInfoService hasVerifiedIdentityOnSwitchedUser];
+            ![manager.userInfoService hasVerifiedIdentityBinding];
           BOOL changesExternalIdentity = ![currentIdentityID isEqualToString:identityId];
           BOOL changesAccessScope = changesUID || changesExternalIdentity;
           BOOL verifiesIdentityAccess = changesAccessScope || revalidatesCachedIdentity;
@@ -694,6 +709,9 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       entitlementCompletions = [self.entitlementsBlocks copy];
       [self.entitlementsBlocks removeAllObjects];
     } else if (!error) {
+      if (!self.needsEntitlementRefresh && ![self.userInfoService hasVerifiedIdentityBinding]) {
+        [self.userInfoService markCurrentIdentityBindingVerified];
+      }
       [self actualizeUserInfo];
       user = self.user;
     }
@@ -801,6 +819,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   self.minimumIdentityAccessSequence = 0;
   self.hasLocallyCalculatedEntitlements = NO;
   self.publishedPurchaseSequence = 0;
+  self.purchaseAccessReadBoundary = 0;
   self.entitlementRefreshAfterSequence = 0;
   self.settlementAccessRefreshPending = NO;
   NSMutableArray<QNRestoreCompletionHandler> *cancelled = [self.receiptRestoreBlocks mutableCopy];
@@ -2374,6 +2393,7 @@ identityGeneration:(NSUInteger)generation
         [self preserveCatalogInResult:launchResult data:data sequence:sequence];
         self.publishedLaunchSequence = MAX(self.publishedLaunchSequence, sequence);
         self.publishedAccessSequence = sequence;
+        self.purchaseAccessReadBoundary = self.launchSequence;
         self.user = [QNMapper fillUser:data];
         self.launchResult = launchResult;
         if (sequence >= self.publishedLaunchOutcomeSequence) {
@@ -2416,13 +2436,53 @@ identityGeneration:(NSUInteger)generation
 }
 
 - (void)handleRemovedTransactions:(NSArray<SKPaymentTransaction *> *)transactions {
+  NSMutableArray<QONPurchaseResultCompletionHandler> *buyers = [NSMutableArray new];
   @synchronized (self) {
     for (SKPaymentTransaction *transaction in transactions) {
       if (transaction.transactionIdentifier.length > 0) {
+        QONPurchaseResultCompletionHandler buyer = [self clearRemovedPurchase:transaction];
+        if (buyer) {
+          [buyers addObject:buyer];
+        }
         [self clearTemporaryPurchaseDataForTransactionID:transaction.transactionIdentifier];
       }
     }
   }
+  for (QONPurchaseResultCompletionHandler buyer in buyers) {
+    [self handlePurchaseError:[QONErrors errorWithQONErrorCode:QONErrorCodeProductNotFound] completion:buyer];
+  }
+}
+
+- (QONPurchaseResultCompletionHandler)clearRemovedPurchase:(SKPaymentTransaction *)transaction {
+  NSString *storeID = transaction.payment.productIdentifier;
+  NSString *transactionID = transaction.transactionIdentifier;
+  if (transaction.transactionState != SKPaymentTransactionStatePurchased || storeID.length == 0 ||
+      [self.settlingPurchaseIDs containsObject:transactionID]) {
+    return nil;
+  }
+  QNStoreKitPurchaseScope *scope = self.pendingPurchaseScopes[storeID];
+  NSString *ownerKey = [self paymentOwnerKeyForTransaction:transaction storeID:storeID];
+  QONPurchaseResultCompletionHandler buyer;
+  NSString *owner;
+  if (scope && [self transaction:transaction matchesPendingScope:scope storeID:storeID]) {
+    buyer = self.purchasingBlocks[storeID];
+    owner = scope.uid;
+    ownerKey = ownerKey ?: scope.paymentOwnerKeys.firstObject;
+    [self.purchasingBlocks removeObjectForKey:storeID];
+    [self.pendingPurchaseScopes removeObjectForKey:storeID];
+  }
+  if (ownerKey) {
+    id record = self.paymentOwners[ownerKey];
+    id savedOwner = [record isKindOfClass:NSDictionary.class] ? record[@"uid"] : nil;
+    if ([savedOwner isKindOfClass:NSString.class]) {
+      owner = savedOwner;
+    }
+  }
+  if (![self recordedPurchaseOwnerForTransactionID:transactionID]) {
+    [self rememberPurchaseOwner:owner transactionID:transactionID];
+  }
+  [self forgetPaymentOwnerForKey:ownerKey];
+  return buyer;
 }
 
 - (void)clearTemporaryPurchaseDataForTransactionID:(NSString *)transactionID {
