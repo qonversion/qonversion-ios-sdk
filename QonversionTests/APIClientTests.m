@@ -147,7 +147,15 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   [self assertPurchaseReplayWithStatus:403 retainsRequest:NO];
 }
 
+- (void)testPurchaseReplayKeepsTheRequestWhenTheResponseHasNoData {
+  [self assertPurchaseReplayWithStatus:200 retainsRequest:YES includesBody:NO];
+}
+
 - (void)assertPurchaseReplayWithStatus:(NSInteger)statusCode retainsRequest:(BOOL)retainsRequest {
+  [self assertPurchaseReplayWithStatus:statusCode retainsRequest:retainsRequest includesBody:YES];
+}
+
+- (void)assertPurchaseReplayWithStatus:(NSInteger)statusCode retainsRequest:(BOOL)retainsRequest includesBody:(BOOL)includesBody {
   NSURL *url = [NSURL URLWithString:@"https://example.test/v1/user/purchase"];
   NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
   request.HTTPMethod = @"POST";
@@ -186,7 +194,7 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   XCTAssertEqualObjects([QNKeyedArchiver unarchiveObjectWithData:archive][@"transaction"], request);
   XCTAssertNotNil(reply);
   if (reply) {
-    reply(body, response, nil);
+    reply(includesBody ? body : nil, response, nil);
   }
   NSDictionary *remaining = [QNKeyedArchiver unarchiveObjectWithData:archive];
   if (retainsRequest) {

@@ -814,12 +814,6 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (void)purchase:(NSString *)productID purchaseOptions:(QONPurchaseOptions *)options completion:(QONPurchaseCompletionHandler)completion {
-  QONProduct *product = [self QNProduct:productID];
-  if (!product) {
-    run_block_on_main(completion, @{}, [QONErrors errorWithQONErrorCode:QONErrorCodeProductNotFound], NO);
-    return;
-  }
-  
   // Convert legacy completion to PurchaseResult completion
   QONPurchaseResultCompletionHandler resultCompletion = ^(QONPurchaseResult *result) {
     if (completion) {
@@ -837,9 +831,29 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     }
   };
   
-  [self purchaseWithResult:product 
-                   options:options
-                completion:resultCompletion];
+  [self purchaseWithProductID:productID options:options completion:resultCompletion];
+}
+
+- (void)purchaseWithProductID:(NSString *)productID options:(QONPurchaseOptions *)options
+                   completion:(QONPurchaseResultCompletionHandler)completion {
+  __weak QNProductCenterManager *weakSelf = self;
+  @synchronized (self) {
+    if ([self deferRequestUntilIdentifyCompletes:^(NSError *error) {
+      if (error) {
+        [weakSelf handlePurchaseError:error completion:completion];
+      } else {
+        [weakSelf purchaseWithProductID:productID options:options completion:completion];
+      }
+    }]) {
+      return;
+    }
+    QONProduct *product = productID.length > 0 ? [self QNProduct:productID] : nil;
+    if (!product) {
+      [self handlePurchaseError:[QONErrors errorWithQONErrorCode:QONErrorCodeProductNotFound] completion:completion];
+      return;
+    }
+    [self purchaseWithResult:product options:options completion:completion];
+  }
 }
 
 - (void)purchaseWithResult:(QONProduct *)product options:(QONPurchaseOptions *)options completion:(nonnull QONPurchaseResultCompletionHandler)completion {
@@ -852,6 +866,8 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     if ([self deferRequestUntilIdentifyCompletes:^(NSError *error) {
       if (error) {
         [weakSelf handlePurchaseError:error completion:completion];
+      } else if (product.qonversionID.length > 0) {
+        [weakSelf purchaseWithProductID:product.qonversionID options:options completion:completion];
       } else {
         [weakSelf purchaseWithResult:product options:options completion:completion];
       }
@@ -1848,7 +1864,11 @@ identityGeneration:(NSUInteger)generation
 }
 
 - (BOOL)hasValidLaunchTimestamp:(id)timestamp {
-  return [timestamp isKindOfClass:NSNumber.class] && [timestamp longLongValue] > 0;
+  if (![timestamp isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)timestamp) == CFBooleanGetTypeID()) {
+    return NO;
+  }
+  long long seconds = [timestamp longLongValue];
+  return seconds > 0 && [timestamp isEqualToNumber:@(seconds)];
 }
 
 - (BOOL)hasCompletePermissions:(id)permissions {

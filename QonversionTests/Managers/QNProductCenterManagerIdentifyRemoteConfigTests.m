@@ -1620,6 +1620,14 @@
   XCTAssertNil([_manager valueForKey:@"entitlements"]);
 }
 
+- (void)testIdentityRefreshRejectsBooleanTimestamp {
+  [self assertIdentityRefreshRejectsTimestamp:@YES];
+}
+
+- (void)testIdentityRefreshRejectsFractionalTimestamp {
+  [self assertIdentityRefreshRejectsTimestamp:@1.5];
+}
+
 - (void)testIdentityRefreshRejectsMissingTimestamp {
   [self assertIdentityRefreshRejectsTimestamp:nil];
 }
@@ -2386,6 +2394,14 @@
 }
 
 - (void)testPurchaseRequestedDuringIdentifyEnqueuesForTheNewAccount {
+  [self assertPurchaseRequestedDuringIdentifyUsesProductIdentifier:NO];
+}
+
+- (void)testPurchaseByIdentifierWaitsForTheIdentifiedAccountsProduct {
+  [self assertPurchaseRequestedDuringIdentifyUsesProductIdentifier:YES];
+}
+
+- (void)assertPurchaseRequestedDuringIdentifyUsesProductIdentifier:(BOOL)byIdentifier {
   _manager.launchingFinished = YES;
   [_manager setApiClient:_mockClient];
   __block NSString *activeUID = @"previous_uid";
@@ -2409,7 +2425,8 @@
   SKProduct *loaded = OCMClassMock([SKProduct class]);
   OCMStub([store productAt:@"example"]).andReturn(loaded);
   QONProduct *product = [QONProduct new];
-  product.storeID = @"example";
+  product.qonversionID = @"only-on-new-account";
+  product.storeID = @"previous-sku";
   __block NSUInteger enqueued = 0;
   OCMStub([store purchase:@"example" options:nil identityId:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained NSString *username;
@@ -2422,12 +2439,22 @@
     enqueued++;
   });
   [_manager identify:@"login" completion:nil];
-  [_manager purchaseWithResult:product options:nil completion:^(QONPurchaseResult *result) {}];
+  if (byIdentifier) {
+    [_manager purchase:@"only-on-new-account" purchaseOptions:nil
+              completion:^(NSDictionary *entitlements, NSError *error, BOOL cancelled) {
+      XCTFail(@"The identifier must not be resolved before identify finishes: %@", error);
+    }];
+  } else {
+    [_manager purchaseWithResult:product options:nil completion:^(QONPurchaseResult *result) {}];
+  }
   [self waitForIdentityCallbacks];
   XCTAssertEqual(enqueued, 0u);
   XCTAssertNotNil(identifyReply);
   if (identifyReply) {
-    identifyReply(@{@"success": @YES, @"data": @{@"uid": @"linked_uid", @"timestamp": @2, @"permissions": @[]}}, nil);
+    identifyReply(@{@"success": @YES, @"data": @{
+      @"uid": @"linked_uid", @"timestamp": @2, @"permissions": @[],
+      @"products": @[@{@"id": @"only-on-new-account", @"store_id": @"example"}]
+    }}, nil);
   }
   [self waitForIdentityCallbacks];
   XCTAssertEqual(enqueued, 1u);
