@@ -1987,6 +1987,33 @@
   [store stopMocking];
 }
 
+- (void)testNewOfflinePurchaseIsStoredInAnEmptyTransactionRetryQueue {
+  QNAPIClient *client = [QNAPIClient new];
+  client.localStorage = _mockLocalStorage;
+  NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://example.test/v1/user/purchase"]];
+  request.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
+    @"q_uid": @"original_uid", @"purchase": @{@"transaction_id": @"transaction"}
+  } options:0 error:nil];
+  OCMReject([_mockLocalStorage storeObject:OCMOCK_ANY forKey:kStoredRequestsKey]);
+  __block NSData *storedRequests;
+  OCMExpect([_mockLocalStorage storeObject:OCMOCK_ANY forKey:kKeyQUserDefaultsStoredPurchasesRequests])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained NSData *value;
+      [invocation getArgument:&value atIndex:2];
+      storedRequests = value;
+    });
+
+  [client storeRequestIfNeeded:request];
+
+  NSDictionary *stored = [QNKeyedArchiver unarchiveObjectWithData:storedRequests];
+  XCTAssertEqual(stored.count, 1u);
+  NSURLRequest *pending = stored[@"transaction"];
+  XCTAssertEqualObjects(pending.HTTPBody, request.HTTPBody);
+  NSDictionary *payload = [NSJSONSerialization JSONObjectWithData:pending.HTTPBody ?: [NSData data] options:0 error:nil];
+  XCTAssertEqualObjects(payload[@"q_uid"], @"original_uid");
+  OCMVerifyAll(_mockLocalStorage);
+}
+
 - (void)testOfflineNativePurchaseUsesOnlyTheTransactionRetryQueue {
   QNAPIClient *client = [QNAPIClient new];
   client.localStorage = _mockLocalStorage;
@@ -3491,7 +3518,8 @@
     [active fulfill];
   }];
   [_manager identify:@"cached" completion:^(QONUser *user, NSError *error) {
-    XCTAssertNotNil(user);
+    XCTAssertEqualObjects(user.qonversionId, @"linked_uid");
+    XCTAssertEqualObjects(user.identityId, @"cached");
     XCTAssertNil(error);
     [queued fulfill];
   }];

@@ -710,18 +710,26 @@
 }
 
 - (void)testSingleConfigGetsAnIdentityErrorReportedDuringItsStabilityCheck {
-  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:NO];
+  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:NO becomesStable:NO];
 }
 
 - (void)testConfigListGetsAnIdentityErrorReportedDuringItsStabilityCheck {
-  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:YES];
+  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:YES becomesStable:NO];
 }
 
-- (void)assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:(BOOL)list {
+- (void)testSingleConfigGetsAnIdentityErrorIfItBecomesStableBeforeRegistration {
+  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:NO becomesStable:YES];
+}
+
+- (void)testConfigListGetsAnIdentityErrorIfItBecomesStableBeforeRegistration {
+  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:YES becomesStable:YES];
+}
+
+- (void)assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:(BOOL)list becomesStable:(BOOL)becomesStable {
   NSError *identityError = [NSError errorWithDomain:@"test-identity" code:46 userInfo:nil];
   __block BOOL firstCheck = YES;
   OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
-    BOOL stable = !firstCheck;
+    BOOL stable = !firstCheck || becomesStable;
     if (firstCheck) {
       firstCheck = NO;
       [self.manager userChangingRequestFailedWithError:identityError];

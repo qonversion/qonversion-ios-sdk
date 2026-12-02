@@ -241,7 +241,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     @synchronized (self) {
       generationAtStart = self.cacheGeneration;
       current = [self loadingStateForContextKey:contextKey] == loadingState;
-      if (!isUserStable && self.identityFailureGeneration != identityFailureGeneration) {
+      if (self.identityFailureGeneration != identityFailureGeneration) {
         identityError = self.latestIdentityFailure;
         identityFailure = [self takeActiveRequest:requestID];
       }
@@ -462,14 +462,13 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   @synchronized (productCenter) {
     stable = [productCenter isUserStable];
     @synchronized (self) {
-      if (!stable) {
+      if (!queuedRequest && self.identityFailureGeneration != identityFailureGeneration) {
+        identityError = self.latestIdentityFailure;
+      } else if (!stable) {
         if (queuedRequest) {
           return;
         }
-        if (self.identityFailureGeneration != identityFailureGeneration) {
-          identityError = self.latestIdentityFailure;
-        }
-        queued = self.loadingStates == states && !identityError;
+        queued = self.loadingStates == states;
         if (queued) {
           [self.listRequests addObject:request];
         }
@@ -490,9 +489,13 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
       }
     }
   }
+  if (identityError) {
+    run_block_on_main(request.completion, nil, identityError);
+    return;
+  }
   if (!stable) {
     if (!queued) {
-      run_block_on_main(request.completion, nil, identityError ?: [self targetingCancellationError]);
+      run_block_on_main(request.completion, nil, [self targetingCancellationError]);
     } else if ([productCenter isUserStable]) {
       [self handlePendingRequests];
     }
