@@ -14,6 +14,8 @@
 - (void)testPaidAndRestoredTransactionsSharingAnOriginalAreAllForwarded {
   id delegate = OCMProtocolMock(@protocol(QNStoreKitServiceDelegate));
   [delegate setExpectationOrderMatters:YES];
+  id queue = OCMClassMock([SKPaymentQueue class]);
+  OCMStub([queue defaultQueue]).andReturn(queue);
   QNStoreKitService *service = [[QNStoreKitService alloc] initWithDelegate:delegate];
   id finishObserver = OCMPartialMock(service);
   id product = OCMClassMock([SKProduct class]);
@@ -44,15 +46,17 @@
     OCMExpect([delegate handlePurchasedTransaction:transaction forProduct:product]);
   }
 
-  SKPaymentQueue *queue = [SKPaymentQueue defaultQueue];
   [(id<SKPaymentTransactionObserver>)service paymentQueue:queue updatedTransactions:transactions];
   OCMVerifyAll(delegate);
   [queue removeTransactionObserver:(id<SKPaymentTransactionObserver>)service];
   [finishObserver stopMocking];
+  [queue stopMocking];
 }
 
 - (void)testSupplyingAProductDrainsTransactionsWaitingForIt {
   id delegate = OCMProtocolMock(@protocol(QNStoreKitServiceDelegate));
+  id queue = OCMClassMock([SKPaymentQueue class]);
+  OCMStub([queue defaultQueue]).andReturn(queue);
   QNStoreKitService *service = [[QNStoreKitService alloc] initWithDelegate:delegate];
   id product = OCMClassMock([SKProduct class]);
   OCMStub([product productIdentifier]).andReturn(@"example");
@@ -68,7 +72,7 @@
 
   OCMVerifyAll(delegate);
   XCTAssertEqual([[service valueForKey:@"processingTransactions"] count], 0u);
-  [[SKPaymentQueue defaultQueue] removeTransactionObserver:(id<SKPaymentTransactionObserver>)service];
+  [queue stopMocking];
 }
 
 @end

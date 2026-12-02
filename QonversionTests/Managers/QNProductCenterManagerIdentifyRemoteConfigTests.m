@@ -1278,10 +1278,13 @@
           @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[]
         }}, nil);
       }
+      XCTestExpectation *refreshed = [[XCTestExpectation alloc] initWithDescription:@"Updated access delivered"];
       [_manager checkEntitlements:^(NSDictionary *entitlements, NSError *error) {
         XCTAssertNil(error);
         XCTAssertTrue([entitlements[@"refreshed"] isActive]);
+        [refreshed fulfill];
       }];
+      XCTAssertEqual([XCTWaiter waitForExpectations:@[refreshed] timeout:1], XCTWaiterResultCompleted);
     }
     XCTAssertTrue(_manager.launchResult.entitlements[@"refreshed"].isActive);
     XCTAssertNil(_manager.launchResult.entitlements[@"previous"]);
@@ -2319,7 +2322,7 @@
   }];
   XCTAssertEqual(replies.count, 2u);
   if (replies.count == 2) {
-    replies[0](@{}, nil);
+    replies[0](@{@"success": @YES, @"data": @{@"uid": @"installation_uid"}}, nil);
     [self waitForIdentityCallbacks];
     XCTAssertEqual(callbacks, 0u);
     replies[1](nil, offline);
@@ -2958,41 +2961,40 @@
 }
 
 - (void)testFirstExternalIdentityWithSameUidRefreshesAccessBeforeReplaying {
-  // Given
   NSString *identityId = @"login@example.com";
   NSString *sameUid = @"uid_initial";
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(sameUid);
   OCMStub(([_mockIdentityManager identify:identityId
                                completion:[OCMArg invokeBlockWithArgs:sameUid, [NSNull null], nil]]));
 
-  // launchingFinished so PCM's handlePendingRequests: reaches the RC manager
-  // (executeEntitlementsBlocksWithError: no-ops on zero queued blocks)
   _manager.launchingFinished = YES;
-
   NSMutableArray<NSString *> *order = [NSMutableArray new];
   OCMStub([_mockRemoteConfigManager bindFirstExternalIdentity]).andDo(^(NSInvocation *invocation) {
     [order addObject:@"bind"];
   });
+  __block QNAPIClientDictCompletionHandler refreshReply;
   OCMStub([_mockClient launchRequest:QONRequestTriggerIdentify completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
     [order addObject:@"refresh"];
     __unsafe_unretained QNAPIClientDictCompletionHandler completion;
     [invocation getArgument:&completion atIndex:3];
-    completion(@{@"success": @YES, @"data": @{
-      @"uid": sameUid, @"timestamp": @1, @"permissions": @[]
-    }}, nil);
+    refreshReply = [completion copy];
   });
   OCMStub([_mockRemoteConfigManager handlePendingRequests]).andDo(^(NSInvocation *invocation) {
+    XCTAssertTrue(self.manager.launchResult.entitlements[@"refreshed"].isActive);
     [order addObject:@"replay"];
   });
 
-  // When
-  [_manager processIdentity:identityId];
+  [_manager identify:identityId completion:nil];
   [self waitForIdentityCallbacks];
-
+  XCTAssertEqualObjects(order, (@[@"bind", @"refresh"]));
+  XCTAssertNotNil(refreshReply);
+  if (refreshReply) {
+    refreshReply(@{@"success": @YES, @"data": @{
+      @"uid": sameUid, @"timestamp": @1, @"permissions": @[@{@"id": @"refreshed", @"active": @YES}]
+    }}, nil);
+  }
   [self waitForIdentityCallbacks];
-  XCTAssertEqual([order indexOfObject:@"bind"], 0u);
-  XCTAssertEqual([order indexOfObject:@"refresh"], 1u);
-  XCTAssertEqual([order indexOfObject:@"replay"], 2u);
+  XCTAssertEqualObjects(order, (@[@"bind", @"refresh", @"replay"]));
 }
 
 - (void)testProcessIdentity_IdentityError_DoesNotInvalidateRemoteConfigsCache {

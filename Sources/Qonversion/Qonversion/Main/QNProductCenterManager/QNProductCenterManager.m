@@ -69,7 +69,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, assign) BOOL nativeRestoreFinished;
 @property (nonatomic, assign) BOOL transactionProcessingTimedOut;
 @property (nonatomic, assign) BOOL historicalSyncStarted;
-@property (nonatomic, assign) BOOL refreshAccessAfterSync;
+@property (nonatomic, strong) NSMutableSet<NSString *> *ownersNeedingAccessAfterSync;
 @end
 
 @implementation QNStoreKitRestoreContext
@@ -2148,7 +2148,10 @@ identityGeneration:(NSUInteger)generation
     }
     if (accepted && context.historicalSyncStarted) {
       if (belongsToActiveRestore) {
-        context.refreshAccessAfterSync = YES;
+        if (!context.ownersNeedingAccessAfterSync) {
+          context.ownersNeedingAccessAfterSync = [NSMutableSet new];
+        }
+        [context.ownersNeedingAccessAfterSync addObject:uid];
       } else {
         [self refreshEntitlementsForActiveOwner:uid];
       }
@@ -2262,9 +2265,10 @@ identityGeneration:(NSUInteger)generation
   [self deliverHistoricalRestoreCompletions:completions entitlements:entitlements error:error generation:completedGeneration];
   [self executeUserBlocksForGeneration:completedGeneration];
   [self resumeProductsAfterInterruptedLaunch];
-  if (context.refreshAccessAfterSync) {
-    @synchronized (self) {
-      [self refreshEntitlementsForActiveOwner:context.uid];
+  @synchronized (self) {
+    NSString *activeUID = [self.userInfoService obtainUserID];
+    if ([context.ownersNeedingAccessAfterSync containsObject:activeUID]) {
+      [self refreshEntitlementsForActiveOwner:activeUID];
     }
   }
 }

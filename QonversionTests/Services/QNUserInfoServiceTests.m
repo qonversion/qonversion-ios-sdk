@@ -95,6 +95,16 @@
   XCTAssertFalse([self.service hasVerifiedIdentityOnSwitchedUser]);
 }
 
+- (void)testVerifiedBindingWithDifferentExternalIdIsRejected {
+  OCMStub([self.mockLocalStorage loadStringForKey:[self originalUserIDKey]]).andReturn(@"installation_uid");
+  OCMStub([self.mockLocalStorage loadStringForKey:[self storedUserIDKey]]).andReturn(@"linked_uid");
+  OCMStub([self.mockLocalStorage loadStringForKey:@"com.qonversion.keys.identityUserID"]).andReturn(@"replacement");
+  NSDictionary *binding = @{@"uid": @"linked_uid", @"externalID": @"login"};
+  OCMStub([self.mockLocalStorage loadObjectForKey:@"com.qonversion.keys.verifiedIdentityBinding"]).andReturn(binding);
+
+  XCTAssertFalse([self.service hasVerifiedIdentityOnSwitchedUser]);
+}
+
 - (void)testMissingOriginalUserDoesNotProveAnIdentitySwitch {
   OCMStub([self.mockLocalStorage loadStringForKey:[self originalUserIDKey]]).andReturn(nil);
   OCMStub([self.mockLocalStorage loadStringForKey:[self storedUserIDKey]]).andReturn(@"linked_uid");

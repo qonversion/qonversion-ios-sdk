@@ -261,19 +261,21 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   }
 
   if (cachedConfig) {
-    // The cached config is served as is, but properties set right before this
-    // call must still reach the server — otherwise a cache hit swallows both
-    // the property flush and the request.
-    [self.userPropertiesManager forceSendProperties:nil];
-    // Queued completions can be stranded on a warm state (e.g. a list load
-    // re-caches a key whose superseded single-key load was re-issued, or a
-    // completion queued while the user was unstable meets a warm cache on
-    // replay) — drain them together with the direct caller, or they never
-    // fire at all.
-    [self completeRemoteConfigWaiters:cachedWaiters remoteConfig:cachedConfig error:nil];
-    return completion(cachedConfig, nil);
+    dispatch_block_t deliverCached = ^{
+      BOOL stillStable = [self.productCenterManager isUserStable];
+      NSError *error = stillStable ? nil : [self targetingCancellationError];
+      if (stillStable) {
+        // A cache hit still needs to send properties set before this request.
+        [self.userPropertiesManager forceSendProperties:nil];
+      }
+      QONRemoteConfig *result = stillStable ? cachedConfig : nil;
+      [self completeRemoteConfigWaiters:cachedWaiters remoteConfig:result error:error];
+      completion(result, error);
+    };
+    run_block_on_main(deliverCached);
+    return;
   }
-  
+
   [self.userPropertiesManager forceSendProperties:^{
     if ([weakSelf loadingStateForContextKey:contextKey] != loadingState) {
       completion(nil, [weakSelf targetingCancellationError]);
@@ -458,8 +460,15 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     }
 
     if (configs.count == keys.count) {
-      [self.userPropertiesManager forceSendProperties:nil];
-      callback([[QONRemoteConfigList alloc] initWithRemoteConfigs:configs], nil);
+      dispatch_block_t deliverCached = ^{
+        if ([self.productCenterManager isUserStable]) {
+          [self.userPropertiesManager forceSendProperties:nil];
+          callback([[QONRemoteConfigList alloc] initWithRemoteConfigs:configs], nil);
+        } else {
+          callback(nil, [self targetingCancellationError]);
+        }
+      };
+      run_block_on_main(deliverCached);
       return;
     }
   }

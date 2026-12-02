@@ -657,6 +657,40 @@
   OCMVerifyAll(self.mockService);
 }
 
+- (void)testCachedConfigCancelsIfIdentityBecomesUnstableBeforeDelivery {
+  [self assertCachedConfigCancelledWhenInstabilityStartsForList:NO];
+}
+
+- (void)testCachedListCancelsIfIdentityBecomesUnstableBeforeDelivery {
+  [self assertCachedConfigCancelledWhenInstabilityStartsForList:YES];
+}
+
+- (void)assertCachedConfigCancelledWhenInstabilityStartsForList:(BOOL)list {
+  QONRemoteConfigLoadingState *state = [QONRemoteConfigLoadingState new];
+  state.loadedConfig = OCMClassMock([QONRemoteConfig class]);
+  self.manager.loadingStates[@"paywall"] = state;
+  __block NSUInteger checks = 0;
+  OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
+    BOOL stable = ++checks == 1;
+    [invocation setReturnValue:&stable];
+  });
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"Old targeting snapshot is cancelled"];
+  void (^check)(id, NSError *) = ^(id result, NSError *error) {
+    XCTAssertNil(result);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [cancelled fulfill];
+  };
+  if (list) {
+    [self.manager obtainRemoteConfigListWithContextKeys:@[@"paywall"] includeEmptyContextKey:NO
+                                             completion:^(QONRemoteConfigList *configs, NSError *error) { check(configs, error); }];
+  } else {
+    [self.manager obtainRemoteConfigWithContextKey:@"paywall"
+                                      completion:^(QONRemoteConfig *config, NSError *error) { check(config, error); }];
+  }
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  XCTAssertEqual(checks, 2u);
+}
+
 - (void)testTargetingChangeCancelsAQueuedConfig {
   OCMStub([self.mockProductCenterManager isUserStable]).andReturn(NO);
   XCTestExpectation *cancelled = [self expectationWithDescription:@"Queued config was cancelled"];
