@@ -1162,6 +1162,69 @@
   [store stopMocking];
 }
 
+- (void)testNewAccountRestoresItsReceiptWhileTheOldStoreKitEnumerationIsStillActive {
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  [_manager setValue:@(QONLaunchModeSubscriptionManagement) forKey:@"launchMode"];
+  [_manager setApiClient:_mockClient];
+  __block NSString *activeUID = @"previous_uid";
+  OCMStub([_mockUserInfoService obtainUserID]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSString *value = activeUID;
+    [invocation setReturnValue:&value];
+  });
+  __block NSUInteger nativeRestores = 0;
+  OCMStub([store restore]).andDo(^(NSInvocation *invocation) { nativeRestores++; });
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  XCTestExpectation *oldCancelled = [[XCTestExpectation alloc] initWithDescription:@"Previous account restore is cancelled"];
+  [_manager restoreTransactions:^(NSDictionary *entitlements, NSError *error) {
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [oldCancelled fulfill];
+  }];
+  [self waitForIdentityCallbacks];
+  XCTAssertEqual(nativeRestores, 1u);
+
+  [self logoutWithPendingIdentity];
+  activeUID = @"replacement_uid";
+  NSDictionary *currentAccess = @{@"success": @YES, @"data": @{
+    @"uid": @"replacement_uid", @"timestamp": @2, @"permissions": @[@{@"id": @"current", @"active": @YES}]
+  }};
+  OCMExpect(([_mockClient launchRequest:QONRequestTriggerRestore
+                          completion:[OCMArg invokeBlockWithArgs:currentAccess, [NSNull null], nil]]));
+  XCTestExpectation *currentCompleted = [[XCTestExpectation alloc] initWithDescription:@"Replacement account restores before the old callback"];
+  [_manager restoreTransactions:^(NSDictionary *entitlements, NSError *error) {
+    XCTAssertNil(error);
+    XCTAssertTrue([entitlements[@"current"] isActive]);
+    [currentCompleted fulfill];
+  }];
+  NSArray<XCTestExpectation *> *restores = @[oldCancelled, currentCompleted];
+  XCTAssertEqual([XCTWaiter waitForExpectations:restores timeout:1], XCTWaiterResultCompleted);
+  XCTAssertEqual(nativeRestores, 1u);
+
+  SKPaymentTransaction *late = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([late transactionState]).andReturn(SKPaymentTransactionStateRestored);
+  OCMStub([late transactionIdentifier]).andReturn(@"old-restored-transaction");
+  SKProduct *product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"example");
+  NSDictionary *oldAccess = @{@"success": @YES, @"data": @{
+    @"uid": @"previous_uid", @"timestamp": @3, @"permissions": @[@{@"id": @"old", @"active": @YES}]
+  }};
+  OCMExpect(([_mockClient purchaseRequestWith:product transaction:late receipt:@"synthetic-receipt" purchaseOptions:nil
+                                      userID:@"previous_uid" requestTrigger:QONRequestTriggerSyncHistoricalData
+                                  completion:[OCMArg invokeBlockWithArgs:oldAccess, [NSNull null], nil]]));
+  OCMExpect([store finishTransaction:late]);
+  OCMReject([_mockClient launchRequest:QONRequestTriggerSyncHistoricalData completion:OCMOCK_ANY]);
+  [_manager handleRestoredTransactions:@[late]];
+  [_manager handlePurchasedTransaction:late forProduct:product];
+  [_manager handleRestoreCompletedTransactionsFinished];
+  [self waitForIdentityCallbacks];
+  [self waitForIdentityCallbacks];
+  XCTAssertTrue(_manager.launchResult.entitlements[@"current"].isActive);
+  XCTAssertNil(_manager.launchResult.entitlements[@"old"]);
+  OCMVerifyAll(_mockClient);
+  OCMVerifyAll(store);
+  [store stopMocking];
+}
+
 - (void)testNewAccountCanRestoreBeforeAnAbandonedStoreKitCallStarts {
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];

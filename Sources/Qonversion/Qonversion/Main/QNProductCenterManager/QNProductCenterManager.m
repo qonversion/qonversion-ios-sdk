@@ -1143,33 +1143,33 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       }
       return;
     }
-    if (!self.nativeRestoreContext) {
-      if (completion) {
-        [self.restorePurchasesBlocks addObject:completion];
-      }
-      self.awaitingRestoreResult = YES;
-      self.restoreInProgress = YES;
-      self.restoredTransactions = nil;
-      QNStoreKitRestoreContext *context = [QNStoreKitRestoreContext new];
-      context.generation = self.identityGeneration;
-      context.uid = [self.userInfoService obtainUserID];
-      context.transactionsAwaitingProducts = [NSMutableSet new];
-      self.historicalRestoreContext = context;
-      dispatch_async(dispatch_get_main_queue(), ^{
-        @synchronized (self) {
-          if (!self.awaitingRestoreResult || self.historicalRestoreContext != context) {
-            return;
-          }
-          self.nativeRestoreContext = context;
-        }
-        [self.storeKitService restore];
-      });
+    if (self.nativeRestoreContext) {
+      // StoreKit's native enumeration callbacks have no request ID. Keep the retiring
+      // context for those callbacks and restore the active account through its receipt.
+      [self restoreReceipt:completion];
       return;
     }
+    if (completion) {
+      [self.restorePurchasesBlocks addObject:completion];
+    }
+    self.awaitingRestoreResult = YES;
+    self.restoreInProgress = YES;
+    self.restoredTransactions = nil;
+    QNStoreKitRestoreContext *context = [QNStoreKitRestoreContext new];
+    context.generation = self.identityGeneration;
+    context.uid = [self.userInfoService obtainUserID];
+    context.transactionsAwaitingProducts = [NSMutableSet new];
+    self.historicalRestoreContext = context;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      @synchronized (self) {
+        if (!self.awaitingRestoreResult || self.historicalRestoreContext != context) {
+          return;
+        }
+        self.nativeRestoreContext = context;
+      }
+      [self.storeKitService restore];
+    });
   }
-  NSError *busy = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorResourceUnavailable
-                                 userInfo:@{NSLocalizedDescriptionKey: @"A previous StoreKit restore is still finishing."}];
-  run_block_on_main(completion, @{}, busy);
 }
 
 - (void)actualizeEntitlements:(QONEntitlementsCompletionHandler)completion {
