@@ -105,6 +105,9 @@
 #pragma GCC diagnostic pop
 
 + (BOOL)isConnectionError:(NSError *)error {
+  if (error.code == NSURLErrorCannotConnectToHost) {
+    return [error.domain isEqualToString:NSURLErrorDomain];
+  }
   NSArray *connectionErrorCodes = @[
     @(NSURLErrorNotConnectedToInternet),
     @(NSURLErrorCallIsActive),

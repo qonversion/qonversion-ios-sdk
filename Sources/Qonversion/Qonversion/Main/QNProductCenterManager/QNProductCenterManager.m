@@ -1301,7 +1301,9 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     self.receiptRestoreInProgress = NO;
     completions = [self.receiptRestoreBlocks copy];
     [self.receiptRestoreBlocks removeAllObjects];
-    if (current) {
+    if (current && !error && [self deferRestoreCompletionsOverlappingPurchase:completions result:result sequence:sequence]) {
+      completions = @[];
+    } else if (current) {
       if (!error) {
         [self handleUserSwitchIfNeededWithResult:result];
         [self preserveCatalogInResult:result data:data sequence:sequence];
@@ -1359,6 +1361,32 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   // A restore can discover a different account. Other access refreshes can only update the current one.
   BOOL restoresCurrentAccount = !result.uid.length || [result.uid isEqualToString:[self.userInfoService obtainUserID]];
   return !restoresCurrentAccount || sequence >= [self latestAccessPublicationSequence];
+}
+
+- (BOOL)deferRestoreCompletionsOverlappingPurchase:(NSArray<QNRestoreCompletionHandler> *)completions
+                                           result:(QONLaunchResult *)result sequence:(NSUInteger)sequence {
+  if (sequence <= self.publishedAccessSequence || sequence > self.purchaseAccessReadBoundary ||
+      ![result.uid isEqualToString:[self.userInfoService obtainUserID]]) {
+    return NO;
+  }
+  NSUInteger boundary = self.purchaseAccessReadBoundary;
+  __weak QNProductCenterManager *weakSelf = self;
+  for (QNRestoreCompletionHandler completion in completions) {
+    QONEntitlementsCompletionHandler verifyAccess = ^(NSDictionary *entitlements, NSError *error) {
+      QNProductCenterManager *manager = weakSelf;
+      BOOL verified;
+      @synchronized (manager) {
+        verified = !error && manager.publishedAccessSequence > boundary && !manager.hasLocallyCalculatedEntitlements;
+      }
+      completion(verified ? entitlements : @{}, error ?: (verified ? nil :
+        [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]));
+    };
+    [self.entitlementsBlocks addObject:[verifyAccess copy]];
+  }
+  self.needsEntitlementRefresh = YES;
+  self.entitlementRefreshAfterSequence = MAX(self.entitlementRefreshAfterSequence, boundary);
+  self.settlementAccessRefreshPending = YES;
+  return YES;
 }
 
 - (void)restoreTransactions:(QNRestoreCompletionHandler)completion {
@@ -2231,9 +2259,8 @@ identityGeneration:(NSUInteger)generation
     }
     [self startHistoricalRestoreIfReady:context];
   }
-  NSError *error = [QONErrors errorWithQONErrorCode:QONErrorCodeProductNotFound];
   for (QONPurchaseResultCompletionHandler buyer in buyers) {
-    [self handlePurchaseError:error completion:buyer];
+    dispatch_async(dispatch_get_main_queue(), ^{ buyer([QONPurchaseResult pending]); });
   }
 }
 
@@ -2417,7 +2444,7 @@ identityGeneration:(NSUInteger)generation
   @synchronized (self) {
     BOOL ownerIsActive = [uid isEqualToString:[self.userInfoService obtainUserID]];
     BOOL current = generation == self.identityGeneration && ownerIsActive;
-    BOOL awaitsAccess = current && !purchaseError && !verifiedAccess;
+    BOOL awaitsAccess = current && !purchaseError && refreshAccess;
     if (awaitsAccess && (ownsBuyer || (!buyer && self.deferredPurchasesListener))) {
       [self waitForVerifiedAccessAfterSequence:self.launchSequence transaction:transaction scope:scope
                                          buyer:ownsBuyer ? buyer : nil];
@@ -2745,6 +2772,8 @@ identityGeneration:(NSUInteger)generation
         entitlements = [self calculateEntitlementsForRestoredTransactions:transactions products:products];
         error = nil;
       }
+    } else if (!error && [self deferRestoreCompletionsOverlappingPurchase:completions result:result sequence:sequence]) {
+      completions = @[];
     } else if (!error && result) {
       [self handleUserSwitchIfNeededWithResult:result];
       [self preserveCatalogInResult:result data:data sequence:sequence];

@@ -15,6 +15,39 @@
 #import "QONPurchaseOptions.h"
 
 NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
+static NSString *const kPurchaseRetryDelay = @"QONPurchaseRetryDelay";
+
+static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
+  for (NSString *field in response.allHeaderFields) {
+    if ([field caseInsensitiveCompare:@"Retry-After"] != NSOrderedSame) {
+      continue;
+    }
+    id header = response.allHeaderFields[field];
+    if (![header isKindOfClass:NSString.class]) {
+      break;
+    }
+    NSString *value = [header stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (value.length && [value rangeOfCharacterFromSet:
+        [[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet]].location == NSNotFound) {
+      return MAX(1, value.doubleValue);
+    }
+    NSDate *now = [NSDate date];
+    NSDateFormatter *formatter = [NSDateFormatter new];
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    formatter.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
+    formatter.twoDigitStartDate = [[NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian]
+      dateByAddingUnit:NSCalendarUnitYear value:-49 toDate:now options:0];
+    for (NSString *format in @[@"EEE, dd MMM yyyy HH:mm:ss 'GMT'", @"EEEE, dd-MMM-yy HH:mm:ss 'GMT'", @"EEE MMM d HH:mm:ss yyyy"]) {
+      formatter.dateFormat = format;
+      NSDate *retryDate = [formatter dateFromString:value];
+      if (retryDate) {
+        return MAX(1, ceil([retryDate timeIntervalSinceDate:now]));
+      }
+    }
+    break;
+  }
+  return 30;
+}
 
 @interface QNAPIClient()
 
@@ -503,6 +536,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
   NSString *owner = [self purchaseOwnerFromRequest:request];
   BOOL accepted = !error && ((!owner && !completion) || [self purchaseResponse:response acknowledgesOwner:owner]);
   NSURLRequest *followUp;
+  NSURLRequest *rateLimited;
   NSArray<QNAPIClientDictCompletionHandler> *waiters;
   @synchronized (self) {
     if (!accepted && allowsFreshReceipt && transactionID.length > 0 && error.code != QONErrorCodeApiRateLimitExceeded) {
@@ -527,6 +561,16 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
         [self removeStoredPurchaseRequest:request transactionId:transactionID];
       }
       waiters = [self takePurchaseWaitersForTransactionID:transactionID];
+      if (transactionID.length > 0 && error.userInfo[kPurchaseRetryDelay]) {
+        rateLimited = [self storedPurchasesRequests][transactionID];
+        if ([rateLimited isKindOfClass:NSURLRequest.class]) {
+          // Keep this transaction reserved so redeliveries cannot bypass Retry-After.
+          self.purchaseRequestWaiters[transactionID] = [NSMutableArray new];
+          self.replayingStoredPurchases[transactionID] = rateLimited;
+        } else {
+          rateLimited = nil;
+        }
+      }
     }
   }
   if (followUp) {
@@ -540,6 +584,30 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
   for (QNAPIClientDictCompletionHandler waiter in waiters) {
     waiter(response, resultError);
   }
+  if (rateLimited) {
+    __weak QNAPIClient *weakSelf = self;
+    [self schedulePurchaseRetry:^{
+      QNAPIClient *client = weakSelf;
+      NSURLRequest *pending;
+      @synchronized (client) {
+        pending = [client storedPurchasesRequests][transactionID];
+        if ([pending isKindOfClass:NSURLRequest.class]) {
+          client.replayingStoredPurchases[transactionID] = pending;
+        }
+      }
+      if ([pending isKindOfClass:NSURLRequest.class]) {
+        [client sendStoredPurchase:pending transactionID:transactionID allowsFreshReceipt:YES completion:nil];
+      } else {
+        [client completePurchaseRequestForTransactionID:transactionID response:nil error:resultError completion:nil];
+      }
+    } afterDelay:[error.userInfo[kPurchaseRetryDelay] doubleValue]];
+  }
+}
+
+- (void)schedulePurchaseRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay {
+  int64_t seconds = (int64_t)MIN(delay, (double)(INT64_MAX / (int64_t)NSEC_PER_SEC));
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, seconds * (int64_t)NSEC_PER_SEC),
+                 dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), retry);
 }
 
 - (NSArray<QNAPIClientDictCompletionHandler> *)takePurchaseWaitersForTransactionID:(NSString *)transactionID {
@@ -810,7 +878,10 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     
     if ([response isKindOfClass:NSHTTPURLResponse.class] &&
         ((NSHTTPURLResponse *)response).statusCode == 429 && [weakSelf isPurchaseRequest:request]) {
-      completion(nil, [QONErrors errorWithQONErrorCode:QONErrorCodeApiRateLimitExceeded]);
+      NSError *rateLimitError = [QONErrors errorWithQONErrorCode:QONErrorCodeApiRateLimitExceeded];
+      NSMutableDictionary *userInfo = [rateLimitError.userInfo mutableCopy];
+      userInfo[kPurchaseRetryDelay] = @(QNPurchaseRetryDelay((NSHTTPURLResponse *)response));
+      completion(nil, [NSError errorWithDomain:rateLimitError.domain code:rateLimitError.code userInfo:userInfo]);
       return;
     }
     NSError *responseError = [weakSelf internalErrorFromResponse:response];

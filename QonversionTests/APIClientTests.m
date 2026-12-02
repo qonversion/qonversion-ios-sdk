@@ -16,6 +16,7 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
 @interface QNAPIClient (Private)
 - (NSDictionary *)enrichParameters:(NSDictionary *)parameters;
 - (void)storeRequestIfNeeded:(NSURLRequest *)request;
+- (void)schedulePurchaseRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay;
 
 - (void)dataTaskWithRequest:(NSURLRequest *)request
                  completion:(void (^)(NSDictionary * _Nullable dict, NSError * _Nullable error))completion;
@@ -222,8 +223,8 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   XCTAssertEqualObjects(pending.HTTPBody, original.HTTPBody);
 }
 
-- (void)testPurchaseReplayKeepsTheRequestOnHttpRateLimiting {
-  [self assertPurchaseReplayWithStatus:429 retainsRequest:YES];
+- (void)testPurchaseReplayWaitsForRetryAfterAndResendsInTheSameSession {
+  [self assertPurchaseReplayWithStatus:429 retainsRequest:YES includesBody:YES];
 }
 
 - (void)testPurchaseReplayRemovesTheRequestOnForbiddenResponse {
@@ -234,8 +235,8 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   [self assertPurchaseReplayWithStatus:200 retainsRequest:YES includesBody:NO];
 }
 
-- (void)assertPurchaseReplayWithStatus:(NSInteger)statusCode retainsRequest:(BOOL)retainsRequest {
-  [self assertPurchaseReplayWithStatus:statusCode retainsRequest:retainsRequest includesBody:YES];
+- (void)testPurchaseReplayKeepsTheRequestWhenItCannotConnectToTheHost {
+  [self assertPurchaseReplayWithStatus:0 retainsRequest:YES includesBody:NO];
 }
 
 - (void)assertPurchaseReplayWithStatus:(NSInteger)statusCode retainsRequest:(BOOL)retainsRequest includesBody:(BOOL)includesBody {
@@ -257,26 +258,46 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
     [invocation getArgument:&value atIndex:2];
     archive = value;
   });
-  NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:statusCode HTTPVersion:@"HTTP/1.1" headerFields:@{}];
+  id mockClient = OCMPartialMock(_client);
+  __block dispatch_block_t scheduledRetry;
+  OCMStub([mockClient schedulePurchaseRetry:OCMOCK_ANY afterDelay:5]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained dispatch_block_t retry;
+    [invocation getArgument:&retry atIndex:2];
+    scheduledRetry = [retry copy];
+  });
+  NSHTTPURLResponse *response = statusCode ? [[NSHTTPURLResponse alloc] initWithURL:url statusCode:statusCode
+    HTTPVersion:@"HTTP/1.1" headerFields:@{@"retry-after": @"5"}] : nil;
   NSData *body = [NSJSONSerialization dataWithJSONObject:@{
     @"error": @{@"message": @"Request did not complete", @"code": @"test"},
     @"success": @NO
   } options:0 error:nil];
   OCMStub([_mockRequestSerializer addTryCountToHeader:OCMOCK_ANY request:request]).andReturn(request);
   __block void (^reply)(NSData *, NSURLResponse *, NSError *);
-  OCMExpect([_mockSession dataTaskWithRequest:request completionHandler:OCMOCK_ANY])
+  __block NSUInteger sends = 0;
+  OCMStub([_mockSession dataTaskWithRequest:request completionHandler:OCMOCK_ANY])
     .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained NSURLRequest *sent;
+      [invocation getArgument:&sent atIndex:2];
+      XCTAssertEqualObjects(sent.HTTPBody, request.HTTPBody);
       __unsafe_unretained void (^completion)(NSData *, NSURLResponse *, NSError *);
       [invocation getArgument:&completion atIndex:3];
       reply = [completion copy];
+      sends++;
     });
 
   [_client processStoredRequests];
 
-  OCMVerifyAll(_mockSession);
+  XCTAssertEqual(sends, 1u);
   XCTAssertEqualObjects([QNKeyedArchiver unarchiveObjectWithData:archive][@"transaction"], request);
   XCTAssertNotNil(reply);
-  if (reply) {
+  if (statusCode == 0) {
+    NSError *offline = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotConnectToHost userInfo:nil];
+    for (NSUInteger attempt = 0; attempt < 4 && reply; attempt++) {
+      void (^attemptReply)(NSData *, NSURLResponse *, NSError *) = reply;
+      attemptReply(nil, nil, offline);
+    }
+    XCTAssertEqual(sends, 4u);
+  } else if (reply) {
     reply(includesBody ? body : nil, response, nil);
   }
   NSDictionary *remaining = [QNKeyedArchiver unarchiveObjectWithData:archive];
@@ -286,6 +307,22 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   } else {
     XCTAssertNil(remaining[@"transaction"]);
   }
+  if (statusCode == 429) {
+    XCTAssertNotNil(scheduledRetry);
+    [_client processStoredRequests];
+    XCTAssertEqual(sends, 1u);
+    if (scheduledRetry) {
+      scheduledRetry();
+      XCTAssertEqual(sends, 2u);
+      NSData *accepted = [NSJSONSerialization dataWithJSONObject:@{
+        @"success": @YES, @"data": @{@"uid": @"original_uid"}
+      } options:0 error:nil];
+      NSHTTPURLResponse *ok = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil];
+      reply(accepted, ok, nil);
+      XCTAssertNil([QNKeyedArchiver unarchiveObjectWithData:archive][@"transaction"]);
+    }
+  }
+  [mockClient stopMocking];
 }
 
 - (void)testThatClientSendsRequest {
