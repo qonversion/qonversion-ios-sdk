@@ -109,6 +109,48 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   [self assertEmptyReceiptDoesNotReplacePersistedReceiptInLegacyQueue:YES];
 }
 
+- (void)testReplacingAStoredReceiptRetainsThePreviousReceiptUntilAcknowledgment {
+  NSMutableURLRequest *first = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://example.test/v1/user/purchase"]];
+  first.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
+    @"q_uid": @"original_uid", @"receipt": @"first", @"purchase": @{@"transaction_id": @"transaction"}
+  } options:0 error:nil];
+  NSMutableURLRequest *second = [first mutableCopy];
+  second.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
+    @"q_uid": @"original_uid", @"receipt": @"second", @"purchase": @{@"transaction_id": @"transaction"}
+  } options:0 error:nil];
+  __block NSData *keyed = [QNKeyedArchiver archivedDataWithObject:@{@"transaction": first}];
+  __block NSData *legacy;
+  id storage = OCMProtocolMock(@protocol(QNLocalStorage));
+  _client.localStorage = storage;
+  OCMStub([storage loadObjectForKey:kKeyQUserDefaultsStoredPurchasesRequests]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value = keyed;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([storage storeObject:OCMOCK_ANY forKey:kKeyQUserDefaultsStoredPurchasesRequests]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value;
+    [invocation getArgument:&value atIndex:2];
+    keyed = value;
+  });
+  OCMStub([storage loadObjectForKey:kStoredRequestsKey]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value = legacy;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([storage storeObject:OCMOCK_ANY forKey:kStoredRequestsKey]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value;
+    [invocation getArgument:&value atIndex:2];
+    legacy = value;
+  });
+  [_client storeRequestForRetry:second transactionId:@"transaction"];
+  NSURLRequest *current = [QNKeyedArchiver unarchiveObjectWithData:keyed][@"transaction"];
+  NSArray<NSURLRequest *> *alternates = [QNKeyedArchiver unarchiveObjectWithData:legacy];
+  XCTAssertEqualObjects(current.HTTPBody, second.HTTPBody);
+  XCTAssertEqual(alternates.count, 1u);
+  XCTAssertEqualObjects(alternates.firstObject.HTTPBody, first.HTTPBody);
+  [_client removeStoredPurchaseRequest:second transactionId:@"transaction"];
+  XCTAssertNil([QNKeyedArchiver unarchiveObjectWithData:keyed][@"transaction"]);
+  XCTAssertNil(legacy);
+}
+
 - (void)testLegacyMigrationRecoversAUsableReceiptForTheFirstOwner {
   [self assertLegacyMigrationPreservesTheReceiptWithFirstReceipt:nil terminalFallback:NO];
 }

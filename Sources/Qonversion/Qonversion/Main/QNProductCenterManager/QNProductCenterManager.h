@@ -20,6 +20,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (BOOL)isUserStable;
 - (BOOL)isTargetingIdentityChanging;
+- (nullable NSString *)currentTargetingUserID;
 - (void)beginIdentityBoundDelivery;
 - (void)endIdentityBoundDelivery;
 - (BOOL)deferTargetingMutationDuringDelivery:(dispatch_block_t)mutation;

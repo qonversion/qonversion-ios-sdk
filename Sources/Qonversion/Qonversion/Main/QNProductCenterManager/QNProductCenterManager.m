@@ -5,6 +5,7 @@
 #import "QNAPIConstants.h"
 #import "QNMapper.h"
 #import "QONLaunchResult.h"
+#import "QONLaunchResult+Protected.h"
 #import "QNMapperObject.h"
 #import "QONProduct.h"
 #import "QONErrors.h"
@@ -104,6 +105,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, assign) BOOL historicalSyncStarted;
 @property (nonatomic, assign) BOOL includesTransactionsFromAnotherOwner;
 @property (nonatomic, strong) NSMutableSet<NSString *> *ownersNeedingAccessAfterSync;
+@property (nonatomic, strong) NSMutableSet<NSString *> *ownersSettledBeforeHistoricalSync;
 @end
 
 @implementation QNStoreKitRestoreContext
@@ -361,6 +363,10 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   }
 }
 
+- (NSString *)currentTargetingUserID {
+  return [self.userInfoService obtainUserID];
+}
+
 - (void)beginIdentityBoundDelivery {
   @synchronized (self) {
     self.identityBoundDeliveryDepth++;
@@ -484,6 +490,9 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           ([result.uid isEqualToString:[manager.userInfoService obtainUserID]] &&
            [manager hasValidLaunchTimestamp:data[@"timestamp"]] && [manager hasCompletePermissions:data[@"permissions"]]));
         if (!error || validatedPartialAccess) {
+          if (requestTrigger == QONRequestTriggerProducts && !result.uid.length) {
+            result.uid = [manager.userInfoService obtainUserID];
+          }
           if (verifiedAccess) {
             manager.publishedAccessSequence = MAX(manager.publishedAccessSequence, sequence);
           } else {
@@ -1015,7 +1024,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   if (self.launchMode == QONLaunchModeAnalytics) {
     QONVERSION_LOG(@"⚠️ Making purchases via Qonversion in the Analytics mode can lead to an inconsistent state in the store. Consider switching to the Subscription management mode.");
   }
-  
+
   __weak QNProductCenterManager *weakSelf = self;
   @synchronized (self) {
     if ([self deferRequestUntilIdentifyCompletes:^(NSError *error) {
@@ -1030,6 +1039,10 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       return;
     }
     NSString *storeID = product.storeID;
+    if ([self resumeAcceptedPurchaseForStoreID:storeID]) {
+      dispatch_async(dispatch_get_main_queue(), ^{ completion([QONPurchaseResult pending]); });
+      return;
+    }
     BOOL needsStoreProduct = storeID.length > 0 && ![self.storeKitService productAt:storeID];
     if (needsStoreProduct && ![self.loadingStoreProductIDs containsObject:storeID]) {
       [self.attemptedStoreProductIDs removeObject:storeID];
@@ -1113,7 +1126,8 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     return;
   }
 
-  if (product.storeID.length > 0 && [self hasCurrentPurchaseForStoreID:product.storeID]) {
+  if (product.storeID.length > 0 &&
+      ([self resumeAcceptedPurchaseForStoreID:product.storeID] || [self hasCurrentPurchaseForStoreID:product.storeID])) {
     QONVERSION_LOG(@"Purchasing in process");
     dispatch_async(dispatch_get_main_queue(), ^{
       completion([QONPurchaseResult pending]);
@@ -1166,6 +1180,17 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 - (BOOL)hasCurrentPurchaseForStoreID:(NSString *)storeID {
   QNStoreKitPurchaseScope *pending = self.pendingPurchaseScopes[storeID];
   return pending ? pending.generation == self.identityGeneration : self.purchasingBlocks[storeID] != nil;
+}
+
+- (BOOL)resumeAcceptedPurchaseForStoreID:(NSString *)storeID {
+  NSString *activeUID = [self.userInfoService obtainUserID];
+  for (QNStoreKitPurchaseAwaitingAccess *purchase in self.purchasesAwaitingAccess.allValues) {
+    if ([purchase.scope.uid isEqualToString:activeUID] && [purchase.storeID isEqualToString:storeID]) {
+      [self refreshEntitlementsForActiveOwner:activeUID];
+      return YES;
+    }
+  }
+  return NO;
 }
 
 - (QNStoreKitPurchaseScope *)registerPurchaseWithStoreID:(NSString *)storeID options:(QONPurchaseOptions *)options
@@ -1418,11 +1443,13 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   for (QNRestoreCompletionHandler completion in completions) {
     QONEntitlementsCompletionHandler verifyAccess = ^(NSDictionary *entitlements, NSError *error) {
       QNProductCenterManager *manager = weakSelf;
-      BOOL verified;
+      NSDictionary *verifiedAccess;
       @synchronized (manager) {
-        verified = !error && manager.publishedAccessSequence > boundary && !manager.hasLocallyCalculatedEntitlements;
+        if (!error && manager.publishedAccessSequence > boundary && !manager.hasLocallyCalculatedEntitlements) {
+          verifiedAccess = [manager getActualEntitlementsForDefaultState:NO] ?: @{};
+        }
       }
-      completion(verified ? entitlements : @{}, error ?: (verified ? nil :
+      completion(verifiedAccess ?: @{}, error ?: (verifiedAccess ? nil :
         [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]));
     };
     [self.entitlementsBlocks addObject:[verifyAccess copy]];
@@ -2105,8 +2132,12 @@ identityGeneration:(NSUInteger)generation
 }
 
 - (void)publishLaunchMetadata:(NSDictionary *)data sequence:(NSUInteger)sequence {
+  id uid = data[@"uid"];
+  if (![uid isKindOfClass:NSString.class] || [uid length] == 0) {
+    return;
+  }
   if (sequence >= self.publishedLaunchSequence ||
-      ([data[@"uid"] isEqual:[self.userInfoService obtainUserID]] && ![self.user.qonversionId isEqual:data[@"uid"]])) {
+      ([uid isEqual:[self.userInfoService obtainUserID]] && ![self.user.qonversionId isEqual:uid])) {
     self.user = [QNMapper fillUser:data];
   }
 }
@@ -2793,6 +2824,11 @@ identityGeneration:(NSUInteger)generation
         context.ownersNeedingAccessAfterSync = [NSMutableSet new];
       }
       [context.ownersNeedingAccessAfterSync addObject:uid];
+    } else if (accepted && belongsToActiveRestore) {
+      if (!context.ownersSettledBeforeHistoricalSync) {
+        context.ownersSettledBeforeHistoricalSync = [NSMutableSet new];
+      }
+      [context.ownersSettledBeforeHistoricalSync addObject:uid];
     }
     if (belongsToActiveRestore) {
       [self startHistoricalRestoreIfReady:context];
@@ -2879,6 +2915,7 @@ identityGeneration:(NSUInteger)generation
   NSDictionary<NSString *, QONEntitlement *> *entitlements = @{};
   NSUInteger completedGeneration;
   BOOL finished;
+  BOOL verifiedHistoricalAccess = NO;
   @synchronized (self) {
     if (context.generation != self.identityGeneration || context != self.historicalRestoreContext) {
       return;
@@ -2921,6 +2958,7 @@ identityGeneration:(NSUInteger)generation
       self.publishedLaunchSequence = MAX(self.publishedLaunchSequence, sequence);
       self.publishedAccessSequence = sequence;
       [self finishPurchasesAwaitingAccessAfterSequence:sequence owner:result.uid];
+      verifiedHistoricalAccess = YES;
       self.publishedLaunchOutcomeSequence = MAX(self.publishedLaunchOutcomeSequence, sequence);
       if (sequence > self.entitlementRefreshAfterSequence && !self.identityInProgress && !self.pendingIdentityUserID) {
         self.needsEntitlementRefresh = NO;
@@ -2930,17 +2968,19 @@ identityGeneration:(NSUInteger)generation
     }
     finished = [self markOrdinaryLaunchFinished:sequence];
     completedGeneration = self.identityGeneration;
+    NSString *activeUID = [self.userInfoService obtainUserID];
+    BOOL acceptedBeforeSyncWithoutAccess = !verifiedHistoricalAccess &&
+      [context.ownersSettledBeforeHistoricalSync containsObject:activeUID];
+    if ([context.ownersNeedingAccessAfterSync containsObject:activeUID] || acceptedBeforeSyncWithoutAccess) {
+      self.needsEntitlementRefresh = YES;
+      self.entitlementRefreshAfterSequence = self.launchSequence;
+      self.settlementAccessRefreshPending = YES;
+    }
   }
   [self notifyIfLaunchFinished:finished];
   [self deliverHistoricalRestoreCompletions:completions entitlements:entitlements error:error generation:completedGeneration];
   [self executeUserBlocksForGeneration:completedGeneration];
   [self resumeProductsAfterInterruptedLaunch];
-  @synchronized (self) {
-    NSString *activeUID = [self.userInfoService obtainUserID];
-    if ([context.ownersNeedingAccessAfterSync containsObject:activeUID]) {
-      [self refreshEntitlementsForActiveOwner:activeUID];
-    }
-  }
 }
 
 - (void)handleRestoreCompletedTransactionsFailed:(NSError *)error {

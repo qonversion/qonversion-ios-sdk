@@ -665,13 +665,15 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
       return;
     }
     [self invalidateLoadedConfigs];
+    NSString *userID = [productCenter currentTargetingUserID];
     // The transport snapshots its UID before the identity lock is released.
     mutation(^(BOOL success, NSError *error) {
       dispatch_async(dispatch_get_main_queue(), ^{
         BOOL current;
         @synchronized (productCenter) {
           current = generation == productCenter.identityGeneration;
-          if (current && success) {
+          BOOL sameUser = userID ? [userID isEqualToString:[productCenter currentTargetingUserID]] : current;
+          if (success && sameUser) {
             [self invalidateLoadedConfigs];
           }
           [productCenter beginIdentityBoundDelivery];

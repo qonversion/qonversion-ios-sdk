@@ -898,7 +898,20 @@
 }
 
 - (void)testSuccessfulAttachClearsEvaluationsLoadedWhileTheMutationWasInFlight {
+  [self assertSuccessfulAttachClearsEvaluationsAfterSameUserBinding:NO];
+}
+
+- (void)testSuccessfulAttachClearsTheSameUsersCacheAfterIdentityGenerationChanges {
+  [self assertSuccessfulAttachClearsEvaluationsAfterSameUserBinding:YES];
+}
+
+- (void)assertSuccessfulAttachClearsEvaluationsAfterSameUserBinding:(BOOL)identityChanges {
   [self stubUserStableAndImmediatePropertiesFlush];
+  __block NSUInteger generation = 0;
+  OCMStub([self.mockProductCenterManager identityGeneration]).andDo(^(NSInvocation *invocation) {
+    [invocation setReturnValue:&generation];
+  });
+  OCMStub([self.mockProductCenterManager currentTargetingUserID]).andReturn(@"installation_uid");
   __block QONRemoteConfigurationAttachCompletionHandler attachReply;
   OCMStub([self.mockService attachUserToRemoteConfiguration:@"config" completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained QONRemoteConfigurationAttachCompletionHandler reply;
@@ -910,11 +923,19 @@
      completion:[OCMArg invokeBlockWithArgs:beforeAttach, [NSNull null], nil]]));
   XCTestExpectation *attached = [self expectationWithDescription:@"Attach invalidates intervening evaluations before completion"];
   [self.manager attachUserToRemoteConfiguration:@"config" completion:^(BOOL success, NSError *error) {
-    XCTAssertTrue(success);
-    XCTAssertNil(error);
+    if (identityChanges) {
+      XCTAssertFalse(success);
+      XCTAssertEqual(error.code, NSURLErrorCancelled);
+    } else {
+      XCTAssertTrue(success);
+      XCTAssertNil(error);
+    }
     XCTAssertNil(self.manager.loadingStates[@"paywall"].loadedConfig);
     [attached fulfill];
   }];
+  if (identityChanges) {
+    generation++;
+  }
   [self.manager obtainRemoteConfigWithContextKey:@"paywall" completion:^(QONRemoteConfig *config, NSError *error) {
     XCTAssertEqual(config, beforeAttach);
     XCTAssertNil(error);

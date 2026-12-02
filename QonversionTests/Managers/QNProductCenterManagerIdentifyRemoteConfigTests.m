@@ -2122,22 +2122,38 @@
   }];
   [self waitForIdentityCallbacks];
   XCTAssertFalse(productsDelivered);
+  QONOfferings *currentOfferings = [QONOfferings new];
+  _manager.launchResult.offerings = currentOfferings;
   XCTAssertNotNil(catalogReply);
   if (catalogReply) {
     catalogReply(@{@"success": @YES, @"data": @{
-      @"uid": @"installation_uid", @"timestamp": @1, @"products": @[@{@"id": @"catalog"}]
+      @"timestamp": @1, @"products": @[@{@"id": @"catalog"}]
     }}, nil);
   }
   XCTAssertEqual([XCTWaiter waitForExpectations:@[completed] timeout:1], XCTWaiterResultCompleted);
   XCTAssertTrue(_manager.launchResult.entitlements[@"verified"].isActive);
+  XCTAssertEqual(_manager.launchResult.offerings, currentOfferings);
+  XCTAssertEqualObjects(_manager.launchResult.uid, @"installation_uid");
   [store stopMocking];
 }
 
 - (void)testNativeRestoreWaitsForDeferredProductLookupAndTransactionReply {
+  [self assertNativeRestoreWaitsForTransactionBeforeHistoricalSyncWithFailure:NO];
+}
+
+- (void)testAcceptedRestoredTransactionRefreshesAccessAfterHistoricalSyncFails {
+  [self assertNativeRestoreWaitsForTransactionBeforeHistoricalSyncWithFailure:YES];
+}
+
+- (void)assertNativeRestoreWaitsForTransactionBeforeHistoricalSyncWithFailure:(BOOL)failsHistoricalSync {
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];
   [_manager setApiClient:_mockClient];
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  _manager.launchResult = [QNMapper fillLaunchResult:@{
+    @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[@{@"id": @"pre-restore", @"active": @YES}]
+  }];
+  [_manager setValue:_manager.launchResult.entitlements forKey:@"entitlements"];
   __block QNStoreKitServiceReceiptFetchWithReceiptCompletionHandler receipt;
   OCMStub([store receipt:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained QNStoreKitServiceReceiptFetchWithReceiptCompletionHandler block;
@@ -2163,21 +2179,39 @@
     @"uid": @"installation_uid", @"timestamp": @2,
     @"permissions": @[@{@"id": @"partial", @"active": @YES}, @{@"id": @"other", @"active": @YES}]
   }};
+  NSError *syncError = [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
+  if (failsHistoricalSync) {
+    OCMExpect(([_mockClient launchRequest:QONRequestTriggerActualizePermissions
+                             completion:[OCMArg invokeBlockWithArgs:full, [NSNull null], nil]]));
+  } else {
+    OCMReject([_mockClient launchRequest:QONRequestTriggerActualizePermissions completion:OCMOCK_ANY]);
+  }
   __block NSUInteger historicalSyncRequests = 0;
   OCMStub([_mockClient launchRequest:QONRequestTriggerSyncHistoricalData completion:OCMOCK_ANY])
     .andDo(^(NSInvocation *invocation) {
       historicalSyncRequests++;
       __unsafe_unretained QNAPIClientDictCompletionHandler completion;
       [invocation getArgument:&completion atIndex:3];
-      completion(full, nil);
+      completion(failsHistoricalSync ? nil : full, failsHistoricalSync ? syncError : nil);
     });
 
   __block NSUInteger callbacks = 0;
   XCTestExpectation *completed = [[XCTestExpectation alloc] initWithDescription:@"Historical restore completed"];
+  XCTestExpectation *checked = [[XCTestExpectation alloc] initWithDescription:@"A new request verifies the accepted restore"];
   [_manager restoreTransactions:^(NSDictionary *entitlements, NSError *error) {
-    XCTAssertNil(error);
-    XCTAssertNotNil(entitlements[@"partial"]);
-    XCTAssertNotNil(entitlements[@"other"]);
+    if (failsHistoricalSync) {
+      XCTAssertEqualObjects(error, syncError);
+      [_manager checkEntitlements:^(NSDictionary *access, NSError *accessError) {
+        XCTAssertNil(accessError);
+        XCTAssertTrue([access[@"partial"] isActive]);
+        XCTAssertNil(access[@"pre-restore"]);
+        [checked fulfill];
+      }];
+    } else {
+      XCTAssertNil(error);
+      XCTAssertNotNil(entitlements[@"partial"]);
+      XCTAssertNotNil(entitlements[@"other"]);
+    }
     callbacks++;
     [completed fulfill];
   }];
@@ -2203,6 +2237,10 @@
   XCTAssertEqual([XCTWaiter waitForExpectations:@[completed] timeout:1], XCTWaiterResultCompleted);
   XCTAssertEqual(callbacks, 1u);
   XCTAssertEqual(historicalSyncRequests, 1u);
+  if (failsHistoricalSync) {
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[checked] timeout:1], XCTWaiterResultCompleted);
+    OCMVerifyAll(_mockClient);
+  }
   [store stopMocking];
 }
 
@@ -3495,23 +3533,28 @@
 }
 
 - (void)testAcceptedPurchaseWithoutPermissionsKeepsAccessAndRequestsARefresh {
-  [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:NO ownerReturns:NO checksEntitlements:NO];
+  [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:NO ownerReturns:NO checksEntitlements:NO retriesPurchase:NO];
 }
 
 - (void)testAcceptedPurchaseCanBeRedeliveredAfterAccessVerificationFails {
-  [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:YES ownerReturns:NO checksEntitlements:NO];
+  [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:YES ownerReturns:NO checksEntitlements:NO retriesPurchase:NO];
 }
 
 - (void)testRedeliveredPurchaseCanFinishAfterItsOwnerReturnsInANewIdentityGeneration {
-  [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:YES ownerReturns:YES checksEntitlements:NO];
+  [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:YES ownerReturns:YES checksEntitlements:NO retriesPurchase:NO];
 }
 
 - (void)testAcceptedPurchaseFinishesWhenALaterAccessCheckSucceedsWithoutRedelivery {
-  [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:YES ownerReturns:NO checksEntitlements:YES];
+  [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:YES ownerReturns:NO checksEntitlements:YES retriesPurchase:NO];
+}
+
+- (void)testRetryingTheSameProductVerifiesTheAcceptedPurchaseWithoutAnotherPayment {
+  [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:YES ownerReturns:NO checksEntitlements:NO retriesPurchase:YES];
 }
 
 - (void)assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:(BOOL)refreshFails
-                                                               ownerReturns:(BOOL)ownerReturns checksEntitlements:(BOOL)checksEntitlements {
+                                                               ownerReturns:(BOOL)ownerReturns
+                                                         checksEntitlements:(BOOL)checksEntitlements retriesPurchase:(BOOL)retriesPurchase {
   _manager.launchingFinished = YES;
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];
@@ -3586,10 +3629,21 @@
       XCTAssertGreaterThan([[_manager valueForKey:@"identityGeneration"] unsignedIntegerValue], originalGeneration);
     }
     accessReply = nil;
+    XCTestExpectation *checked = [[XCTestExpectation alloc] initWithDescription:@"The app receives confirmed access"];
+    XCTestExpectation *pending = [[XCTestExpectation alloc] initWithDescription:@"The original payment remains pending"];
     if (checksEntitlements) {
       [_manager checkEntitlements:^(NSDictionary *entitlements, NSError *error) {
         XCTAssertNil(error);
         XCTAssertTrue([entitlements[@"new-access"] isActive]);
+        [checked fulfill];
+      }];
+    } else if (retriesPurchase) {
+      QONProduct *qonProduct = [QONProduct new];
+      qonProduct.storeID = @"example";
+      OCMReject([store purchase:@"example" options:nil identityId:OCMOCK_ANY]);
+      [_manager purchaseWithResult:qonProduct options:nil completion:^(QONPurchaseResult *result) {
+        XCTAssertTrue(result.isPending);
+        [pending fulfill];
       }];
     } else {
       [_manager handlePurchasedTransaction:transaction forProduct:product];
@@ -3599,6 +3653,9 @@
     XCTAssertNotNil(accessReply);
     if (accessReply) {
       accessReply(verified, nil);
+    }
+    if (checksEntitlements || retriesPurchase) {
+      XCTAssertEqual([XCTWaiter waitForExpectations:@[checksEntitlements ? checked : pending] timeout:1], XCTWaiterResultCompleted);
     }
     [self waitForIdentityCallbacks];
     OCMVerify(times(1), [store finishTransaction:transaction]);

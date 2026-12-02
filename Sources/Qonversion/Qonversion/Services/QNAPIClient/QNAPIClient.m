@@ -754,13 +754,6 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
   }
   for (NSURLRequest *candidate in [self alternatePurchaseReceiptsInRequests:legacy forRequest:request].reverseObjectEnumerator) {
     if (![attemptedReceipts containsObject:[self requestBody:candidate][@"receipt"]]) {
-      if ([self purchaseRequest:pending suppliesDifferentReceiptFrom:candidate] &&
-          [legacy indexOfObjectPassingTest:^BOOL(id existing, NSUInteger index, BOOL *stop) {
-            return [self purchaseRequest:existing matches:pending];
-          }] == NSNotFound) {
-        NSArray *retained = [legacy arrayByAddingObject:pending];
-        [self.localStorage storeObject:[QNKeyedArchiver archivedDataWithObject:retained] forKey:kStoredRequestsKey];
-      }
       [self storeRequestForRetry:candidate transactionId:transactionID];
       return candidate;
     }
@@ -1297,6 +1290,17 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
       }
       if ([self purchaseRequestHasReceipt:legacy]) {
         request = legacy;
+      }
+    }
+    if ([self purchaseRequest:stored suppliesDifferentReceiptFrom:request]) {
+      NSData *legacyData = [self.localStorage loadObjectForKey:kStoredRequestsKey];
+      id unarchived = legacyData.length > 0 ? [QNKeyedArchiver unarchiveObjectWithData:legacyData] : nil;
+      NSArray *alternateRequests = [unarchived isKindOfClass:NSArray.class] ? unarchived : @[];
+      if ([alternateRequests indexOfObjectPassingTest:^BOOL(id existing, NSUInteger index, BOOL *stop) {
+        return [self purchaseRequest:existing matches:stored];
+      }] == NSNotFound) {
+        NSArray *retained = [alternateRequests arrayByAddingObject:stored];
+        [self.localStorage storeObject:[QNKeyedArchiver archivedDataWithObject:retained] forKey:kStoredRequestsKey];
       }
     }
     storedRequests[transactionId] = request;
