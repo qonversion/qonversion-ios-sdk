@@ -78,6 +78,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, copy) NSString *uid;
 @property (nonatomic, assign) NSUInteger generation;
 @property (nonatomic, strong) QONPurchaseOptions *options;
+@property (nonatomic, assign) BOOL settlementRejected;
 @property (nonatomic, copy) NSString *paymentToken;
 @property (nonatomic, strong) NSDate *signedOfferExpiresAt;
 @property (nonatomic, copy) NSString *signedIdentityID;
@@ -1101,8 +1102,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       return;
     }
     NSString *storeID = product.storeID;
-    if (storeID.length > 0 && ([self resumeUnfinishedPurchaseForStoreID:storeID] || [self hasPendingPurchaseForStoreID:storeID])) {
-      dispatch_async(dispatch_get_main_queue(), ^{ completion([QONPurchaseResult pending]); });
+    if ([self handlePendingPurchaseForStoreID:storeID completion:completion]) {
       return;
     }
     BOOL needsStoreProduct = storeID.length > 0 && ![self.storeKitService productAt:storeID];
@@ -1188,13 +1188,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     return;
   }
 
-  if (product.storeID.length > 0 &&
-      ([self resumeUnfinishedPurchaseForStoreID:product.storeID] ||
-       [self hasPendingPurchaseForStoreID:product.storeID])) {
-    QONVERSION_LOG(@"Purchasing in process");
-    dispatch_async(dispatch_get_main_queue(), ^{
-      completion([QONPurchaseResult pending]);
-    });
+  if ([self handlePendingPurchaseForStoreID:product.storeID completion:completion]) {
     return;
   }
   
@@ -1289,26 +1283,47 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   [self.persistentStorage storeObject:[saved copy] forKey:kStoreKitSignedPromotions];
 }
 
-- (BOOL)hasPendingPurchaseForStoreID:(NSString *)storeID {
-  return self.pendingPurchaseScopes[storeID] != nil || self.purchasingBlocks[storeID] != nil;
-}
-
-- (BOOL)resumeUnfinishedPurchaseForStoreID:(NSString *)storeID {
+- (BOOL)handlePendingPurchaseForStoreID:(NSString *)storeID completion:(QONPurchaseResultCompletionHandler)completion {
+  if (storeID.length == 0) {
+    return NO;
+  }
   NSString *activeUID = [self.userInfoService obtainUserID];
-  for (QNStoreKitPurchaseAwaitingAccess *purchase in self.purchasesAwaitingAccess.allValues) {
-    if ([purchase.scope.uid isEqualToString:activeUID] && [purchase.storeID isEqualToString:storeID]) {
-      [self refreshEntitlementsForActiveOwner:activeUID];
+  BOOL pending = self.pendingPurchaseScopes[storeID] != nil || self.purchasingBlocks[storeID] != nil;
+  SKPaymentTransaction *transaction = [self.storeKitService unfinishedPaymentForProduct:storeID];
+  NSString *transactionID = transaction.transactionIdentifier;
+  QNStoreKitPurchaseAwaitingAccess *acceptedPurchase = transactionID ? self.purchasesAwaitingAccess[transactionID] : nil;
+  if (!acceptedPurchase) {
+    for (QNStoreKitPurchaseAwaitingAccess *purchase in self.purchasesAwaitingAccess.allValues) {
+      if ([purchase.scope.uid isEqualToString:activeUID] && [purchase.storeID isEqualToString:storeID]) {
+        acceptedPurchase = purchase;
+        break;
+      }
+    }
+  }
+  if (acceptedPurchase) {
+    [self refreshEntitlementsForActiveOwner:acceptedPurchase.scope.uid];
+  } else if (transaction && transaction.transactionState == SKPaymentTransactionStatePurchased &&
+             (!transactionID.length || ![self.settlingPurchaseIDs containsObject:transactionID])) {
+    QNStoreKitPurchaseScope *scope = transactionID ? self.transactionPurchaseScopes[transactionID] : nil;
+    BOOL retriesRejectedPayment = completion && !pending && scope.settlementRejected && [scope.uid isEqualToString:activeUID];
+    if (retriesRejectedPayment) {
+      QNStoreKitPurchaseScope *retryScope = [self currentPurchaseScope];
+      retryScope.options = scope.options;
+      retryScope.settlementRejected = YES;
+      self.transactionPurchaseScopes[transactionID] = retryScope;
+      self.pendingPurchaseScopes[storeID] = retryScope;
+      self.purchasingBlocks[storeID] = completion;
+    }
+    [self.storeKitService resumeUnfinishedTransaction:transaction];
+    if (retriesRejectedPayment) {
       return YES;
     }
   }
-  SKPaymentTransaction *transaction = [self.storeKitService unfinishedPaymentForProduct:storeID];
-  if (!transaction) {
+  if (!pending && !transaction && !acceptedPurchase) {
     return NO;
   }
-  NSString *transactionID = transaction.transactionIdentifier;
-  if (transaction.transactionState == SKPaymentTransactionStatePurchased &&
-      (!transactionID.length || ![self.settlingPurchaseIDs containsObject:transactionID])) {
-    [self.storeKitService resumeUnfinishedTransaction:transaction];
+  if (completion) {
+    dispatch_async(dispatch_get_main_queue(), ^{ completion([QONPurchaseResult pending]); });
   }
   return YES;
 }
@@ -1391,6 +1406,19 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     }
   }
   return keys.firstObject;
+}
+
+- (BOOL)hasPersistedPaymentOwnerForStoreID:(NSString *)storeID {
+  if (storeID.length == 0) {
+    return NO;
+  }
+  NSString *suffix = [@":" stringByAppendingString:storeID];
+  for (id key in self.paymentOwners) {
+    if ([key isKindOfClass:NSString.class] && [key hasSuffix:suffix]) {
+      return YES;
+    }
+  }
+  return NO;
 }
 
 - (void)forgetPaymentOwnerForKey:(NSString *)ownerKey {
@@ -1609,6 +1637,10 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     context.ownersNeedingAccessAfterSync = [NSMutableSet new];
     context.ownersSettledBeforeHistoricalSync = [NSMutableSet new];
     self.historicalRestoreContext = context;
+    __weak QNProductCenterManager *weakSelf = self;
+    [self scheduleHistoricalRestoreDeadline:^{
+      [weakSelf continueHistoricalRestoreAfterTransactionTimeout:context];
+    }];
     dispatch_async(dispatch_get_main_queue(), ^{
       @synchronized (self) {
         if (!self.awaitingRestoreResult || self.historicalRestoreContext != context) {
@@ -2505,14 +2537,20 @@ identityGeneration:(NSUInteger)generation
     NSString *ownerKey = [self paymentOwnerKeyForTransaction:transaction storeID:storeID];
     NSString *transactionKey = transactionID.length > 0 ? [@"transaction:" stringByAppendingString:transactionID] : nil;
     QNStoreKitPurchaseScope *pendingScope = self.pendingPurchaseScopes[storeID];
-    BOOL matchesPendingPayment = [self transaction:transaction matchesPendingScope:pendingScope storeID:storeID];
+    BOOL matchesPendingPayment = pendingScope && [self transaction:transaction matchesPendingScope:pendingScope storeID:storeID];
     QNStoreKitPurchaseScope *transactionScope = transactionID ? self.transactionPurchaseScopes[transactionID] : nil;
     id savedOwner = transactionID ? self.transactionOwnerUIDs[transactionID] : nil;
     id ownerRecord = ownerKey ? self.paymentOwners[ownerKey] : nil;
     NSDictionary *paymentOwner = [ownerRecord isKindOfClass:NSDictionary.class] ? ownerRecord : nil;
     savedOwner = savedOwner ?: paymentOwner[@"uid"];
     savedOwner = savedOwner ?: (transactionID ? [self.apiClient storedPurchaseOwnerForTransactionId:transactionID] : nil);
-    if (!transactionScope && [savedOwner isKindOfClass:NSString.class] && [savedOwner length] > 0 &&
+    savedOwner = savedOwner ?: [self recordedPurchaseOwnerForTransactionID:transaction.originalTransaction.transactionIdentifier];
+    BOOL resolvedOwner = [savedOwner isKindOfClass:NSString.class] && [savedOwner length] > 0;
+    if (!transactionScope && !resolvedOwner && !matchesPendingPayment && [self hasPersistedPaymentOwnerForStoreID:storeID]) {
+      QONVERSION_LOG(@"StoreKit purchase is waiting for its persisted payment owner to be resolved.");
+      return;
+    }
+    if (!transactionScope && resolvedOwner &&
         (!matchesPendingPayment || ![savedOwner isEqual:pendingScope.uid])) {
       transactionScope = [self currentPurchaseScope];
       transactionScope.uid = savedOwner;
@@ -2594,6 +2632,8 @@ identityGeneration:(NSUInteger)generation
   SKProduct *product = [self.storeKitService productAt:transaction.payment.productIdentifier];
   if (product) {
     [self handlePurchasedTransaction:transaction forProduct:product];
+  } else {
+    [self.storeKitService resumeUnfinishedTransaction:transaction];
   }
 }
 
@@ -2642,6 +2682,12 @@ identityGeneration:(NSUInteger)generation
   BOOL ownsBuyer;
   BOOL refreshAccess = NO;
   @synchronized (self) {
+    if (!purchaseError) {
+      scope.settlementRejected = NO;
+    } else if (![QNUtils shouldPurchaseRequestBeRetried:purchaseError] &&
+               ![purchaseError.userInfo[kPurchaseRetryRetainedErrorKey] boolValue]) {
+      scope.settlementRejected = YES;
+    }
     NSString *storeID = product.productIdentifier;
     QNStoreKitPurchaseScope *pendingScope = self.pendingPurchaseScopes[storeID];
     ownsBuyer = buyer && self.purchasingBlocks[storeID] == buyer && (!pendingScope || pendingScope == scope);
@@ -3152,12 +3198,6 @@ identityGeneration:(NSUInteger)generation
     }
     self.awaitingRestoreResult = NO;
     context.nativeRestoreFinished = YES;
-    if (context.transactionsAwaitingProducts.count > 0 || context.pendingTransactionRequests > 0) {
-      __weak QNProductCenterManager *weakSelf = self;
-      [self scheduleHistoricalRestoreDeadline:^{
-        [weakSelf continueHistoricalRestoreAfterTransactionTimeout:context];
-      }];
-    }
     [self startHistoricalRestoreIfReady:context];
   }
 }
@@ -3172,7 +3212,9 @@ identityGeneration:(NSUInteger)generation
     if (context != self.historicalRestoreContext || context.historicalSyncStarted) {
       return;
     }
-    QONVERSION_LOG(@"StoreKit transaction processing timed out during restore. Continuing with the receipt.");
+    QONVERSION_LOG(@"StoreKit restore timed out. Continuing with the receipt.");
+    self.awaitingRestoreResult = NO;
+    context.nativeRestoreFinished = YES;
     context.transactionProcessingTimedOut = YES;
     [self startHistoricalRestoreIfReady:context];
   }
@@ -3474,20 +3516,21 @@ identityGeneration:(NSUInteger)generation
       }
     }
     NSString *storeID = product.productIdentifier;
-    if (![self resumeUnfinishedPurchaseForStoreID:storeID] && ![self hasPendingPurchaseForStoreID:storeID]) {
-      SKMutablePayment *acceptedPayment = [payment mutableCopy];
-      QNStoreKitPurchaseScope *scope = [self scopeForAppStorePayment:acceptedPayment product:product];
-      BOOL saved = completion ? [self storePaymentScope:scope storeID:storeID completion:completion
-                                         previousBuyer:self.purchasingBlocks[storeID]] : [self persistPaymentScope:scope];
-      if (saved) {
-        self.pendingPurchaseScopes[storeID] = scope;
-        if (self.storeKitService) {
-          [self.storeKitService enqueuePayment:acceptedPayment forProduct:product queue:queue];
-        } else {
-          [queue addPayment:[acceptedPayment copy]];
-        }
-        return;
+    if ([self handlePendingPurchaseForStoreID:storeID completion:completion]) {
+      return;
+    }
+    SKMutablePayment *acceptedPayment = [payment mutableCopy];
+    QNStoreKitPurchaseScope *scope = [self scopeForAppStorePayment:acceptedPayment product:product];
+    BOOL saved = completion ? [self storePaymentScope:scope storeID:storeID completion:completion
+                                       previousBuyer:self.purchasingBlocks[storeID]] : [self persistPaymentScope:scope];
+    if (saved) {
+      self.pendingPurchaseScopes[storeID] = scope;
+      if (self.storeKitService) {
+        [self.storeKitService enqueuePayment:acceptedPayment forProduct:product queue:queue];
+      } else {
+        [queue addPayment:[acceptedPayment copy]];
       }
+      return;
     }
   }
   if (completion) {
