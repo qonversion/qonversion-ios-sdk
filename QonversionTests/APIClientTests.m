@@ -237,6 +237,32 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   [self assertPurchaseReplayWithStatus:429 retainsRequest:YES includesBody:YES];
 }
 
+- (void)testLivePurchaseUsesItsSavedReceiptWhenTheCurrentReceiptIsEmpty {
+  [_client setBaseURL:@"https://example.test/"];
+  [_client setUserID:@"original_uid"];
+  NSDictionary *purchase = @{@"transaction_id": @"transaction"};
+  NSMutableURLRequest *archived = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://example.test/v1/user/purchase"]];
+  archived.HTTPMethod = @"POST";
+  archived.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
+    @"q_uid": @"original_uid", @"client_uid": @"original_uid", @"purchase": purchase, @"receipt": @"stored-receipt"
+  } options:0 error:nil];
+  id storage = OCMProtocolMock(@protocol(QNLocalStorage));
+  _client.localStorage = storage;
+  NSData *archive = [QNKeyedArchiver archivedDataWithObject:@{@"transaction": archived}];
+  OCMStub([storage loadObjectForKey:kKeyQUserDefaultsStoredPurchasesRequests]).andReturn(archive);
+  OCMStub([_mockRequestSerializer addTryCountToHeader:OCMOCK_ANY request:archived]).andReturn(archived);
+  OCMExpect([_mockSession dataTaskWithRequest:archived completionHandler:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSURLRequest *sent;
+    [invocation getArgument:&sent atIndex:2];
+    XCTAssertEqualObjects(sent.HTTPBody, archived.HTTPBody);
+  });
+  NSURLRequest *submitted = [_client purchaseRequestWith:@{@"purchase": purchase, @"receipt": @""}
+                                          requestTrigger:QONRequestTriggerPurchase
+                                              completion:^(NSDictionary *response, NSError *error) {}];
+  XCTAssertEqualObjects(submitted.HTTPBody, archived.HTTPBody);
+  OCMVerifyAll(_mockSession);
+}
+
 - (void)testPurchaseReplayRemovesTheRequestOnForbiddenResponse {
   [self assertPurchaseReplayWithStatus:403 retainsRequest:NO includesBody:NO];
 }
