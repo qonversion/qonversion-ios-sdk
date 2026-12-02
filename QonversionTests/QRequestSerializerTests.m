@@ -23,13 +23,7 @@
 }
 
 - (void)testStoreKit2PaidIntroReportsTheOfferAndRegularPricesSeparately {
-    QONStoreKit2PurchaseModel *model = [self storeKit2Subscription];
-    model.introductoryPrice = @"2.99";
-    model.introductoryNumberOfPeriods = @"1";
-    model.introductoryPeriodNumberOfUnits = @"1";
-    model.introductoryPeriodUnit = @"2";
-    model.introductoryPaymentMode = @"1";
-
+    QONStoreKit2PurchaseModel *model = [self storeKit2SubscriptionWithPaidIntro];
     NSDictionary *data = [self.serializer purchaseInfo:model receipt:nil];
 
     XCTAssertEqualObjects(data[@"purchase"][@"value"], @"49.99");
@@ -65,11 +59,8 @@
 }
 
 - (void)testStoreKit2OfferMetadataWithoutAPriceOmitsTheOffer {
-    QONStoreKit2PurchaseModel *model = [self storeKit2Subscription];
-    model.introductoryNumberOfPeriods = @"1";
-    model.introductoryPeriodNumberOfUnits = @"1";
-    model.introductoryPeriodUnit = @"2";
-    model.introductoryPaymentMode = @"1";
+    QONStoreKit2PurchaseModel *model = [self storeKit2SubscriptionWithPaidIntro];
+    model.introductoryPrice = nil;
 
     NSDictionary *data = [self.serializer purchaseInfo:model receipt:nil];
 
@@ -78,15 +69,54 @@
 }
 
 - (void)testStoreKit2OfferWithoutTheRequiredPeriodOmitsTheOffer {
-    QONStoreKit2PurchaseModel *model = [self storeKit2Subscription];
-    model.introductoryPrice = @"2.99";
-    model.introductoryNumberOfPeriods = @"1";
-    model.introductoryPeriodNumberOfUnits = @"1";
-    model.introductoryPaymentMode = @"1";
+    QONStoreKit2PurchaseModel *model = [self storeKit2SubscriptionWithPaidIntro];
+    model.introductoryPeriodUnit = nil;
 
     NSDictionary *data = [self.serializer purchaseInfo:model receipt:nil];
 
     XCTAssertNil(data[@"introductory_offer"]);
+}
+
+- (void)testStoreKit2OfferWithAnInvalidPriceOmitsTheOffer {
+    QONStoreKit2PurchaseModel *model = [self storeKit2SubscriptionWithPaidIntro];
+    for (NSString *price in @[@"abc", @"2.99 USD", @"NaN", @"-0.01", @"1e999"]) {
+        model.introductoryPrice = price;
+
+        NSDictionary *data = [self.serializer purchaseInfo:model receipt:nil];
+
+        XCTAssertNil(data[@"introductory_offer"], @"Unexpected offer for price %@", price);
+        XCTAssertEqualObjects(data[@"purchase"][@"value"], @"49.99");
+    }
+}
+
+- (void)testStoreKit2OfferAcceptsLocalizedPrices {
+    QONStoreKit2PurchaseModel *model = [self storeKit2SubscriptionWithPaidIntro];
+    for (NSString *price in @[@"2,99", @"٢٫٩٩"]) {
+        model.introductoryPrice = price;
+
+        NSDictionary *data = [self.serializer purchaseInfo:model receipt:nil];
+
+        XCTAssertEqualObjects(data[@"introductory_offer"][@"value"], @"2.99");
+    }
+}
+
+- (void)testStoreKit2OfferWithAnUnknownPeriodOmitsTheOffer {
+    QONStoreKit2PurchaseModel *model = [self storeKit2SubscriptionWithPaidIntro];
+    model.introductoryPeriodUnit = @"-1";
+
+    NSDictionary *data = [self.serializer purchaseInfo:model receipt:nil];
+
+    XCTAssertNil(data[@"introductory_offer"]);
+}
+
+- (QONStoreKit2PurchaseModel *)storeKit2SubscriptionWithPaidIntro {
+    QONStoreKit2PurchaseModel *model = [self storeKit2Subscription];
+    model.introductoryPrice = @"2.99";
+    model.introductoryNumberOfPeriods = @"1";
+    model.introductoryPeriodNumberOfUnits = @"1";
+    model.introductoryPeriodUnit = @"2";
+    model.introductoryPaymentMode = @"1";
+    return model;
 }
 
 - (QONStoreKit2PurchaseModel *)storeKit2Subscription {
