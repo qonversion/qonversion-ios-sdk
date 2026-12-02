@@ -312,23 +312,28 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 }
 
 - (void)processStoredRequests {
-  NSData *storedRequestsData = [self.localStorage loadObjectForKey:kStoredRequestsKey];
-  NSArray *storedRequests = [QNKeyedArchiver unarchiveObjectWithData:storedRequestsData];
-  
-  if (![storedRequests isKindOfClass:[NSArray class]]) {
-    [self.localStorage storeObject:nil forKey:kStoredRequestsKey];
-  } else {
-    for (NSInteger i = 0; i < [storedRequests count]; i++) {
-      if ([storedRequests[i] isKindOfClass:[NSURLRequest class]]) {
-        NSURLRequest *request = storedRequests[i];
-        
-        [self dataTaskWithRequest:request completion:nil];
+  NSMutableArray<NSURLRequest *> *genericRequests = [NSMutableArray new];
+  @synchronized (self) {
+    NSData *storedRequestsData = [self.localStorage loadObjectForKey:kStoredRequestsKey];
+    id storedRequests = [QNKeyedArchiver unarchiveObjectWithData:storedRequestsData];
+    if ([storedRequests isKindOfClass:NSArray.class]) {
+      for (NSURLRequest *request in storedRequests) {
+        if (![request isKindOfClass:NSURLRequest.class]) {
+          continue;
+        }
+        NSString *transactionID = [self purchaseTransactionIDFromRequest:request];
+        if (transactionID) {
+          [self keepPurchaseRequestIfNotStored:request transactionID:transactionID];
+        } else {
+          [genericRequests addObject:request];
+        }
       }
     }
-    
     [self.localStorage storeObject:nil forKey:kStoredRequestsKey];
   }
-  
+  for (NSURLRequest *request in genericRequests) {
+    [self dataTaskWithRequest:request completion:nil];
+  }
   [self processStorePurchasesRequests];
 }
 
@@ -338,10 +343,9 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
   for (NSString *transactionId in unarchivedData.allKeys) {
     NSURLRequest *request = unarchivedData[transactionId];
     if ([request isKindOfClass:[NSURLRequest class]]) {
-      NSDictionary *body = request.HTTPBody ? [NSJSONSerialization JSONObjectWithData:request.HTTPBody options:0 error:nil] : nil;
-      id owner = [body isKindOfClass:NSDictionary.class] ? body[@"q_uid"] : nil;
+      id owner = [self requestBody:request][@"q_uid"];
       [self dataTaskWithRequest:request completion:^(id _Nullable dict, NSError * _Nullable error) {
-        if ([QNUtils shouldPurchaseRequestBeRetried:error] || [QNUtils isConnectionError:error]) {
+        if ([QNUtils shouldPurchaseRequestBeRetried:error]) {
           return;
         }
         if (!error && [owner isKindOfClass:NSString.class] && [owner length] > 0) {
@@ -702,17 +706,46 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 }
 
 - (void)storeRequestIfNeeded:(NSURLRequest *)request {
+  NSString *transactionID = [self purchaseTransactionIDFromRequest:request];
+  if (transactionID) {
+    [self keepPurchaseRequestIfNotStored:request transactionID:transactionID];
+    return;
+  }
   NSURLComponents *components = [NSURLComponents componentsWithString:request.URL.absoluteString];
   NSString *requestString = [components.path stringByReplacingOccurrencesOfString:@"/" withString:@"" options:NSCaseInsensitiveSearch range:(NSRange){0, 1}];
   if ([self.retriableRequests containsObject:requestString]) {
-    NSData *storedRequestsData = [self.localStorage loadObjectForKey:kStoredRequestsKey];
-    NSArray *unarchivedData = [QNKeyedArchiver unarchiveObjectWithData:storedRequestsData] ?: @[];
-    NSMutableArray *storedRequests = [unarchivedData mutableCopy];
-    [storedRequests addObject:request];
-
-    NSData *updatedStoredRequestsData = [QNKeyedArchiver archivedDataWithObject:[storedRequests copy]];
-    [self.localStorage storeObject:updatedStoredRequestsData forKey:kStoredRequestsKey];
+    @synchronized (self) {
+      NSData *storedRequestsData = [self.localStorage loadObjectForKey:kStoredRequestsKey];
+      id unarchivedData = [QNKeyedArchiver unarchiveObjectWithData:storedRequestsData];
+      NSMutableArray *storedRequests = [unarchivedData isKindOfClass:NSArray.class] ? [unarchivedData mutableCopy] : [NSMutableArray new];
+      [storedRequests addObject:request];
+      NSData *updatedStoredRequestsData = [QNKeyedArchiver archivedDataWithObject:[storedRequests copy]];
+      [self.localStorage storeObject:updatedStoredRequestsData forKey:kStoredRequestsKey];
+    }
   }
+}
+
+- (void)keepPurchaseRequestIfNotStored:(NSURLRequest *)request transactionID:(NSString *)transactionID {
+  @synchronized (self) {
+    if (![self storedPurchasesRequests][transactionID]) {
+      [self storeRequestForRetry:request transactionId:transactionID];
+    }
+  }
+}
+
+- (NSString *)purchaseTransactionIDFromRequest:(NSURLRequest *)request {
+  if (![request.URL.path hasSuffix:[@"/" stringByAppendingString:kPurchaseEndpoint]]) {
+    return nil;
+  }
+  id purchase = [self requestBody:request][@"purchase"];
+  id transactionID = [purchase isKindOfClass:NSDictionary.class] ? purchase[@"transaction_id"] : nil;
+  return [transactionID isKindOfClass:NSString.class] && [transactionID length] > 0 ? transactionID : nil;
+}
+
+- (NSDictionary *)requestBody:(NSURLRequest *)request {
+  NSData *body = request.HTTPBody;
+  id object = body ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : nil;
+  return [object isKindOfClass:NSDictionary.class] ? object : nil;
 }
 
 @end

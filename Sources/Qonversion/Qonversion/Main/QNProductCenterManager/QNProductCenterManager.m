@@ -938,9 +938,9 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
         [self storeLaunchResultIfNeeded:result];
         self.launchResult = result;
         self.publishedRestoreSequence = sequence;
-        self.publishedLaunchSequence = ++self.launchSequence;
-        self.publishedAccessSequence = self.publishedLaunchSequence;
-        self.publishedLaunchOutcomeSequence = self.publishedLaunchSequence;
+        self.publishedLaunchSequence = MAX(self.publishedLaunchSequence, sequence);
+        self.publishedAccessSequence = sequence;
+        self.publishedLaunchOutcomeSequence = MAX(self.publishedLaunchOutcomeSequence, sequence);
         self.entitlements = result.entitlements ?: @{};
         if (!self.identityInProgress && !self.pendingIdentityUserID) {
           self.needsEntitlementRefresh = NO;
@@ -1714,7 +1714,7 @@ identityGeneration:(NSUInteger)generation
 
   NSString *transactionID = transaction.transactionIdentifier;
   if (transactionID) {
-    BOOL retryable = [QNUtils shouldPurchaseRequestBeRetried:error] || [QNUtils isConnectionError:error];
+    BOOL retryable = [QNUtils shouldPurchaseRequestBeRetried:error];
     if (wrongAccount || retryable) {
       if (request) {
         [self.apiClient storeRequestForRetry:request transactionId:transactionID];
@@ -1763,6 +1763,7 @@ identityGeneration:(NSUInteger)generation
       }
     } else if (!verifiedAccess) {
       // The purchase was accepted. Refresh its access separately.
+      self.publishedPurchaseSequence = MAX(self.publishedPurchaseSequence, sequence);
       refreshAccess = YES;
       purchaseResult = [QONPurchaseResult errorWithError:[QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]];
     } else {
@@ -1946,9 +1947,9 @@ identityGeneration:(NSUInteger)generation
       self.launchResult = result;
       self.launchError = nil;
       self.publishedRestoreSequence = sequence;
-      self.publishedLaunchSequence = ++self.launchSequence;
-      self.publishedAccessSequence = self.publishedLaunchSequence;
-      self.publishedLaunchOutcomeSequence = self.publishedLaunchSequence;
+      self.publishedLaunchSequence = MAX(self.publishedLaunchSequence, sequence);
+      self.publishedAccessSequence = sequence;
+      self.publishedLaunchOutcomeSequence = MAX(self.publishedLaunchOutcomeSequence, sequence);
       if (!self.identityInProgress && !self.pendingIdentityUserID) {
         self.needsEntitlementRefresh = NO;
       }

@@ -124,7 +124,8 @@
     return NO;
   }
   
-  return error.code >= kInternalServerErrorFirstCode && error.code <= kInternalServerErrorLastCode;
+  return [self isConnectionError:error] ||
+    (error.code >= kInternalServerErrorFirstCode && error.code <= kInternalServerErrorLastCode);
 }
 
 + (NSArray *)authErrorsCodes {

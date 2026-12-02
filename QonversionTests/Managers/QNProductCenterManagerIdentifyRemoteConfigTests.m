@@ -63,6 +63,7 @@
 @interface QNAPIClient (SettlementTestPrivate)
 - (void)processDictRequest:(NSURLRequest *)request completion:(QNAPIClientDictCompletionHandler)completion;
 - (void)processStorePurchasesRequests;
+- (void)storeRequestIfNeeded:(NSURLRequest *)request;
 - (void)dataTaskWithRequest:(NSURLRequest *)request completion:(QNAPIClientCommonCompletionHandler)completion;
 @end
 
@@ -1099,6 +1100,14 @@
 }
 
 - (void)testOlderReceiptCannotOverwriteANewerNativeRestore {
+  [self assertLaterNativeRestoreWinsWhenReceiptRepliesFirst:NO];
+}
+
+- (void)testNewerNativeRestoreStillAppliesAfterAnEarlierReceiptReply {
+  [self assertLaterNativeRestoreWinsWhenReceiptRepliesFirst:YES];
+}
+
+- (void)assertLaterNativeRestoreWinsWhenReceiptRepliesFirst:(BOOL)receiptRepliesFirst {
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];
   [_manager setApiClient:_mockClient];
@@ -1113,13 +1122,22 @@
   NSDictionary *native = @{@"success": @YES, @"data": @{
     @"uid": @"installation_uid", @"timestamp": @2, @"permissions": @[@{@"id": @"native", @"active": @YES}]
   }};
-  OCMStub(([_mockClient launchRequest:QONRequestTriggerSyncHistoricalData
-                          completion:[OCMArg invokeBlockWithArgs:native, [NSNull null], nil]]));
+  __block QNAPIClientDictCompletionHandler nativeReply;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerSyncHistoricalData completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler block;
+    [invocation getArgument:&block atIndex:3];
+    nativeReply = [block copy];
+  });
 
   __block NSUInteger receiptCallbacks = 0;
   __block NSUInteger nativeCallbacks = 0;
   [_manager restoreReceipt:^(NSDictionary *entitlements, NSError *error) {
-    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    if (receiptRepliesFirst) {
+      XCTAssertNil(error);
+      XCTAssertNotNil(entitlements[@"earlier"]);
+    } else {
+      XCTAssertEqual(error.code, NSURLErrorCancelled);
+    }
     receiptCallbacks++;
   }];
   [self waitForIdentityCallbacks];
@@ -1131,18 +1149,65 @@
   [self waitForIdentityCallbacks];
   [_manager handleRestoreCompletedTransactionsFinished];
   [self waitForIdentityCallbacks];
-  XCTAssertEqual(nativeCallbacks, 1u);
   XCTAssertNotNil(receiptReply);
-  if (receiptReply) {
-    receiptReply(@{@"success": @YES, @"data": @{
-      @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[@{@"id": @"earlier", @"active": @YES}]
-    }}, nil);
+  XCTAssertNotNil(nativeReply);
+  NSDictionary *receiptResult = @{@"success": @YES, @"data": @{
+    @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[@{@"id": @"earlier", @"active": @YES}]
+  }};
+  if (receiptReply && nativeReply) {
+    if (receiptRepliesFirst) {
+      receiptReply(receiptResult, nil);
+      [self waitForIdentityCallbacks];
+      nativeReply(native, nil);
+    } else {
+      nativeReply(native, nil);
+      [self waitForIdentityCallbacks];
+      receiptReply(receiptResult, nil);
+    }
   }
   [self waitForIdentityCallbacks];
+  XCTAssertEqual(nativeCallbacks, 1u);
   XCTAssertEqual(receiptCallbacks, 1u);
   XCTAssertNotNil(_manager.launchResult.entitlements[@"native"]);
   XCTAssertNil(_manager.launchResult.entitlements[@"earlier"]);
   [store stopMocking];
+}
+
+- (void)testOfflineNativePurchaseUsesOnlyTheTransactionRetryQueue {
+  QNAPIClient *client = [QNAPIClient new];
+  client.localStorage = _mockLocalStorage;
+  NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://example.test/v1/user/purchase"]];
+  request.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
+    @"q_uid": @"original_uid", @"purchase": @{@"transaction_id": @"transaction"}
+  } options:0 error:nil];
+  __block NSData *storedRequests;
+  OCMStub([_mockLocalStorage loadObjectForKey:kKeyQUserDefaultsStoredPurchasesRequests]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value = storedRequests;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([_mockLocalStorage storeObject:OCMOCK_ANY forKey:kKeyQUserDefaultsStoredPurchasesRequests]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value;
+    [invocation getArgument:&value atIndex:2];
+    storedRequests = value;
+  });
+  [client storeRequestIfNeeded:request];
+  [client storeRequestIfNeeded:request];
+  XCTAssertEqualObjects([QNKeyedArchiver unarchiveObjectWithData:storedRequests][@"transaction"], request);
+
+  id transport = OCMPartialMock(client);
+  __block NSUInteger requests = 0;
+  NSError *offline = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil];
+  OCMStub([transport dataTaskWithRequest:OCMOCK_ANY completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    requests++;
+    __unsafe_unretained QNAPIClientCommonCompletionHandler completion;
+    [invocation getArgument:&completion atIndex:3];
+    if (completion) {
+      completion(nil, offline);
+    }
+  });
+  [client processStoredRequests];
+  XCTAssertEqual(requests, 1u);
+  [transport stopMocking];
 }
 
 - (void)testPurchaseReceiptFromBeforeLogoutCannotSubmitUnderTheNewAccount {
