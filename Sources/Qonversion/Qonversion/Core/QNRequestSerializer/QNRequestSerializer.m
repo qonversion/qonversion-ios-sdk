@@ -21,11 +21,14 @@
 NS_ASSUME_NONNULL_BEGIN
 
 static NSString * _Nullable QNValidatedIntroductoryPrice(NSString * _Nullable price) {
-  if (price.length == 0) {
+  if (![price isKindOfClass:NSString.class] || price.length == 0) {
     return nil;
   }
   NSString *latinPrice = [price stringByApplyingTransform:NSStringTransformToLatin reverse:NO] ?: price;
   NSString *normalizedPrice = [latinPrice stringByReplacingOccurrencesOfString:@"," withString:@"."];
+  if (![normalizedPrice canBeConvertedToEncoding:NSASCIIStringEncoding]) {
+    return nil;
+  }
   NSScanner *scanner = [NSScanner scannerWithString:normalizedPrice];
   scanner.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
   scanner.charactersToBeSkipped = nil;
@@ -37,6 +40,9 @@ static NSString * _Nullable QNValidatedIntroductoryPrice(NSString * _Nullable pr
 }
 
 static BOOL QNIntroductoryIntegerInRange(NSString * _Nullable field, long long minimum, long long maximum) {
+  if (![field isKindOfClass:NSString.class]) {
+    return NO;
+  }
   const char *start = field.UTF8String;
   if (!start || !(*start == '+' || *start == '-' || (*start >= '0' && *start <= '9'))) {
     return NO;

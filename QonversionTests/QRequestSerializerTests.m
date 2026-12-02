@@ -79,7 +79,7 @@
 
 - (void)testStoreKit2OfferWithAnInvalidPriceOmitsTheOffer {
     QONStoreKit2PurchaseModel *model = [self storeKit2SubscriptionWithPaidIntro];
-    for (NSString *price in @[@"abc", @"2.99 USD", @"NaN", @"-0.01", @"1e999"]) {
+    for (NSString *price in @[@"abc", @"2.99 USD", @"NaN", @"-0.01", @"1e999", @"１２.３"]) {
         model.introductoryPrice = price;
 
         NSDictionary *data = [self.serializer purchaseInfo:model receipt:nil];
