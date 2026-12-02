@@ -641,6 +641,22 @@
   [self waitForExpectationsWithTimeout:1 handler:nil];
 }
 
+- (void)testIdentityFailureCompletesListsWaitingForAStableUser {
+  OCMStub([self.mockProductCenterManager isUserStable]).andReturn(NO);
+  OCMReject([self.mockService loadRemoteConfigList:OCMOCK_ANY]);
+  NSError *identityError = [NSError errorWithDomain:@"test-identity" code:45 userInfo:nil];
+  XCTestExpectation *completed = [self expectationWithDescription:@"Waiting list gets identity error"];
+  [self.manager obtainRemoteConfigList:^(QONRemoteConfigList *configs, NSError *error) {
+    XCTAssertNil(configs);
+    XCTAssertEqualObjects(error, identityError);
+    [completed fulfill];
+  }];
+  [self.manager userChangingRequestFailedWithError:identityError];
+  [self.manager handlePendingRequests];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerifyAll(self.mockService);
+}
+
 - (void)testTargetingChangeCancelsAQueuedConfig {
   OCMStub([self.mockProductCenterManager isUserStable]).andReturn(NO);
   XCTestExpectation *cancelled = [self expectationWithDescription:@"Queued config was cancelled"];

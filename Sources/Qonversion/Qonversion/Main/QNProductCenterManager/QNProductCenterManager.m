@@ -285,18 +285,20 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (QONOfferings * _Nullable)getActualOfferings {
-  QONOfferings *offerings = self.launchResult.offerings ?: nil;
-  
+  NSString *uid = [self.userInfoService obtainUserID];
+  QONOfferings *offerings = [uid isEqualToString:self.launchResult.uid] ? self.launchResult.offerings : nil;
+
   if (self.launchError) {
     QONLaunchResult *cachedResult = [self cachedLaunchResult];
-    offerings = cachedResult ? cachedResult.offerings : offerings;
-    
+    if ([uid isEqualToString:cachedResult.uid]) {
+      offerings = cachedResult.offerings;
+    }
     if (!offerings) {
       [self actualizeFallbackData];
       offerings = self.fallbackData.offerings;
     }
   }
-  
+
   return offerings;
 }
 
@@ -1271,35 +1273,28 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (void)executeOfferingsBlocksWithError:(NSError * _Nullable)error {
+  NSArray<QONOfferingsCompletionHandler> *blocks;
+  QONOfferings *offerings;
+  NSError *resultError = error;
+  NSUInteger generation;
   @synchronized (self) {
     if (self.offeringsBlocks.count == 0) {
       return;
     }
-    
-    NSArray <QONOfferingsCompletionHandler> *blocks = [self.offeringsBlocks copy];
-    
+    blocks = [self.offeringsBlocks copy];
     [self.offeringsBlocks removeAllObjects];
-    
-    if (error) {
-      for (QONOfferingsCompletionHandler block in blocks) {
-        run_block_on_main(block, nil, error);
-      }
-      
-      return;
+    generation = self.identityGeneration;
+    if (!error) {
+      offerings = [self enrichOfferingsWithStoreProducts];
+      resultError = offerings ? nil : (self.launchError ?: [QONErrors emptyOfferingsError]);
     }
-    
-    NSError *resultError = error ?: _launchError;
-    
-    QONOfferings *offerings = [self enrichOfferingsWithStoreProducts];
-    resultError = offerings ? nil : resultError;
-    
-    if (!offerings && !resultError) {
-      resultError = [QONErrors emptyOfferingsError];
-    }
-    
-    for (QONOfferingsCompletionHandler block in blocks) {
-      run_block_on_main(block, offerings, resultError);
-    }
+  }
+  for (QONOfferingsCompletionHandler completion in blocks) {
+    dispatch_block_t deliver = ^{
+      NSError *deliveryError = [self deliveryErrorForGeneration:generation error:resultError];
+      completion(deliveryError ? nil : offerings, deliveryError);
+    };
+    run_block_on_main(deliver);
   }
 }
 
@@ -1323,38 +1318,39 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (void)executeProductsBlocksWithError:(NSError * _Nullable)error {
+  NSArray<QONProductsCompletionHandler> *blocks;
+  NSDictionary *result = @{};
+  NSError *resultError = error;
+  NSUInteger generation;
   @synchronized (self) {
-    NSArray <QONProductsCompletionHandler> *_blocks = [self->_productsBlocks copy];
-    if (_blocks.count == 0) {
+    if (self.productsBlocks.count == 0) {
       return;
     }
-    
-    [_productsBlocks removeAllObjects];
-    
-    if (error) {
-      for (QONProductsCompletionHandler _block in _blocks) {
-        run_block_on_main(_block, @{}, error);
+    blocks = [self.productsBlocks copy];
+    [self.productsBlocks removeAllObjects];
+    generation = self.identityGeneration;
+    if (!error) {
+      NSArray *products = (self.launchResult.products ?: @{}).allValues;
+      if (self.launchError) {
+        NSDictionary<NSString *, QONProduct *> *actualProducts = [self getActualProducts];
+        products = actualProducts.count > 0 ? actualProducts.allValues : products;
+        resultError = actualProducts.count > 0 ? nil : self.launchError;
       }
-      
-      return;
+      result = resultError ? @{} : [self enrichProductsWithStoreProducts:products];
     }
-    
-    NSArray *products = [(_launchResult.products ?: @{}) allValues];
-    
-    NSError *resultError;
-    
-    if (self.launchError) {
-      // check if the cache is actual, set the products, and reset the error
-      NSDictionary<NSString *, QONProduct *> *actualProducts = [self getActualProducts];
-      products = actualProducts.allValues.count > 0 ? actualProducts.allValues : products;
-      resultError = actualProducts.count > 0 ? nil : self.launchError;
-    }
-    
-    NSDictionary *resultProducts = [self enrichProductsWithStoreProducts:products];
-    NSDictionary *result = resultError ? @{} : [resultProducts copy];
-    for (QONProductsCompletionHandler _block in _blocks) {
-      run_block_on_main(_block, result, resultError);
-    }
+  }
+  for (QONProductsCompletionHandler completion in blocks) {
+    dispatch_block_t deliver = ^{
+      NSError *deliveryError = [self deliveryErrorForGeneration:generation error:resultError];
+      completion(deliveryError ? @{} : result, deliveryError);
+    };
+    run_block_on_main(deliver);
+  }
+}
+
+- (NSError *)deliveryErrorForGeneration:(NSUInteger)generation error:(NSError *)error {
+  @synchronized (self) {
+    return generation == self.identityGeneration ? error : [self identityCancellationError];
   }
 }
 
@@ -1403,6 +1399,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       return;
     }
     
+    [self.attemptedStoreProductIDs removeAllObjects];
     [self resumeProductRequests];
   }
 }
@@ -1687,9 +1684,13 @@ identityGeneration:(NSUInteger)generation
   } else if (catalog) {
     result.products = catalog.products;
   }
+  BOOL sameCatalogUser = result.uid.length > 0 && [result.uid isEqualToString:catalog.uid];
+  if (!sameCatalogUser) {
+    self.publishedOfferingsSequence = 0;
+  }
   if (sequence >= self.publishedOfferingsSequence && [data[@"offerings"] isKindOfClass:NSArray.class]) {
     self.publishedOfferingsSequence = sequence;
-  } else if (catalog) {
+  } else if (sameCatalogUser) {
     result.offerings = catalog.offerings;
   }
 }
@@ -1704,7 +1705,8 @@ identityGeneration:(NSUInteger)generation
 }
 
 - (void)publishLaunchMetadata:(NSDictionary *)data sequence:(NSUInteger)sequence {
-  if (sequence >= self.publishedLaunchSequence) {
+  if (sequence >= self.publishedLaunchSequence ||
+      ([data[@"uid"] isEqual:[self.userInfoService obtainUserID]] && ![self.user.qonversionId isEqual:data[@"uid"]])) {
     self.user = [QNMapper fillUser:data];
   }
 }

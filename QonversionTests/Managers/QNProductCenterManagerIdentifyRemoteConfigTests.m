@@ -21,6 +21,7 @@
 #import "QONPurchaseResult.h"
 #import "QONPurchaseOptions.h"
 #import "QONPromotionalOffer.h"
+#import "QONOfferings.h"
 #import "QONStoreKit2PurchaseModel.h"
 #import "QONProduct.h"
 #import "QNInternalConstants.h"
@@ -398,7 +399,10 @@
   product.qonversionID = @"unavailable";
   _manager.launchResult = [QONLaunchResult new];
   _manager.launchResult.products = @{@"unavailable": product};
-  OCMExpect([store loadProducts:[NSSet setWithObject:@"unavailable_sku"]]);
+  __block NSUInteger attempts = 0;
+  OCMStub([store loadProducts:[NSSet setWithObject:@"unavailable_sku"]]).andDo(^(NSInvocation *invocation) {
+    attempts++;
+  });
   [_manager products:^(NSDictionary *products, NSError *error) {}];
   [_manager handleProducts:@[]];
   __block BOOL called = NO;
@@ -407,8 +411,40 @@
     called = YES;
   }];
   XCTAssertTrue(called);
-  OCMVerifyAll(store);
+  XCTAssertEqual(attempts, 1u);
+
+  __block BOOL productAvailable = NO;
+  [_manager products:^(NSDictionary<NSString *, QONProduct *> *products, NSError *error) {
+    XCTAssertNil(error);
+    XCTAssertNotNil(products[@"unavailable"].skProduct);
+    productAvailable = YES;
+  }];
+  XCTAssertEqual(attempts, 2u);
+  XCTAssertFalse(productAvailable);
+  SKProduct *available = OCMClassMock([SKProduct class]);
+  OCMStub([store productAt:@"unavailable_sku"]).andReturn(available);
+  [_manager handleProducts:@[available]];
+  XCTAssertTrue(productAvailable);
   [store stopMocking];
+}
+
+- (void)testQueuedProductDeliveryCancelsAfterAccountTransition {
+  _manager.launchingFinished = YES;
+  _manager.launchResult = [QONLaunchResult new];
+  XCTestExpectation *completed = [self expectationWithDescription:@"Old product callback cancelled"];
+  dispatch_queue_t queue = dispatch_queue_create("io.qonversion.tests.products", DISPATCH_QUEUE_SERIAL);
+  dispatch_semaphore_t returned = dispatch_semaphore_create(0);
+  dispatch_async(queue, ^{
+    [self.manager products:^(NSDictionary *products, NSError *error) {
+      XCTAssertEqualObjects(products, @{});
+      XCTAssertEqual(error.code, NSURLErrorCancelled);
+      [completed fulfill];
+    }];
+    dispatch_semaphore_signal(returned);
+  });
+  XCTAssertEqual(dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)), 0);
+  [self logoutWithPendingIdentity];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
 }
 
 - (void)testProductsWaitForTheCurrentCatalogWhenStoreMetadataIsAlreadyLoading {
@@ -641,6 +677,25 @@
   [_manager launchWithTrigger:QONRequestTriggerProducts completion:nil];
   XCTAssertEqual(_manager.launchResult.entitlements[@"previous"], previous);
   OCMVerifyAll(_mockLocalStorage);
+}
+
+- (void)testAccessOnlyResponseCannotRetainAnotherUidsOfferings {
+  [_manager setApiClient:_mockClient];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"new_uid");
+  QONOfferings *oldOfferings = OCMClassMock([QONOfferings class]);
+  QONProduct *catalogProduct = [QONProduct new];
+  _manager.launchResult = [QNMapper fillLaunchResult:@{@"uid": @"old_uid", @"timestamp": @1}];
+  _manager.launchResult.offerings = oldOfferings;
+  _manager.launchResult.products = @{@"project_product": catalogProduct};
+
+  NSDictionary *payload = @{@"success": @YES, @"data": @{
+    @"uid": @"new_uid", @"timestamp": @2, @"permissions": @[]
+  }};
+  OCMStub(([_mockClient launchRequest:QONRequestTriggerActualizePermissions
+                          completion:[OCMArg invokeBlockWithArgs:payload, [NSNull null], nil]]));
+  [_manager launchWithTrigger:QONRequestTriggerActualizePermissions completion:nil];
+  XCTAssertNil(_manager.launchResult.offerings);
+  XCTAssertEqual(_manager.launchResult.products[@"project_product"], catalogProduct);
 }
 
 - (void)testLateInitSuppliesCatalogAfterAnAccessOnlyRestore {

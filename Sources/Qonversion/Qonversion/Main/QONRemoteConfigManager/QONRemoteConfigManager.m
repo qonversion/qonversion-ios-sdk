@@ -83,6 +83,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 
 - (void)userChangingRequestFailedWithError:(NSError *)error {
   NSMutableArray<QONRemoteConfigCompletionHandler> *completions = [NSMutableArray new];
+  NSArray<QONRemoteConfigListRequestData *> *lists;
   @synchronized (self) {
     for (QONRemoteConfigLoadingState *state in self.loadingStates.allValues) {
       state.retryBaseline = nil;
@@ -92,11 +93,16 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
       [state.completionsAwaitingStableUser removeAllObjects];
       [state.requestIDsAwaitingStableUser removeAllObjects];
     }
+    lists = [self.listRequests copy];
+    [self.listRequests removeAllObjects];
   }
-  if (completions.count > 0) {
+  if (completions.count + lists.count > 0) {
     dispatch_async(dispatch_get_main_queue(), ^{
       for (QONRemoteConfigCompletionHandler completion in completions) {
         completion(nil, error);
+      }
+      for (QONRemoteConfigListRequestData *request in lists) {
+        request.completion(nil, error);
       }
     });
   }
