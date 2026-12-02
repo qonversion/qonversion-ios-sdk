@@ -1433,7 +1433,8 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
                          error:(NSError *)error
                     generation:(NSUInteger)generation {
   for (QONEntitlementsCompletionHandler block in blocks) {
-    dispatch_block_t deliver = ^{
+    // A synchronous rate-limit failure can reach this path from inside a locked refresh.
+    dispatch_async(dispatch_get_main_queue(), ^{
       BOOL current;
       @synchronized (self) {
         current = generation == self.identityGeneration;
@@ -1442,8 +1443,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       [self completeIdentityBoundDelivery:^{
         block(current ? entitlements : @{}, current ? error : [self identityCancellationError]);
       }];
-    };
-    run_block_on_main(deliver);
+    });
   }
 }
 

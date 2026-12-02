@@ -54,6 +54,7 @@
 - (void)handleDeferredTransaction:(SKPaymentTransaction *)transaction forProduct:(SKProduct *)product;
 - (void)handleRemovedTransactions:(NSArray<SKPaymentTransaction *> *)transactions;
 - (void)actualizeEntitlements:(QONEntitlementsCompletionHandler)completion;
+- (BOOL)startSettlementAccessRefreshIfStable;
 
 @end
 
@@ -153,6 +154,7 @@
       @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[@{@"id": @"premium", @"active": @YES}]
     }}, nil);
   }
+  [self waitForIdentityCallbacks];
   [self waitForIdentityCallbacks];
   XCTAssertEqual(callbacks, 1u);
 }
@@ -387,6 +389,28 @@
     }}, nil);
   }
   XCTAssertTrue(called);
+}
+
+- (void)testSynchronousSettlementRefreshFailureDeliversAfterReleasingTheLock {
+  _manager.launchingFinished = YES;
+  [_manager setApiClient:_mockClient];
+  [_manager setValue:@YES forKey:@"settlementAccessRefreshPending"];
+  NSError *rateLimit = [QONErrors errorWithQONErrorCode:QONErrorCodeApiRateLimitExceeded];
+  OCMStub(([_mockClient launchRequest:QONRequestTriggerActualizePermissions
+                          completion:[OCMArg invokeBlockWithArgs:[NSNull null], rateLimit, nil]]));
+  XCTestExpectation *completed = [self expectationWithDescription:@"The entitlement callback follows the locked refresh"];
+  __block BOOL refreshReturned = NO;
+  QONEntitlementsCompletionHandler waiting = ^(NSDictionary *entitlements, NSError *error) {
+    XCTAssertTrue(refreshReturned);
+    XCTAssertEqual(entitlements.count, 0u);
+    XCTAssertEqualObjects(error, rateLimit);
+    [completed fulfill];
+  };
+  NSMutableArray *entitlements = [_manager valueForKey:@"entitlementsBlocks"];
+  [entitlements addObject:[waiting copy]];
+  XCTAssertTrue([_manager startSettlementAccessRefreshIfStable]);
+  refreshReturned = YES;
+  [self waitForExpectationsWithTimeout:1 handler:nil];
 }
 
 - (void)testAnonymousLogoutAllowsAnInFlightAccessRefreshToComplete {
@@ -1013,6 +1037,7 @@
     XCTAssertNil(entitlements[@"anonymous"]);
     checked = YES;
   }];
+  [self waitForIdentityCallbacks];
   XCTAssertTrue(checked);
 }
 
@@ -1116,6 +1141,7 @@
     XCTAssertEqualObjects(error, offline);
     checked = YES;
   }];
+  [self waitForIdentityCallbacks];
   XCTAssertTrue(checked);
   OCMVerifyAll(_mockClient);
   OCMVerifyAll(_mockLocalStorage);
@@ -1146,13 +1172,15 @@
   }];
 
   __block BOOL called = NO;
+  XCTestExpectation *accessReady = [self expectationWithDescription:@"The entitlement refresh completes"];
   [_manager checkEntitlements:^(NSDictionary *entitlements, NSError *error) {
     XCTAssertNil(error);
     XCTAssertTrue([entitlements[@"verified"] isActive]);
     called = YES;
+    [accessReady fulfill];
   }];
-  XCTAssertTrue(called);
   [self waitForExpectationsWithTimeout:1 handler:nil];
+  XCTAssertTrue(called);
   OCMVerifyAll(_mockClient);
 }
 
@@ -1745,6 +1773,7 @@
       @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[@{@"id": @"replacement-access", @"active": @YES}]
     }}, nil);
   }
+  [self waitForIdentityCallbacks];
   [self waitForIdentityCallbacks];
   XCTAssertEqual(callbacks, 1u);
   OCMVerifyAll(_mockClient);
@@ -4341,6 +4370,7 @@
     XCTAssertNotNil(entitlements[@"refreshed"]);
     callbacks++;
   }];
+  [self waitForIdentityCallbacks];
   XCTAssertEqual(callbacks, 1u);
   OCMVerify([_mockClient launchRequest:QONRequestTriggerActualizePermissions completion:OCMOCK_ANY]);
   [store stopMocking];
