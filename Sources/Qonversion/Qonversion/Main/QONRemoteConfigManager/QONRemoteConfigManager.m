@@ -318,8 +318,9 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   }
 
   [self.userPropertiesManager forceSendProperties:^{
-    if ([weakSelf loadingStateForContextKey:contextKey] != loadingState) {
-      completion(nil, [weakSelf targetingCancellationError]);
+    if (![weakSelf.productCenterManager isUserStable] || [weakSelf loadingStateForContextKey:contextKey] != loadingState) {
+      [weakSelf fireRemoteConfig:nil contextKey:contextKey loadingState:loadingState error:[weakSelf targetingCancellationError]
+                     generation:generationAtStart isFallback:NO completion:completion];
       return;
     }
     [weakSelf.remoteConfigService loadRemoteConfig:contextKey completion:^(QONRemoteConfig * _Nullable remoteConfig, NSError * _Nullable error) {
@@ -562,7 +563,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 
   QONRemoteConfigListCompletionHandler completion = [self remoteConfigListCompletionWrapper:callback contextKeys:request.contextKeys includeEmptyContextKey:request.includeEmptyContextKey states:requestStates];
   [self.userPropertiesManager forceSendProperties:^{
-    if (![weakSelf usesLoadingStates:requestStates]) {
+    if (![weakSelf.productCenterManager isUserStable] || ![weakSelf usesLoadingStates:requestStates]) {
       callback(nil, [weakSelf targetingCancellationError]);
       return;
     }

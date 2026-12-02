@@ -556,7 +556,6 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           if (changesAccessScope) {
             [manager resetActualPermissionsCache];
             manager.launchResult.entitlements = @{};
-            manager.launchResult.offerings = nil;
           }
           // Store both values under the same lock used by logout.
           [manager.userInfoService storeIdentity:result];
@@ -687,6 +686,12 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (NSUInteger)advanceIdentityGeneration {
+  QONLaunchResult *cached = [self cachedLaunchResult];
+  if (cached.offerings) {
+    cached.offerings = nil;
+    [self.persistentStorage storeObject:cached forKey:kLaunchResult];
+  }
+  self.launchResult.offerings = nil;
   self.productsRetryInProgress = NO;
   self.publishedAccessSequence = 0;
   self.minimumIdentityAccessSequence = 0;
@@ -836,7 +841,17 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     QONVERSION_LOG(@"⚠️ Making purchases via Qonversion in the Analytics mode can lead to an inconsistent state in the store. Consider switching to the Subscription management mode.");
   }
   
+  __weak QNProductCenterManager *weakSelf = self;
   @synchronized (self) {
+    if ([self deferRequestUntilIdentifyCompletes:^(NSError *error) {
+      if (error) {
+        [weakSelf handlePurchaseError:error completion:completion];
+      } else {
+        [weakSelf purchaseWithResult:product options:options completion:completion];
+      }
+    }]) {
+      return;
+    }
     NSString *storeID = product.storeID;
     BOOL needsStoreProduct = storeID.length > 0 && ![self.storeKitService productAt:storeID];
     if (needsStoreProduct && ![self.loadingStoreProductIDs containsObject:storeID]) {
@@ -916,7 +931,11 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 - (void)processPurchase:(QONProduct *)product 
                 options:(QONPurchaseOptions *)options 
              completion:(nonnull QONPurchaseResultCompletionHandler)completion {
-  
+  if (self.pendingIdentityUserID.length > 0 || self.identityInProgress) {
+    [self handlePurchaseError:[self identityCancellationError] completion:completion];
+    return;
+  }
+
   if (product.storeID.length > 0 && [self hasCurrentPurchaseForStoreID:product.storeID]) {
     QONVERSION_LOG(@"Purchasing in process");
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -1454,7 +1473,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   return YES;
 }
 
-- (BOOL)deferCatalogRequestUntilIdentifyCompletes:(void (^)(NSError *error))resume {
+- (BOOL)deferRequestUntilIdentifyCompletes:(void (^)(NSError *error))resume {
   NSString *identityId = self.pendingIdentityUserID ?: self.activeIdentityUserID;
   if (identityId.length == 0) {
     return NO;
@@ -1468,7 +1487,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 - (void)products:(QONProductsCompletionHandler)completion {
   __weak QNProductCenterManager *weakSelf = self;
   @synchronized (self) {
-    if ([self deferCatalogRequestUntilIdentifyCompletes:^(NSError *error) {
+    if ([self deferRequestUntilIdentifyCompletes:^(NSError *error) {
       if (error) {
         completion(@{}, error);
       } else {
@@ -1570,7 +1589,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 - (void)offerings:(QONOfferingsCompletionHandler)completion {
   __weak QNProductCenterManager *weakSelf = self;
   @synchronized (self) {
-    if ([self deferCatalogRequestUntilIdentifyCompletes:^(NSError *error) {
+    if ([self deferRequestUntilIdentifyCompletes:^(NSError *error) {
       if (error) {
         completion(nil, error);
       } else {
@@ -2122,7 +2141,8 @@ identityGeneration:(NSUInteger)generation
     if (!current) {
       purchaseResult = [QONPurchaseResult errorWithError:[self identityCancellationError]];
     } else if (purchaseError) {
-      if (sequence >= self.publishedAccessSequence && [self shouldCalculateEntitlementsForError:purchaseError]) {
+      if (sequence >= self.publishedAccessSequence && [self shouldCalculateEntitlementsForError:purchaseError] &&
+          [self canCalculateEntitlementsForTransactions:@[transaction] products:@[product]]) {
         NSDictionary *entitlements = [self calculateEntitlementsForTransactions:@[transaction] products:@[product]];
         purchaseResult = buyer ? [QONPurchaseResult successFromFallbackWithEntitlements:entitlements transaction:transaction] :
           [QONPurchaseResult successWithEntitlements:entitlements transaction:transaction];
@@ -2177,19 +2197,16 @@ identityGeneration:(NSUInteger)generation
   @synchronized (self) {
     for (SKPaymentTransaction *transaction in transactions) {
       if (transaction.transactionIdentifier.length > 0) {
-        [self forgetPurchaseOwnerForTransactionID:transaction.transactionIdentifier];
+        [self clearTemporaryPurchaseDataForTransactionID:transaction.transactionIdentifier];
       }
     }
   }
 }
 
-- (void)forgetPurchaseOwnerForTransactionID:(NSString *)transactionID {
+- (void)clearTemporaryPurchaseDataForTransactionID:(NSString *)transactionID {
   [self.transactionPurchaseScopes removeObjectForKey:transactionID];
   [self updatePurchaseOptions:nil purchaseKey:[@"transaction:" stringByAppendingString:transactionID]];
-  if (self.transactionOwnerUIDs[transactionID]) {
-    [self.transactionOwnerUIDs removeObjectForKey:transactionID];
-    [self.persistentStorage storeObject:[self.transactionOwnerUIDs copy] forKey:kStoreKitTransactionOwners];
-  }
+  // StoreKit can restore a finished purchase later using its original transaction ID.
 }
 
 - (BOOL)shouldCalculateEntitlementsForError:(NSError *)error {
@@ -2408,7 +2425,7 @@ identityGeneration:(NSUInteger)generation
           [products addObject:product];
         }
       }
-      if (!context.includesTransactionsFromAnotherOwner && [self canCalculateRestoredEntitlements:transactions products:products]) {
+      if (!context.includesTransactionsFromAnotherOwner && [self canCalculateEntitlementsForTransactions:transactions products:products]) {
         entitlements = [self calculateEntitlementsForRestoredTransactions:transactions products:products];
         error = nil;
       }
@@ -2746,8 +2763,8 @@ identityGeneration:(NSUInteger)generation
   return [self calculateEntitlementsForTransactions:resultTransactionsDict.allValues products:products];
 }
 
-- (BOOL)canCalculateRestoredEntitlements:(NSArray<SKPaymentTransaction *> *)transactions
-                                products:(NSArray<SKProduct *> *)products {
+- (BOOL)canCalculateEntitlementsForTransactions:(NSArray<SKPaymentTransaction *> *)transactions
+                                      products:(NSArray<SKProduct *> *)products {
   if (transactions.count == 0) {
     return NO;
   }
@@ -2768,7 +2785,8 @@ identityGeneration:(NSUInteger)generation
       return NO;
     }
     NSString *productID = catalog[storeID].qonversionID;
-    if (productID.length == 0 || ![self.productsEntitlementsRelation[productID] isKindOfClass:NSArray.class]) {
+    id relatedEntitlements = productID.length > 0 ? self.productsEntitlementsRelation[productID] : nil;
+    if (![relatedEntitlements isKindOfClass:NSArray.class] || [relatedEntitlements count] == 0) {
       return NO;
     }
   }

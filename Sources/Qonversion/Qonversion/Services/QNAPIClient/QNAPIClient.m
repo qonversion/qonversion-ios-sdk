@@ -154,7 +154,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     if (![self beginLivePurchaseForTransactionID:transactionID owner:owner completion:completion]) {
       return [request copy];
     }
-    [self storeRequestForRetry:request transactionId:transactionID];
+    [self keepPurchaseRequestIfNotStored:request transactionID:transactionID];
   }
 
   NSMutableDictionary *rateLimitParameters = [body mutableCopy];
@@ -166,6 +166,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       [self completePurchaseRequestForTransactionID:transactionID response:nil error:rateLimitError completion:completion];
       return;
     }
+    [self storeRequestForRetry:request transactionId:transactionID];
     [self processDictRequest:request completion:^(NSDictionary *response, NSError *error) {
       BOOL accepted = !error && [self purchaseResponse:response acknowledgesOwner:owner];
       if (accepted || (error && ![QNUtils shouldPurchaseRequestBeRetried:error])) {
@@ -217,7 +218,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     if (![self beginLivePurchaseForTransactionID:transactionID owner:userID completion:completion]) {
       return [request copy];
     }
-    [self storeRequestForRetry:request transactionId:transactionID];
+    [self keepPurchaseRequestIfNotStored:request transactionID:transactionID];
   }
 
   [self.rateLimiter validateRateLimit:QONRateLimitedRequestTypePurchase
@@ -228,6 +229,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       return;
     }
 
+    [self storeRequestForRetry:request transactionId:transactionID];
     [self processDictRequest:request completion:^(NSDictionary *response, NSError *error) {
       [self completePurchaseRequestForTransactionID:transactionID response:response error:error completion:completion];
     }];

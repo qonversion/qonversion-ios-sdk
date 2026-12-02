@@ -945,6 +945,48 @@
   [self waitForExpectationsWithTimeout:1 handler:nil];
 }
 
+- (void)testSingleConfigDoesNotFetchIfIdentifyStartsDuringPropertiesFlush {
+  [self assertConfigDoesNotFetchIfIdentifyStartsDuringPropertiesFlushForList:NO];
+}
+
+- (void)testConfigListDoesNotFetchIfIdentifyStartsDuringPropertiesFlush {
+  [self assertConfigDoesNotFetchIfIdentifyStartsDuringPropertiesFlushForList:YES];
+}
+
+- (void)assertConfigDoesNotFetchIfIdentifyStartsDuringPropertiesFlushForList:(BOOL)list {
+  __block BOOL stable = YES;
+  OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
+    [invocation setReturnValue:&stable];
+  });
+  __block dispatch_block_t flush;
+  OCMStub([self.mockUserPropertiesManager forceSendProperties:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained dispatch_block_t reply;
+    [invocation getArgument:&reply atIndex:2];
+    flush = [reply copy];
+  });
+  OCMReject([self.mockService loadRemoteConfig:OCMOCK_ANY completion:OCMOCK_ANY]);
+  OCMReject([self.mockService loadRemoteConfigList:OCMOCK_ANY]);
+  XCTestExpectation *completed = [self expectationWithDescription:@"Targeting callback cancels during identify"];
+  void (^check)(id, NSError *) = ^(id configs, NSError *error) {
+    XCTAssertNil(configs);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [completed fulfill];
+  };
+  if (list) {
+    [self.manager obtainRemoteConfigList:^(QONRemoteConfigList *configs, NSError *error) { check(configs, error); }];
+  } else {
+    [self.manager obtainRemoteConfigWithContextKey:@"ctx"
+                                       completion:^(QONRemoteConfig *config, NSError *error) { check(config, error); }];
+  }
+  XCTAssertNotNil(flush);
+  stable = NO;
+  if (flush) {
+    flush();
+  }
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerifyAll(self.mockService);
+}
+
 - (void)testUserSwitchDuringPropertiesFlushDoesNotSendOldRemoteConfigList {
   OCMStub([self.mockProductCenterManager isUserStable]).andReturn(YES);
   __block dispatch_block_t flushed;
