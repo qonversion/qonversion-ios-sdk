@@ -25,6 +25,7 @@
 #import "QONPurchaseOptions.h"
 #import "QONPromotionalOffer.h"
 #import "QONPromoPurchasesDelegate.h"
+#import "QONDeferredPurchasesListener.h"
 #import "QONOfferings.h"
 #import "QONOffering.h"
 #import "QONStoreKit2PurchaseModel.h"
@@ -2148,6 +2149,7 @@
 - (void)assertNativeRestoreWaitsForTransactionBeforeHistoricalSyncWithFailure:(BOOL)failsHistoricalSync {
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];
+  [_manager setValue:@(QONLaunchModeSubscriptionManagement) forKey:@"launchMode"];
   [_manager setApiClient:_mockClient];
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
   _manager.launchResult = [QNMapper fillLaunchResult:@{
@@ -2162,9 +2164,10 @@
   });
   SKPaymentTransaction *transaction = OCMClassMock([SKPaymentTransaction class]);
   OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStateRestored);
+  OCMStub([transaction transactionIdentifier]).andReturn(@"restored-before-history");
   SKProduct *product = OCMClassMock([SKProduct class]);
   OCMStub([product productIdentifier]).andReturn(@"example");
-  NSDictionary *partial = @{@"success": @YES, @"data": @{
+  NSDictionary *partial = failsHistoricalSync ? @{@"success": @YES, @"data": @{@"uid": @"installation_uid"}} : @{@"success": @YES, @"data": @{
     @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[@{@"id": @"partial", @"active": @YES}]
   }};
   __block QNAPIClientDictCompletionHandler transactionReply;
@@ -2201,6 +2204,7 @@
   [_manager restoreTransactions:^(NSDictionary *entitlements, NSError *error) {
     if (failsHistoricalSync) {
       XCTAssertEqualObjects(error, syncError);
+      OCMVerify(never(), [store finishTransaction:transaction]);
       [_manager checkEntitlements:^(NSDictionary *access, NSError *accessError) {
         XCTAssertNil(accessError);
         XCTAssertTrue([access[@"partial"] isActive]);
@@ -2241,6 +2245,8 @@
     XCTAssertEqual([XCTWaiter waitForExpectations:@[checked] timeout:1], XCTWaiterResultCompleted);
     OCMVerifyAll(_mockClient);
   }
+  [self waitForIdentityCallbacks];
+  OCMVerify(times(1), [store finishTransaction:transaction]);
   [store stopMocking];
 }
 
@@ -2988,11 +2994,15 @@
 }
 
 - (void)testPurchaseRequestedDuringIdentifyEnqueuesForTheNewAccount {
-  [self assertPurchaseRequestedDuringIdentifyUsesProductIdentifier:NO];
+  [self assertPurchaseRequestedDuringIdentifyUsesProductIdentifier:NO replacementIdentify:NO];
 }
 
 - (void)testPurchaseByIdentifierWaitsForTheIdentifiedAccountsProduct {
-  [self assertPurchaseRequestedDuringIdentifyUsesProductIdentifier:YES];
+  [self assertPurchaseRequestedDuringIdentifyUsesProductIdentifier:YES replacementIdentify:NO];
+}
+
+- (void)testPurchaseWaitingForIdentifyDoesNotMoveToALaterIdentity {
+  [self assertPurchaseRequestedDuringIdentifyUsesProductIdentifier:YES replacementIdentify:YES];
 }
 
 - (void)testTrialEligibilityReceivesTheIdentifyErrorBeforeCatalogLookup {
@@ -3050,7 +3060,7 @@
   [store stopMocking];
 }
 
-- (void)assertPurchaseRequestedDuringIdentifyUsesProductIdentifier:(BOOL)byIdentifier {
+- (void)assertPurchaseRequestedDuringIdentifyUsesProductIdentifier:(BOOL)byIdentifier replacementIdentify:(BOOL)replacementIdentify {
   _manager.launchingFinished = YES;
   [_manager setApiClient:_mockClient];
   __block NSString *activeUID = @"previous_uid";
@@ -3088,13 +3098,23 @@
     enqueued++;
   });
   [_manager identify:@"login" completion:nil];
+  XCTestExpectation *stalePurchase = [[XCTestExpectation alloc] initWithDescription:@"The purchase stays with its original identity request"];
   if (byIdentifier) {
     [_manager purchase:@"only-on-new-account" purchaseOptions:nil
               completion:^(NSDictionary *entitlements, NSError *error, BOOL cancelled) {
-      XCTFail(@"The identifier must not be resolved before identify finishes: %@", error);
+      if (replacementIdentify) {
+        XCTAssertEqual(error.code, NSURLErrorCancelled);
+        [stalePurchase fulfill];
+      } else {
+        XCTFail(@"The identifier must not be resolved before identify finishes: %@", error);
+      }
     }];
   } else {
     [_manager purchaseWithResult:product options:nil completion:^(QONPurchaseResult *result) {}];
+  }
+  if (replacementIdentify) {
+    OCMExpect([_mockIdentityManager identify:@"replacement" completion:OCMOCK_ANY]);
+    [_manager identify:@"replacement" completion:nil];
   }
   [self waitForIdentityCallbacks];
   XCTAssertEqual(enqueued, 0u);
@@ -3106,7 +3126,11 @@
     }}, nil);
   }
   [self waitForIdentityCallbacks];
-  XCTAssertEqual(enqueued, 1u);
+  if (replacementIdentify) {
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[stalePurchase] timeout:1], XCTWaiterResultCompleted);
+    OCMVerifyAll(_mockIdentityManager);
+  }
+  XCTAssertEqual(enqueued, replacementIdentify ? 0u : 1u);
   [store stopMocking];
 }
 
@@ -3637,6 +3661,64 @@
 
 - (void)testAcceptedPurchaseFinishesWhenALaterAccessCheckSucceedsWithoutRedelivery {
   [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:YES ownerReturns:NO checksEntitlements:YES retriesPurchase:NO];
+}
+
+- (void)testDeferredPurchaseNotifiesItsListenerAfterALaterVerifiedAccessRead {
+  _manager.launchingFinished = YES;
+  [_manager setValue:@(QONLaunchModeSubscriptionManagement) forKey:@"launchMode"];
+  [_manager setApiClient:_mockClient];
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  SKPaymentTransaction *transaction = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  OCMStub([transaction transactionIdentifier]).andReturn(@"deferred-purchase");
+  SKProduct *product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"example");
+  NSDictionary *accepted = @{@"success": @YES, @"data": @{@"uid": @"installation_uid"}};
+  OCMStub(([_mockClient purchaseRequestWith:product transaction:transaction receipt:@"synthetic-receipt"
+                         purchaseOptions:nil userID:@"installation_uid" requestTrigger:QONRequestTriggerPurchase
+                             completion:[OCMArg invokeBlockWithArgs:accepted, [NSNull null], nil]]));
+  __block QNAPIClientDictCompletionHandler accessReply;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerActualizePermissions completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler reply;
+    [invocation getArgument:&reply atIndex:3];
+    accessReply = [reply copy];
+  });
+  id listener = OCMProtocolMock(@protocol(QONDeferredPurchasesListener));
+  [_manager setValue:listener forKey:@"deferredPurchasesListener"];
+  XCTestExpectation *notified = [[XCTestExpectation alloc] initWithDescription:@"The deferred listener sees the verified access"];
+  OCMExpect([listener deferredPurchaseCompleted:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QONPurchaseResult *result;
+    [invocation getArgument:&result atIndex:2];
+    XCTAssertTrue(result.isSuccessful);
+    XCTAssertTrue(result.entitlements[@"approved"].isActive);
+    [notified fulfill];
+  });
+  [_manager handlePurchasedTransaction:transaction forProduct:product];
+  [self waitForIdentityCallbacks];
+  [self waitForIdentityCallbacks];
+  XCTAssertNotNil(accessReply);
+  if (accessReply) {
+    accessReply(nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil]);
+  }
+  [self waitForIdentityCallbacks];
+  OCMVerify(never(), [store finishTransaction:transaction]);
+  OCMVerify(never(), [listener deferredPurchaseCompleted:OCMOCK_ANY]);
+  accessReply = nil;
+  [_manager checkEntitlements:^(NSDictionary *entitlements, NSError *error) { XCTAssertNil(error); }];
+  XCTAssertNotNil(accessReply);
+  if (accessReply) {
+    accessReply(@{@"success": @YES, @"data": @{
+      @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[@{@"id": @"approved", @"active": @YES}]
+    }}, nil);
+  }
+  XCTAssertEqual([XCTWaiter waitForExpectations:@[notified] timeout:1], XCTWaiterResultCompleted);
+  OCMVerify(times(1), [store finishTransaction:transaction]);
+  OCMVerify(times(1), [listener deferredPurchaseCompleted:OCMOCK_ANY]);
+  [listener stopMocking];
+  [store stopMocking];
 }
 
 - (void)testRetryingTheSameProductVerifiesTheAcceptedPurchaseWithoutAnotherPayment {

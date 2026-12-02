@@ -280,7 +280,8 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
 
     [self updatePurchaseRetry:request transactionID:transactionID replacing:archivedAtAdmission];
     [self processDictRequest:request completion:^(NSDictionary *response, NSError *error) {
-      if (error.userInfo[kPurchaseRetryDelay]) {
+      BOOL terminalReceiptError = transactionID.length > 0 && error && ![QNUtils shouldPurchaseRequestBeRetried:error];
+      if (error.userInfo[kPurchaseRetryDelay] || terminalReceiptError) {
         [self finishSentPurchase:request transactionID:transactionID response:response error:error
               attemptedReceipts:nil allowsRateLimitRetry:YES completion:completion];
       } else {

@@ -110,6 +110,14 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
 }
 
 - (void)testReplacingAStoredReceiptRetainsThePreviousReceiptUntilAcknowledgment {
+  [self assertReplacingAStoredReceiptRetainsThePreviousReceiptOnTerminalError:NO];
+}
+
+- (void)testLiveStoreKitPurchaseKeepsItsAlternateAfterATerminalResponse {
+  [self assertReplacingAStoredReceiptRetainsThePreviousReceiptOnTerminalError:YES];
+}
+
+- (void)assertReplacingAStoredReceiptRetainsThePreviousReceiptOnTerminalError:(BOOL)terminalResponse {
   NSMutableURLRequest *first = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://example.test/v1/user/purchase"]];
   first.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
     @"q_uid": @"original_uid", @"receipt": @"first", @"purchase": @{@"transaction_id": @"transaction"}
@@ -140,12 +148,47 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
     [invocation getArgument:&value atIndex:2];
     legacy = value;
   });
-  [_client storeRequestForRetry:second transactionId:@"transaction"];
+  __block void (^networkReply)(NSData *, NSURLResponse *, NSError *);
+  __block NSError *outcome;
+  NSURLRequest *submitted;
+  if (terminalResponse) {
+    [_client setBaseURL:@"https://example.test/"];
+    [_client setUserID:@"original_uid"];
+    OCMStub([_mockRequestSerializer addTryCountToHeader:OCMOCK_ANY request:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained NSURLRequest *request;
+      [invocation getArgument:&request atIndex:3];
+      [invocation setReturnValue:&request];
+    });
+    OCMStub([_mockSession dataTaskWithRequest:OCMOCK_ANY completionHandler:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained void (^reply)(NSData *, NSURLResponse *, NSError *);
+      [invocation getArgument:&reply atIndex:3];
+      networkReply = [reply copy];
+    });
+    submitted = [_client purchaseRequestWith:@{@"receipt": @"second", @"purchase": @{@"transaction_id": @"transaction"}}
+                               requestTrigger:QONRequestTriggerPurchase
+                                   completion:^(NSDictionary *response, NSError *error) { outcome = error; }];
+  } else {
+    [_client storeRequestForRetry:second transactionId:@"transaction"];
+    submitted = second;
+  }
   NSURLRequest *current = [QNKeyedArchiver unarchiveObjectWithData:keyed][@"transaction"];
   NSArray<NSURLRequest *> *alternates = [QNKeyedArchiver unarchiveObjectWithData:legacy];
-  XCTAssertEqualObjects(current.HTTPBody, second.HTTPBody);
+  XCTAssertEqualObjects(current.HTTPBody, submitted.HTTPBody);
   XCTAssertEqual(alternates.count, 1u);
   XCTAssertEqualObjects(alternates.firstObject.HTTPBody, first.HTTPBody);
+  if (terminalResponse) {
+    XCTAssertNotNil(networkReply);
+    if (networkReply) {
+      NSHTTPURLResponse *forbidden = [[NSHTTPURLResponse alloc] initWithURL:submitted.URL statusCode:403
+                                                               HTTPVersion:@"HTTP/1.1" headerFields:nil];
+      networkReply(nil, forbidden, nil);
+    }
+    XCTAssertEqual(outcome.code, 403);
+    XCTAssertTrue([outcome.userInfo[kPurchaseRetryRetainedErrorKey] boolValue]);
+    NSURLRequest *promoted = [QNKeyedArchiver unarchiveObjectWithData:keyed][@"transaction"];
+    XCTAssertEqualObjects(promoted.HTTPBody, first.HTTPBody);
+    return;
+  }
   [_client removeStoredPurchaseRequest:second transactionId:@"transaction"];
   XCTAssertNil([QNKeyedArchiver unarchiveObjectWithData:keyed][@"transaction"]);
   XCTAssertNil(legacy);
