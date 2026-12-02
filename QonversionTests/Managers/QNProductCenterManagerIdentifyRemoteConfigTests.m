@@ -612,6 +612,54 @@
   XCTAssertTrue(checked);
 }
 
+- (void)testObsoleteAccessRefreshStillDeliversUserInfoWhenItFinishesTheLaunch {
+  _manager.launchingFinished = YES;
+  [_manager setApiClient:_mockClient];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  SKPaymentTransaction *transaction = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  SKProduct *product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"example");
+  __block QNAPIClientDictCompletionHandler olderReply;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerActualizePermissions completion:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained QNAPIClientDictCompletionHandler block;
+      [invocation getArgument:&block atIndex:3];
+      olderReply = [block copy];
+    });
+  NSDictionary *settled = @{@"success": @YES, @"data": @{
+    @"uid": @"installation_uid", @"timestamp": @2, @"permissions": @[@{@"id": @"purchased", @"active": @YES}]
+  }};
+  OCMStub(([_mockClient purchaseRequestWith:product transaction:transaction receipt:@"synthetic-receipt"
+                         purchaseOptions:nil userID:@"installation_uid" requestTrigger:QONRequestTriggerPurchase
+                             completion:[OCMArg invokeBlockWithArgs:settled, [NSNull null], nil]]));
+
+  [_manager actualizeEntitlements:^(NSDictionary *entitlements, NSError *error) {}];
+  __block BOOL called = NO;
+  [_manager userInfo:^(QONUser *user, NSError *error) {
+    XCTAssertNil(error);
+    XCTAssertNotNil(user);
+    called = YES;
+  }];
+  [_manager handlePurchasedTransaction:transaction forProduct:product];
+  [self waitForIdentityCallbacks];
+  [self waitForIdentityCallbacks];
+  XCTAssertFalse(called);
+  XCTAssertTrue(_manager.launchResult.entitlements[@"purchased"].isActive);
+  XCTAssertNotNil(olderReply);
+  if (olderReply) {
+    olderReply(@{@"success": @YES, @"data": @{
+      @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[]
+    }}, nil);
+  }
+  XCTAssertTrue(called);
+  XCTAssertTrue(_manager.launchResult.entitlements[@"purchased"].isActive);
+  [store stopMocking];
+}
+
 - (void)testAccessRefreshRejectsAnInvalidNumericActiveFlag {
   [_manager setApiClient:_mockClient];
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
@@ -1777,6 +1825,7 @@
     XCTAssertNil(error);
     callbacks++;
   }];
+  [_manager handleProducts:@[]];
   XCTAssertEqual(callbacks, 0u);
   XCTAssertNotNil(refreshReply);
   if (refreshReply) {

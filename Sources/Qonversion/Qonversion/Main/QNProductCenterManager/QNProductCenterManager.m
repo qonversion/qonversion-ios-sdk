@@ -373,6 +373,9 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       finished = requestTrigger != QONRequestTriggerIdentify && [manager markOrdinaryLaunchFinished:sequence];
     }
     [manager notifyIfLaunchFinished:finished];
+    if (finished || !obsolete) {
+      [manager executeUserBlocksForGeneration:generation];
+    }
     if (obsolete) {
       if (requestTrigger == QONRequestTriggerIdentify) {
         if (generation == manager.identityGeneration) {
@@ -394,11 +397,9 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       return;
     }
 
-    [manager executeUserBlocksForGeneration:generation];
-    
     @synchronized (manager) {
       if (generation == manager.identityGeneration && !manager.productsLoading &&
-          ![manager loadProducts] && manager.launchingFinished) {
+          ![manager loadProducts] && [manager isUserStable]) {
         [manager executeProductsBlocks];
       }
     }
@@ -1438,7 +1439,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 
 - (void)resumeProductsAfterInterruptedLaunch {
   @synchronized (self) {
-    if (self.productsBlocks.count > 0 && self.launchingFinished && !self.productsLoading && !self.identityInProgress) {
+    if (self.productsBlocks.count > 0 && !self.productsLoading && [self isUserStable]) {
       [self resumeProductRequests];
     }
   }
@@ -2357,7 +2358,7 @@ identityGeneration:(NSUInteger)generation
   @synchronized (self) {
     self.productsLoading = NO;
     self.loadingStoreProductIDs = nil;
-    if (![self loadProducts]) {
+    if ([self isUserStable] && ![self loadProducts]) {
       [self executeProductsBlocks];
     }
   }
@@ -2372,7 +2373,9 @@ identityGeneration:(NSUInteger)generation
     }
     self.productsLoading = NO;
     self.loadingStoreProductIDs = nil;
-    [self executeProductsBlocksWithError:error];
+    if ([self isUserStable]) {
+      [self executeProductsBlocksWithError:error];
+    }
   }
 }
 
