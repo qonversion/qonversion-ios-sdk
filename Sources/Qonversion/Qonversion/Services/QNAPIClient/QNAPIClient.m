@@ -149,6 +149,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
   NSDictionary *body = [self.requestSerializer purchaseInfo:purchaseInfo receipt:receipt];
   NSString *owner;
   NSURLRequest *request;
+  NSURLRequest *archivedAtAdmission;
   @synchronized (self) {
     owner = [self storedPurchaseOwnerForTransactionId:transactionID] ?: userID;
     NSDictionary *resultData = [self enrichParameters:body userID:owner];
@@ -157,6 +158,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       return [request copy];
     }
     [self keepPurchaseRequestIfNotStored:request transactionID:transactionID];
+    archivedAtAdmission = transactionID.length > 0 ? [self storedPurchasesRequests][transactionID] : nil;
   }
 
   NSMutableDictionary *rateLimitParameters = [body mutableCopy];
@@ -168,7 +170,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       [self completePurchaseRequestForTransactionID:transactionID response:nil error:rateLimitError completion:completion];
       return;
     }
-    [self storeRequestForRetry:request transactionId:transactionID];
+    [self updatePurchaseRetry:request transactionID:transactionID replacing:archivedAtAdmission];
     [self processDictRequest:request completion:^(NSDictionary *response, NSError *error) {
       BOOL accepted = !error && [self purchaseResponse:response acknowledgesOwner:owner];
       if (accepted || (error && ![QNUtils shouldPurchaseRequestBeRetried:error])) {
@@ -216,11 +218,13 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 
   NSURLRequest *request = [self.requestBuilder makePurchaseRequestWith:resultData requestTrigger:requestTrigger];
   NSString *transactionID = [self purchaseTransactionIDFromRequest:request];
+  NSURLRequest *archivedAtAdmission;
   @synchronized (self) {
     if (![self beginLivePurchaseForTransactionID:transactionID request:request owner:userID completion:completion]) {
       return [request copy];
     }
     [self keepPurchaseRequestIfNotStored:request transactionID:transactionID];
+    archivedAtAdmission = transactionID.length > 0 ? [self storedPurchasesRequests][transactionID] : nil;
   }
 
   [self.rateLimiter validateRateLimit:QONRateLimitedRequestTypePurchase
@@ -231,7 +235,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       return;
     }
 
-    [self storeRequestForRetry:request transactionId:transactionID];
+    [self updatePurchaseRetry:request transactionID:transactionID replacing:archivedAtAdmission];
     [self processDictRequest:request completion:^(NSDictionary *response, NSError *error) {
       [self completePurchaseRequestForTransactionID:transactionID response:response error:error completion:completion];
     }];
@@ -822,14 +826,30 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
   return nil;
 }
 
+- (BOOL)purchaseRequest:(NSURLRequest *)request matches:(NSURLRequest *)other {
+  return request == other || ([request isKindOfClass:NSURLRequest.class] && [request isEqual:other] &&
+    [request.HTTPBody isEqual:other.HTTPBody] && [request.allHTTPHeaderFields isEqual:other.allHTTPHeaderFields]);
+}
+
+- (void)updatePurchaseRetry:(NSURLRequest *)request transactionID:(NSString *)transactionID replacing:(NSURLRequest *)prior {
+  if (transactionID.length == 0) {
+    return;
+  }
+  @synchronized (self) {
+    // A redelivery can archive a new receipt before rate limiting completes.
+    if ([self purchaseRequest:[self storedPurchasesRequests][transactionID] matches:prior]) {
+      [self storeRequestForRetry:request transactionId:transactionID];
+    }
+  }
+}
+
 - (void)removeStoredPurchaseRequest:(NSURLRequest *)request transactionId:(NSString *)transactionId {
   if (transactionId.length == 0) {
     return;
   }
   @synchronized (self) {
     NSURLRequest *stored = [self storedPurchasesRequests][transactionId];
-    if ([stored isKindOfClass:NSURLRequest.class] && [stored isEqual:request] &&
-        [stored.HTTPBody isEqual:request.HTTPBody] && [stored.allHTTPHeaderFields isEqual:request.allHTTPHeaderFields]) {
+    if (stored && request && [self purchaseRequest:stored matches:request]) {
       [self removeStoredRequestForTransactionId:transactionId];
     }
   }

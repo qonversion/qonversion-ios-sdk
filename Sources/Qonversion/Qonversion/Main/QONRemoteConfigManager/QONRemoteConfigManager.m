@@ -198,7 +198,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     if (!*error && ![productCenter isUserStable]) {
       *error = [self targetingCancellationError];
     }
-    [productCenter beginRemoteConfigDelivery];
+    [productCenter beginIdentityBoundDelivery];
     return YES;
   }
 }
@@ -207,7 +207,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   @try {
     delivery();
   } @finally {
-    [productCenter endRemoteConfigDelivery];
+    [productCenter endIdentityBoundDelivery];
   }
 }
 
@@ -333,7 +333,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
         NSError *waiterError;
         @synchronized (productCenter) {
           waiterError = error ?: (self.cacheGeneration == generationAtStart ? nil : [self targetingCancellationError]);
-          [productCenter beginRemoteConfigDelivery];
+          [productCenter beginIdentityBoundDelivery];
         }
         [self completeClaimedDelivery:^{ waiter(waiterError ? nil : cachedConfig, waiterError); } productCenter:productCenter];
       }
@@ -644,7 +644,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 - (void)performTargetingMutation:(dispatch_block_t)mutation {
   QNProductCenterManager *productCenter = self.productCenterManager;
   @synchronized (productCenter) {
-    if ([productCenter deferRemoteConfigMutationDuringDelivery:^{ [self performTargetingMutation:mutation]; }]) {
+    if ([productCenter deferTargetingMutationDuringDelivery:^{ [self performTargetingMutation:mutation]; }]) {
       return;
     }
     [self invalidateLoadedConfigs];
@@ -662,7 +662,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   QNProductCenterManager *productCenter = self.productCenterManager;
   // Use the same lock as cached delivery. Always take it before the state lock.
   @synchronized (productCenter) {
-    if ([productCenter deferRemoteConfigMutationDuringDelivery:^{ [self invalidateLoadedConfigs]; }]) {
+    if ([productCenter deferTargetingMutationDuringDelivery:^{ [self invalidateLoadedConfigs]; }]) {
       return;
     }
     @synchronized (self) {

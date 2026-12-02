@@ -127,8 +127,9 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, strong) NSMapTable<SKPaymentTransaction *, QNStoreKitRestoreContext *> *restoredTransactionContexts;
 @property (nonatomic, assign) BOOL identityInProgress;
 @property (nonatomic, assign) NSUInteger identityGeneration;
-@property (nonatomic, assign) NSUInteger remoteConfigDeliveryDepth;
+@property (nonatomic, assign) NSUInteger identityBoundDeliveryDepth;
 @property (nonatomic, assign) NSUInteger deferredIdentityMutations;
+@property (nonatomic, strong) NSMutableArray<dispatch_block_t> *operationsWaitingForIdentityDelivery;
 @property (nonatomic, assign) NSUInteger launchSequence;
 @property (nonatomic, assign) NSUInteger activeOrdinaryLaunchSequence;
 @property (nonatomic, assign) NSUInteger publishedLaunchSequence;
@@ -197,6 +198,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     _offeringsBlocks = [NSMutableArray new];
     _userInfoBlocks = [NSMutableArray new];
     _pendingIdentityBlocks = [NSMutableDictionary new];
+    _operationsWaitingForIdentityDelivery = [NSMutableArray new];
     _storeKitService = [[QNStoreKitService alloc] initWithDelegate:self];
   }
   
@@ -320,31 +322,49 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   }
 }
 
-- (void)beginRemoteConfigDelivery {
+- (void)beginIdentityBoundDelivery {
   @synchronized (self) {
-    self.remoteConfigDeliveryDepth++;
+    self.identityBoundDeliveryDepth++;
   }
 }
 
-- (void)endRemoteConfigDelivery {
+- (void)endIdentityBoundDelivery {
   @synchronized (self) {
-    self.remoteConfigDeliveryDepth--;
+    self.identityBoundDeliveryDepth--;
+    if (self.identityBoundDeliveryDepth == 0) {
+      for (dispatch_block_t operation in self.operationsWaitingForIdentityDelivery) {
+        dispatch_async(dispatch_get_main_queue(), operation);
+      }
+      [self.operationsWaitingForIdentityDelivery removeAllObjects];
+    }
   }
 }
 
-- (BOOL)deferRemoteConfigMutationDuringDelivery:(dispatch_block_t)mutation {
+- (void)completeIdentityBoundDelivery:(dispatch_block_t)delivery {
+  @try {
+    delivery();
+  } @finally {
+    [self endIdentityBoundDelivery];
+  }
+}
+
+- (BOOL)deferTargetingMutationDuringDelivery:(dispatch_block_t)mutation {
   @synchronized (self) {
-    if (self.remoteConfigDeliveryDepth > 0 && ![NSThread isMainThread]) {
+    if (self.identityBoundDeliveryDepth > 0 && ![NSThread isMainThread]) {
       // The app callback may be waiting for this worker to return.
-      dispatch_async(dispatch_get_main_queue(), mutation);
+      [self.operationsWaitingForIdentityDelivery addObject:[mutation copy]];
       return YES;
     }
     return NO;
   }
 }
 
-- (BOOL)deferIdentityMutationDuringRemoteConfigDelivery:(dispatch_block_t)mutation {
-  if ([self deferRemoteConfigMutationDuringDelivery:^{
+- (BOOL)deferIdentityMutationDuringDelivery:(dispatch_block_t)mutation {
+  if (self.deferredIdentityMutations == 0 && (self.identityBoundDeliveryDepth == 0 || [NSThread isMainThread])) {
+    return NO;
+  }
+  self.deferredIdentityMutations++;
+  dispatch_block_t applyMutation = ^{
     @try {
       mutation();
     } @finally {
@@ -354,11 +374,13 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     }
     [self handlePendingRequests:nil];
     [self resumeProductsAfterInterruptedLaunch];
-  }]) {
-    self.deferredIdentityMutations++;
-    return YES;
+  };
+  if (self.identityBoundDeliveryDepth > 0) {
+    [self.operationsWaitingForIdentityDelivery addObject:[applyMutation copy]];
+  } else {
+    dispatch_async(dispatch_get_main_queue(), applyMutation);
   }
-  return NO;
+  return YES;
 }
 
 - (BOOL)isRestoringForIdentity {
@@ -458,11 +480,15 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
         if (requestTrigger != QONRequestTriggerProducts) {
           if (completion) {
             dispatch_block_t deliver = ^{
+              BOOL canUseNewerResult;
               @synchronized (manager) {
-                BOOL canUseNewerResult = generation == manager.identityGeneration && newerOrdinaryResult;
+                canUseNewerResult = generation == manager.identityGeneration && newerOrdinaryResult;
+                [manager beginIdentityBoundDelivery];
+              }
+              [manager completeIdentityBoundDelivery:^{
                 completion(canUseNewerResult ? newerOrdinaryResult : [QONLaunchResult new],
                            canUseNewerResult ? newerOrdinaryError : [manager identityCancellationError]);
-              }
+              }];
             };
             run_block_on_main(deliver);
           }
@@ -490,13 +516,14 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     
     if (completion) {
       QONLaunchCompletionHandler deliver = ^(QONLaunchResult *value, NSError *resultError) {
+        BOOL current;
         @synchronized (manager) {
-          if (generation != manager.identityGeneration) {
-            completion([QONLaunchResult new], [manager identityCancellationError]);
-          } else {
-            completion(value, resultError);
-          }
+          current = generation == manager.identityGeneration;
+          [manager beginIdentityBoundDelivery];
         }
+        [manager completeIdentityBoundDelivery:^{
+          completion(current ? value : [QONLaunchResult new], current ? resultError : [manager identityCancellationError]);
+        }];
       };
       run_block_on_main(deliver, result, validatedPartialAccess ? nil : error);
     }
@@ -508,12 +535,16 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (void)identify:(NSString *)identityId completion:(nullable QONUserInfoCompletionHandler)completion {
+  [self identify:identityId completion:completion allowDeferral:YES];
+}
+
+- (void)identify:(NSString *)identityId completion:(nullable QONUserInfoCompletionHandler)completion allowDeferral:(BOOL)allowDeferral {
   NSArray<QONUserInfoCompletionHandler> *cachedCompletions;
   NSUInteger cachedGeneration;
   QONUser *cachedUser = nil;
   NSError *cachedError = nil;
   @synchronized (self) {
-    if ([self deferIdentityMutationDuringRemoteConfigDelivery:^{ [self identify:identityId completion:completion]; }]) {
+    if (allowDeferral && [self deferIdentityMutationDuringDelivery:^{ [self identify:identityId completion:completion allowDeferral:NO]; }]) {
       return;
     }
     self.unhandledLogoutAvailable = NO;
@@ -676,13 +707,17 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (void)logout {
+  [self logoutAllowingDeferral:YES];
+}
+
+- (void)logoutAllowingDeferral:(BOOL)allowDeferral {
   NSArray<NSArray<QONUserInfoCompletionHandler> *> *pendingCompletions;
   NSArray<QONUserInfoCompletionHandler> *cancelledUsers;
   NSArray<QONEntitlementsCompletionHandler> *cancelledEntitlements;
   BOOL interruptedIdentity;
   BOOL refreshAfterLogout;
   @synchronized (self) {
-    if ([self deferIdentityMutationDuringRemoteConfigDelivery:^{ [self logout]; }]) {
+    if (allowDeferral && [self deferIdentityMutationDuringDelivery:^{ [self logoutAllowingDeferral:NO]; }]) {
       return;
     }
     BOOL hadIdentity = [self.userInfoService obtainCustomIdentityUserID].length > 0;
@@ -1179,8 +1214,11 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 
 - (void)handlePurchaseError:(NSError *)error
                  completion:(nonnull QONPurchaseResultCompletionHandler)completion {
-  QONPurchaseResult *purchaseResult = [QONPurchaseResult errorWithError:error];
-  run_block_on_main(completion, purchaseResult);
+  if (completion) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      completion([QONPurchaseResult errorWithError:error]);
+    });
+  }
 }
 
 
@@ -1280,10 +1318,14 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   [self resumeProductsAfterInterruptedLaunch];
   for (QNRestoreCompletionHandler completion in completions) {
     dispatch_block_t deliver = ^{
+      BOOL canDeliver;
       @synchronized (self) {
-        BOOL canDeliver = current && completedGeneration == self.identityGeneration;
-        completion(canDeliver ? entitlements : @{}, canDeliver ? error : [self identityCancellationError]);
+        canDeliver = current && completedGeneration == self.identityGeneration;
+        [self beginIdentityBoundDelivery];
       }
+      [self completeIdentityBoundDelivery:^{
+        completion(canDeliver ? entitlements : @{}, canDeliver ? error : [self identityCancellationError]);
+      }];
     };
     run_block_on_main(deliver);
   }
@@ -1391,13 +1433,17 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
                          error:(NSError *)error
                     generation:(NSUInteger)generation {
   for (QONEntitlementsCompletionHandler block in blocks) {
-    QONEntitlementsCompletionHandler deliver = ^(NSDictionary *result, NSError *resultError) {
+    dispatch_block_t deliver = ^{
+      BOOL current;
       @synchronized (self) {
-        BOOL current = generation == self.identityGeneration;
-        block(current ? result : @{}, current ? resultError : [self identityCancellationError]);
+        current = generation == self.identityGeneration;
+        [self beginIdentityBoundDelivery];
       }
+      [self completeIdentityBoundDelivery:^{
+        block(current ? entitlements : @{}, current ? error : [self identityCancellationError]);
+      }];
     };
-    run_block_on_main(deliver, entitlements, error);
+    run_block_on_main(deliver);
   }
 }
 
@@ -1466,17 +1512,20 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     }
   }
   for (QONOfferingsCompletionHandler completion in blocks) {
-    dispatch_block_t deliver = ^{
+    dispatch_async(dispatch_get_main_queue(), ^{
+      NSError *deliveryError;
       @synchronized (self) {
         if (generation == self.identityGeneration && ![self isUserStable]) {
           [self offerings:completion];
           return;
         }
-        NSError *deliveryError = generation == self.identityGeneration ? resultError : [self identityCancellationError];
-        completion(deliveryError ? nil : offerings, deliveryError);
+        deliveryError = generation == self.identityGeneration ? resultError : [self identityCancellationError];
+        [self beginIdentityBoundDelivery];
       }
-    };
-    run_block_on_main(deliver);
+      [self completeIdentityBoundDelivery:^{
+        completion(deliveryError ? nil : offerings, deliveryError);
+      }];
+    });
   }
 }
 
@@ -1522,17 +1571,20 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     }
   }
   for (QONProductsCompletionHandler completion in blocks) {
-    dispatch_block_t deliver = ^{
+    dispatch_async(dispatch_get_main_queue(), ^{
+      NSError *deliveryError;
       @synchronized (self) {
         if (generation == self.identityGeneration && ![self isUserStable]) {
           [self.productsBlocks addObject:completion];
           return;
         }
-        NSError *deliveryError = generation == self.identityGeneration ? resultError : [self identityCancellationError];
-        completion(deliveryError ? @{} : result, deliveryError);
+        deliveryError = generation == self.identityGeneration ? resultError : [self identityCancellationError];
+        [self beginIdentityBoundDelivery];
       }
-    };
-    run_block_on_main(deliver);
+      [self completeIdentityBoundDelivery:^{
+        completion(deliveryError ? @{} : result, deliveryError);
+      }];
+    });
   }
 }
 
@@ -1576,7 +1628,12 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 
 - (BOOL)deferRequestUntilIdentifyCompletes:(void (^)(NSError *error))resume {
   if (self.deferredIdentityMutations > 0) {
-    dispatch_async(dispatch_get_main_queue(), ^{ resume(nil); });
+    dispatch_block_t resumeRequest = ^{ resume(nil); };
+    if (self.identityBoundDeliveryDepth > 0) {
+      [self.operationsWaitingForIdentityDelivery addObject:[resumeRequest copy]];
+    } else {
+      dispatch_async(dispatch_get_main_queue(), resumeRequest);
+    }
     return YES;
   }
   NSString *identityId = self.pendingIdentityUserID ?: self.activeIdentityUserID;
@@ -1675,10 +1732,14 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     NSUInteger generation = weakSelf.identityGeneration;
     QONEligibilityCompletionHandler deliver = ^(NSDictionary *eligibility, NSError *resultError) {
       QNProductCenterManager *manager = weakSelf;
+      BOOL current;
       @synchronized (manager) {
-        BOOL current = generation == manager.identityGeneration;
-        run_block(completion, current ? eligibility : @{}, current ? resultError : [manager identityCancellationError]);
+        current = generation == manager.identityGeneration;
+        [manager beginIdentityBoundDelivery];
       }
+      [manager completeIdentityBoundDelivery:^{
+        run_block(completion, current ? eligibility : @{}, current ? resultError : [manager identityCancellationError]);
+      }];
     };
     [weakSelf.apiClient checkTrialIntroEligibilityParamsForProducts:products completion:^(NSDictionary * _Nullable dict, NSError * _Nullable error) {
       if (error) {
@@ -2327,6 +2388,7 @@ identityGeneration:(NSUInteger)generation
     }
   }
 
+  dispatch_block_t deliver = nil;
   @synchronized (self) {
     BOOL ownerIsActive = [uid isEqualToString:[self.userInfoService obtainUserID]];
     BOOL current = generation == self.identityGeneration && ownerIsActive;
@@ -2335,10 +2397,16 @@ identityGeneration:(NSUInteger)generation
       current = generation == self.identityGeneration && [uid isEqualToString:[self.userInfoService obtainUserID]];
     }
     if (ownsBuyer) {
-      buyer(current ? purchaseResult : [QONPurchaseResult errorWithError:[self identityCancellationError]]);
+      deliver = ^{ buyer(current ? purchaseResult : [QONPurchaseResult errorWithError:[self identityCancellationError]]); };
     } else if (!buyer && current && !purchaseResult.error) {
-      [self.deferredPurchasesListener deferredPurchaseCompleted:purchaseResult];
+      deliver = ^{ [self.deferredPurchasesListener deferredPurchaseCompleted:purchaseResult]; };
     }
+    if (deliver) {
+      [self beginIdentityBoundDelivery];
+    }
+  }
+  if (deliver) {
+    [self completeIdentityBoundDelivery:deliver];
   }
 }
 
@@ -2642,10 +2710,14 @@ identityGeneration:(NSUInteger)generation
                                        error:(NSError *)error generation:(NSUInteger)generation {
   for (QNRestoreCompletionHandler completion in completions) {
     QNRestoreCompletionHandler deliver = ^(NSDictionary *result, NSError *restoreError) {
+      BOOL current;
       @synchronized (self) {
-        BOOL current = generation == self.identityGeneration;
-        completion(current ? result : @{}, current ? restoreError : [self identityCancellationError]);
+        current = generation == self.identityGeneration;
+        [self beginIdentityBoundDelivery];
       }
+      [self completeIdentityBoundDelivery:^{
+        completion(current ? result : @{}, current ? restoreError : [self identityCancellationError]);
+      }];
     };
     run_block_on_main(deliver, entitlements, error);
   }
@@ -3163,10 +3235,14 @@ identityGeneration:(NSUInteger)generation
                         error:(NSError *)error {
   for (QONUserInfoCompletionHandler completion in completions) {
     dispatch_block_t deliver = ^{
+      BOOL current;
       @synchronized (self) {
-        BOOL current = generation == self.identityGeneration;
-        completion(current ? user : nil, current ? error : [self identityCancellationError]);
+        current = generation == self.identityGeneration;
+        [self beginIdentityBoundDelivery];
       }
+      [self completeIdentityBoundDelivery:^{
+        completion(current ? user : nil, current ? error : [self identityCancellationError]);
+      }];
     };
     run_block_on_main(deliver);
   }
