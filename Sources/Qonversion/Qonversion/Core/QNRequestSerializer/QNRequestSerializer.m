@@ -7,6 +7,10 @@
 #import "QONExperimentGroup.h"
 #import "QONStoreKit2PurchaseModel.h"
 #import "QONPurchaseOptions.h"
+#import <errno.h>
+#import <limits.h>
+#import <math.h>
+#import <stdlib.h>
 
 @interface QNRequestSerializer ()
 
@@ -15,6 +19,48 @@
 @end
 
 NS_ASSUME_NONNULL_BEGIN
+
+static NSString * _Nullable QNValidatedIntroductoryPrice(NSString * _Nullable price) {
+  if (![price isKindOfClass:NSString.class] || price.length == 0 || [price hasPrefix:@"-"]) {
+    return nil;
+  }
+  NSMutableString *normalizedPrice = [NSMutableString stringWithCapacity:price.length];
+  for (NSUInteger index = 0; index < price.length; index++) {
+    unichar character = [price characterAtIndex:index];
+    if (character >= 0x0660 && character <= 0x0669) {
+      character = (unichar)('0' + character - 0x0660);
+    } else if (character == ',' || character == 0x066B) {
+      character = '.';
+    } else if (character > 0x7F) {
+      return nil;
+    }
+    [normalizedPrice appendFormat:@"%C", character];
+  }
+  NSScanner *scanner = [NSScanner scannerWithString:normalizedPrice];
+  scanner.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+  scanner.charactersToBeSkipped = nil;
+  double amount;
+  if (![scanner scanDouble:&amount] || !scanner.isAtEnd || !isfinite(amount)) {
+    return nil;
+  }
+  return normalizedPrice;
+}
+
+static BOOL QNIntroductoryIntegerInRange(NSString * _Nullable field, long long minimum, long long maximum) {
+  if (![field isKindOfClass:NSString.class]) {
+    return NO;
+  }
+  const char *start = field.UTF8String;
+  if (!start || !(*start == '+' || *start == '-' || (*start >= '0' && *start <= '9'))) {
+    return NO;
+  }
+  char *end;
+  errno = 0;
+  long long value = strtoll(start, &end, 10);
+  return errno != ERANGE && end != start &&
+    (NSUInteger)(end - start) == [field lengthOfBytesUsingEncoding:NSUTF8StringEncoding] &&
+    value >= minimum && value <= maximum;
+}
 
 @implementation QNRequestSerializer
 
@@ -136,15 +182,23 @@ NS_ASSUME_NONNULL_BEGIN
   purchaseDict[@"period_unit"] = purchaseModel.subscriptionPeriodUnit;
   purchaseDict[@"period_number_of_units"] = purchaseModel.subscriptionPeriodNumberOfUnits;
     
-  NSMutableDictionary *introOffer = [[NSMutableDictionary alloc] init];
-  
-  introOffer[@"value"] = purchaseModel.price;
-  introOffer[@"number_of_periods"] = purchaseModel.introductoryNumberOfPeriods;
-  introOffer[@"period_number_of_units"] = purchaseModel.introductoryPeriodNumberOfUnits;
-  introOffer[@"period_unit"] = purchaseModel.introductoryPeriodUnit;
-  introOffer[@"payment_mode"] = purchaseModel.introductoryPaymentMode;
-  
-  result[@"introductory_offer"] = introOffer.count > 0 ? introOffer : nil;
+  NSString *introductoryPrice = QNValidatedIntroductoryPrice(purchaseModel.introductoryPrice);
+  NSString *introductoryNumberOfPeriods = purchaseModel.introductoryNumberOfPeriods;
+  NSString *introductoryPeriodNumberOfUnits = purchaseModel.introductoryPeriodNumberOfUnits;
+  NSString *introductoryPeriodUnit = purchaseModel.introductoryPeriodUnit;
+  NSString *introductoryPaymentMode = purchaseModel.introductoryPaymentMode;
+  if (introductoryPrice && QNIntroductoryIntegerInRange(introductoryNumberOfPeriods, 1, LLONG_MAX) &&
+      QNIntroductoryIntegerInRange(introductoryPeriodNumberOfUnits, 1, LLONG_MAX) &&
+      QNIntroductoryIntegerInRange(introductoryPeriodUnit, 0, 3) &&
+      QNIntroductoryIntegerInRange(introductoryPaymentMode, 0, 2)) {
+    result[@"introductory_offer"] = @{
+      @"value": introductoryPrice,
+      @"number_of_periods": introductoryNumberOfPeriods,
+      @"period_number_of_units": introductoryPeriodNumberOfUnits,
+      @"period_unit": introductoryPeriodUnit,
+      @"payment_mode": introductoryPaymentMode
+    };
+  }
   
   NSMutableDictionary *promoOffer = [[NSMutableDictionary alloc] init];
   promoOffer[@"id"] = purchaseModel.promoOfferId;
