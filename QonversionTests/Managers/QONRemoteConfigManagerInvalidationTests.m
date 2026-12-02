@@ -673,7 +673,11 @@
 }
 
 - (void)testIdentityFailureCompletesListsWaitingForAStableUser {
-  OCMStub([self.mockProductCenterManager isUserStable]).andReturn(NO);
+  __block BOOL stable = NO;
+  OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
+    [invocation setReturnValue:&stable];
+  });
+  OCMStub(([self.mockUserPropertiesManager forceSendProperties:[OCMArg invokeBlock]]));
   OCMReject([self.mockService loadRemoteConfigList:OCMOCK_ANY]);
   NSError *identityError = [NSError errorWithDomain:@"test-identity" code:45 userInfo:nil];
   XCTestExpectation *completed = [self expectationWithDescription:@"Waiting list gets identity error"];
@@ -683,6 +687,7 @@
     [completed fulfill];
   }];
   [self.manager userChangingRequestFailedWithError:identityError];
+  stable = YES;
   [self.manager handlePendingRequests];
   [self waitForExpectationsWithTimeout:1 handler:nil];
   OCMVerifyAll(self.mockService);

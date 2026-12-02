@@ -69,6 +69,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, assign) BOOL nativeRestoreFinished;
 @property (nonatomic, assign) BOOL transactionProcessingTimedOut;
 @property (nonatomic, assign) BOOL historicalSyncStarted;
+@property (nonatomic, assign) BOOL includesTransactionsFromAnotherOwner;
 @property (nonatomic, strong) NSMutableSet<NSString *> *ownersNeedingAccessAfterSync;
 @end
 
@@ -802,10 +803,16 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   
   @synchronized (self) {
     NSArray *storeProducts = [self.storeKitService getLoadedProducts];
+    NSString *storeID = product.storeID;
+    BOOL shouldRetryMissingProduct = !self.productsLoading && storeID.length > 0 &&
+      [self.attemptedStoreProductIDs containsObject:storeID] && ![self.storeKitService productAt:storeID];
+    if (shouldRetryMissingProduct) {
+      [self.attemptedStoreProductIDs removeObject:storeID];
+    }
     
     if (self.launchError) {
       [self handleLaunchErrorForProduct:product options:options completion:completion];
-    } else if (!self.productsLoading && storeProducts.count == 0) {
+    } else if (shouldRetryMissingProduct || (!self.productsLoading && storeProducts.count == 0)) {
       [self handleNoProductsForProduct:product options:options completion:completion];
     } else {
       [self handleDirectPurchaseForProduct:product options:options completion:completion];
@@ -1861,6 +1868,10 @@ identityGeneration:(NSUInteger)generation
           return previous == transaction || (transactionID.length > 0 && [transactionID isEqualToString:previous.transactionIdentifier]);
         }];
         if ([self.restoredTransactionContexts objectForKey:transaction] == context && index == NSNotFound) {
+          NSString *owner = [self recordedOwnerForRestoredTransaction:transaction];
+          if (owner.length > 0 && ![owner isEqualToString:context.uid]) {
+            context.includesTransactionsFromAnotherOwner = YES;
+          }
           [context.transactionsAwaitingProducts addObject:transaction];
           [restored addObject:transaction];
         }
@@ -2095,6 +2106,27 @@ identityGeneration:(NSUInteger)generation
   return (error.code >= kInternalServerErrorFirstCode && error.code <= kInternalServerErrorLastCode) || [QNUtils isConnectionError:error];
 }
 
+- (NSString *)recordedPurchaseOwnerForTransactionID:(NSString *)transactionID {
+  if (transactionID.length == 0) {
+    return nil;
+  }
+  id owner = self.transactionOwnerUIDs[transactionID];
+  if ([owner isKindOfClass:NSString.class] && [owner length] > 0) {
+    return owner;
+  }
+  return [self.apiClient storedPurchaseOwnerForTransactionId:transactionID];
+}
+
+- (NSString *)recordedOwnerForRestoredTransaction:(SKPaymentTransaction *)transaction {
+  NSString *transactionID = transaction.transactionIdentifier;
+  NSString *owner = [self recordedPurchaseOwnerForTransactionID:transactionID];
+  if (owner) {
+    return owner;
+  }
+  NSString *originalID = transaction.originalTransaction.transactionIdentifier;
+  return [originalID isEqualToString:transactionID] ? nil : [self recordedPurchaseOwnerForTransactionID:originalID];
+}
+
 - (void)syncRestoredTransaction:(SKPaymentTransaction *)transaction product:(SKProduct *)product {
   QNStoreKitRestoreContext *context;
   BOOL tracksNativeRestore;
@@ -2107,9 +2139,10 @@ identityGeneration:(NSUInteger)generation
       context.generation = self.identityGeneration;
       context.uid = [self.userInfoService obtainUserID];
     }
-    id savedOwner = transactionID ? self.transactionOwnerUIDs[transactionID] : nil;
-    savedOwner = savedOwner ?: (transactionID ? [self.apiClient storedPurchaseOwnerForTransactionId:transactionID] : nil);
-    uid = [savedOwner isKindOfClass:NSString.class] ? savedOwner : context.uid;
+    uid = [self recordedOwnerForRestoredTransaction:transaction] ?: context.uid;
+    if (![uid isEqualToString:context.uid]) {
+      context.includesTransactionsFromAnotherOwner = YES;
+    }
     tracksNativeRestore = context == self.historicalRestoreContext && !context.historicalSyncStarted;
     if (tracksNativeRestore) {
       [context.transactionsAwaitingProducts removeObject:transaction];
@@ -2213,13 +2246,17 @@ identityGeneration:(NSUInteger)generation
     context.nativeRestoreFinished = YES;
     if (context.transactionsAwaitingProducts.count > 0 || context.pendingTransactionRequests > 0) {
       __weak QNProductCenterManager *weakSelf = self;
-      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kRestoredTransactionProcessingTimeout * NSEC_PER_SEC)),
-                     dispatch_get_main_queue(), ^{
+      [self scheduleHistoricalRestoreDeadline:^{
         [weakSelf continueHistoricalRestoreAfterTransactionTimeout:context];
-      });
+      }];
     }
     [self startHistoricalRestoreIfReady:context];
   }
+}
+
+- (void)scheduleHistoricalRestoreDeadline:(dispatch_block_t)deadline {
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kRestoredTransactionProcessingTimeout * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), deadline);
 }
 
 - (void)continueHistoricalRestoreAfterTransactionTimeout:(QNStoreKitRestoreContext *)context {
@@ -2265,16 +2302,22 @@ identityGeneration:(NSUInteger)generation
       error = [self identityCancellationError];
     }
     BOOL cancelled = [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled;
-    if (error && !cancelled && [self shouldCalculateEntitlementsForError:error]) {
+    if (error && !cancelled && [self shouldCalculateEntitlementsForError:error] &&
+        !context.includesTransactionsFromAnotherOwner && [context.uid isEqualToString:[self.userInfoService obtainUserID]]) {
       NSMutableArray<SKProduct *> *products = [NSMutableArray new];
       for (SKPaymentTransaction *transaction in transactions) {
+        NSString *owner = [self recordedOwnerForRestoredTransaction:transaction];
+        if (owner.length > 0 && ![owner isEqualToString:context.uid]) {
+          context.includesTransactionsFromAnotherOwner = YES;
+          break;
+        }
         NSString *storeID = transaction.payment.productIdentifier;
         SKProduct *product = storeID.length > 0 ? [self.storeKitService productAt:storeID] : nil;
         if (product) {
           [products addObject:product];
         }
       }
-      if ([self canCalculateRestoredEntitlements:transactions products:products]) {
+      if (!context.includesTransactionsFromAnotherOwner && [self canCalculateRestoredEntitlements:transactions products:products]) {
         entitlements = [self calculateEntitlementsForRestoredTransactions:transactions products:products];
         error = nil;
       }
@@ -2734,7 +2777,8 @@ identityGeneration:(NSUInteger)generation
   NSString *qonversionId = [self.userInfoService obtainUserID];
   NSString *identityId = [self.userInfoService obtainCustomIdentityUserID];
 
-  QONUser *actualUser = [[QONUser alloc] initWithID:qonversionId originalAppVersion:self.user.originalAppVersion identityId:identityId ];
+  NSString *originalAppVersion = [qonversionId isEqualToString:self.user.qonversionId] ? self.user.originalAppVersion : nil;
+  QONUser *actualUser = [[QONUser alloc] initWithID:qonversionId originalAppVersion:originalAppVersion identityId:identityId];
   
   self.user = actualUser;
 }

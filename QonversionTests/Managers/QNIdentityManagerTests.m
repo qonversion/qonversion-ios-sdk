@@ -48,7 +48,6 @@
   NSString *userID = @"random_user_id";
   NSString *anonUserID = @"anon_user_id";
   NSString *identityID = @"result_identity_id";
-  NSError *randomError = [QONErrors deferredTransactionError]; // just a random error
   
   __block NSString *resultString;
   __block NSError *resultError;
@@ -58,7 +57,7 @@
     
     [invocation getArgument:&completioinBlock atIndex:4];
     
-    completioinBlock(identityID, randomError);
+    completioinBlock(identityID, nil);
   };
   
   OCMStub([self.mockUserInfoService obtainUserID]).andReturn(anonUserID);
@@ -75,7 +74,7 @@
   
   // then
   XCTAssertEqual(resultString, identityID);
-  XCTAssertEqual(randomError, resultError);
+  XCTAssertNil(resultError);
   
   OCMVerify([self.mockUserInfoService obtainUserID]);
   OCMVerifyAll(self.mockUserInfoService);

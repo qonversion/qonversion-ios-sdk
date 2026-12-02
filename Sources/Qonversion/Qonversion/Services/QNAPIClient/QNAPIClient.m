@@ -22,6 +22,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 @property (nonatomic, strong) QNErrorsMapper *errorsMapper;
 @property (nonatomic, strong) QONRateLimiter *rateLimiter;
 @property (nonatomic, strong) NSCountedSet<NSString *> *purchaseRequestsInFlight;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QNAPIClientDictCompletionHandler> *> *purchaseReplayWaiters;
 @property (nonatomic, copy) NSArray<NSString *> *retriableRequests;
 @property (nonatomic, copy) NSArray<NSNumber *> *criticalErrorCodes;
 @property (nonatomic, strong) NSError *criticalError;
@@ -39,6 +40,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     _errorsMapper = [QNErrorsMapper new];
     _rateLimiter = [[QONRateLimiter alloc] initWithMaxRequestsPerSecond:kMaxSimilarRequestsPerSecond];
     _purchaseRequestsInFlight = [NSCountedSet new];
+    _purchaseReplayWaiters = [NSMutableDictionary new];
     
     _apiKey = @"";
     _userID = @"";
@@ -151,8 +153,8 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     owner = [self storedPurchaseOwnerForTransactionId:transactionID] ?: userID;
     NSDictionary *resultData = [self enrichParameters:body userID:owner];
     request = [self.requestBuilder makePurchaseRequestWith:resultData requestTrigger:requestTrigger];
-    if (transactionID.length > 0) {
-      [self.purchaseRequestsInFlight addObject:transactionID];
+    if (![self beginLivePurchaseForTransactionID:transactionID owner:owner completion:completion]) {
+      return [request copy];
     }
     [self storeRequestForRetry:request transactionId:transactionID];
   }
@@ -168,9 +170,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       return;
     }
     [self processDictRequest:request completion:^(NSDictionary *response, NSError *error) {
-      id data = [response isKindOfClass:NSDictionary.class] ? response[@"data"] : nil;
-      BOOL accepted = !error && [data isKindOfClass:NSDictionary.class] &&
-        [response[@"success"] isEqual:@YES] && [owner isEqual:data[@"uid"]];
+      BOOL accepted = !error && [self purchaseResponse:response acknowledgesOwner:owner];
       if (accepted || (error && ![QNUtils shouldPurchaseRequestBeRetried:error])) {
         [self removeStoredPurchaseRequest:request transactionId:transactionID];
       }
@@ -216,10 +216,8 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 
   NSURLRequest *request = [self.requestBuilder makePurchaseRequestWith:resultData requestTrigger:requestTrigger];
   NSString *transactionID = [self purchaseTransactionIDFromRequest:request];
-  if (transactionID) {
-    @synchronized (self) {
-      [self.purchaseRequestsInFlight addObject:transactionID];
-    }
+  if (![self beginLivePurchaseForTransactionID:transactionID owner:userID completion:completion]) {
+    return [request copy];
   }
 
   [self.rateLimiter validateRateLimit:QONRateLimitedRequestTypePurchase
@@ -382,30 +380,63 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
   [self processStorePurchasesRequests];
 }
 
-- (void)processStorePurchasesRequests {
-  NSArray<NSString *> *transactionIDs = [self storedPurchasesRequests].allKeys;
-  for (NSString *transactionID in transactionIDs) {
-    NSURLRequest *request;
-    @synchronized (self) {
-      if ([self.purchaseRequestsInFlight containsObject:transactionID]) {
-        continue;
-      }
-      request = [self storedPurchasesRequests][transactionID];
-      if (![request isKindOfClass:NSURLRequest.class]) {
-        continue;
-      }
-      [self.purchaseRequestsInFlight addObject:transactionID];
-    }
+- (BOOL)purchaseResponse:(id)response acknowledgesOwner:(NSString *)owner {
+  id data = [response isKindOfClass:NSDictionary.class] ? response[@"data"] : nil;
+  return [data isKindOfClass:NSDictionary.class] && [response[@"success"] isEqual:@YES] && [owner isEqual:data[@"uid"]];
+}
 
+- (BOOL)beginLivePurchaseForTransactionID:(NSString *)transactionID owner:(NSString *)owner
+                               completion:(QNAPIClientDictCompletionHandler)completion {
+  if (transactionID.length == 0) {
+    return YES;
+  }
+  @synchronized (self) {
+    NSMutableArray<QNAPIClientDictCompletionHandler> *waiters = self.purchaseReplayWaiters[transactionID];
+    if (waiters) {
+      [waiters addObject:[^(NSDictionary *response, NSError *error) {
+        if (!error && ![self purchaseResponse:response acknowledgesOwner:owner]) {
+          error = [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
+          response = nil;
+        }
+        completion(response, error);
+      } copy]];
+      return NO;
+    }
+    [self.purchaseRequestsInFlight addObject:transactionID];
+    return YES;
+  }
+}
+
+- (void)processStorePurchasesRequests {
+  NSMutableDictionary<NSString *, NSURLRequest *> *requestsToReplay = [NSMutableDictionary new];
+  @synchronized (self) {
+    NSDictionary *storedRequests = [self storedPurchasesRequests];
+    for (NSString *transactionID in storedRequests) {
+      NSURLRequest *request = storedRequests[transactionID];
+      if ([request isKindOfClass:NSURLRequest.class] && !self.purchaseReplayWaiters[transactionID] &&
+          ![self.purchaseRequestsInFlight containsObject:transactionID]) {
+        requestsToReplay[transactionID] = request;
+        self.purchaseReplayWaiters[transactionID] = [NSMutableArray new];
+      }
+    }
+  }
+  for (NSString *transactionID in requestsToReplay) {
+    NSURLRequest *request = requestsToReplay[transactionID];
     NSString *owner = [self purchaseOwnerFromRequest:request];
     [self dataTaskWithRequest:request completion:^(id response, NSError *error) {
-      id data = [response isKindOfClass:NSDictionary.class] ? response[@"data"] : nil;
-      BOOL accepted = !owner || ([data isKindOfClass:NSDictionary.class] &&
-        [response[@"success"] isEqual:@YES] && [owner isEqual:data[@"uid"]]);
+      BOOL accepted = !owner || [self purchaseResponse:response acknowledgesOwner:owner];
       if ((error && ![QNUtils shouldPurchaseRequestBeRetried:error]) || (!error && accepted)) {
         [self removeStoredPurchaseRequest:request transactionId:transactionID];
       }
-      [self finishPurchaseRequestForTransactionID:transactionID];
+      NSArray<QNAPIClientDictCompletionHandler> *waiters;
+      @synchronized (self) {
+        waiters = self.purchaseReplayWaiters[transactionID];
+        [self.purchaseReplayWaiters removeObjectForKey:transactionID];
+      }
+      NSDictionary *result = [response isKindOfClass:NSDictionary.class] ? response : nil;
+      for (QNAPIClientDictCompletionHandler waiter in waiters) {
+        waiter(result, error);
+      }
     }];
   }
 }
@@ -740,11 +771,30 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 }
 
 - (void)removeStoredRequestForTransactionId:(NSString *)transactionId {
+  if (transactionId.length == 0) {
+    return;
+  }
   @synchronized (self) {
     NSMutableDictionary *storedRequests = [[self storedPurchasesRequests] mutableCopy];
-    if (transactionId.length > 0) {
-      storedRequests[transactionId] = nil;
+    NSString *owner = [self purchaseOwnerFromRequest:storedRequests[transactionId]] ?:
+      [self storedPurchaseOwnerForTransactionId:transactionId];
+    NSData *legacyData = [self.localStorage loadObjectForKey:kStoredRequestsKey];
+    id legacyRequests = legacyData.length > 0 ? [QNKeyedArchiver unarchiveObjectWithData:legacyData] : nil;
+    if (owner && [legacyRequests isKindOfClass:NSArray.class]) {
+      NSMutableArray *remaining = [NSMutableArray new];
+      for (id request in legacyRequests) {
+        if (![request isKindOfClass:NSURLRequest.class] ||
+            ![[self purchaseTransactionIDFromRequest:request] isEqualToString:transactionId] ||
+            ![[self purchaseOwnerFromRequest:request] isEqualToString:owner]) {
+          [remaining addObject:request];
+        }
+      }
+      if (remaining.count != [legacyRequests count]) {
+        NSData *data = remaining.count > 0 ? [QNKeyedArchiver archivedDataWithObject:[remaining copy]] : nil;
+        [self.localStorage storeObject:data forKey:kStoredRequestsKey];
+      }
     }
+    [storedRequests removeObjectForKey:transactionId];
     [self storePurchaseRequests:storedRequests];
   }
 }
