@@ -17,6 +17,7 @@
 #import "QONRemoteConfigManager.h"
 #import "QONRemoteConfigLoadingState.h"
 #import "QONRemoteConfig.h"
+#import "QONRemoteConfigService.h"
 #import "QNMapper.h"
 #import "QNStoreKitService.h"
 #import "QONEntitlement.h"
@@ -693,12 +694,16 @@
   QONRemoteConfigManager *remoteConfig = [QONRemoteConfigManager new];
   remoteConfig.productCenterManager = _manager;
   _manager.remoteConfigManager = remoteConfig;
+  id targetingService = OCMClassMock([QONRemoteConfigService class]);
+  remoteConfig.remoteConfigService = targetingService;
+  OCMReject([targetingService attachUserToExperiment:@"experiment" groupId:@"group" completion:OCMOCK_ANY]);
   QONRemoteConfig *cached = [QONRemoteConfig new];
   QONRemoteConfigLoadingState *state = [QONRemoteConfigLoadingState new];
   state.loadedConfig = cached;
   NSMutableDictionary *states = [remoteConfig valueForKey:@"loadingStates"];
   states[@"paywall"] = state;
   XCTestExpectation *changed = [self expectationWithDescription:@"The queued identity change is applied"];
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"The previous account's attach is cancelled"];
   dispatch_semaphore_t workerReturned = dispatch_semaphore_create(0);
   [remoteConfig obtainRemoteConfigWithContextKey:@"paywall" completion:^(QONRemoteConfig *config, NSError *error) {
     XCTAssertEqual(config, cached);
@@ -708,6 +713,11 @@
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
       [remoteConfig invalidateRemoteConfigsCache];
       [self.manager logout];
+      [remoteConfig attachUserToExperiment:@"experiment" groupId:@"group" completion:^(BOOL success, NSError *error) {
+        XCTAssertFalse(success);
+        XCTAssertEqual(error.code, NSURLErrorCancelled);
+        [cancelled fulfill];
+      }];
       dispatch_semaphore_signal(workerReturned);
       dispatch_async(dispatch_get_main_queue(), ^{
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -722,6 +732,8 @@
     XCTAssertEqual(state.loadedConfig, cached);
   }];
   [self waitForExpectationsWithTimeout:2 handler:nil];
+  OCMVerifyAll(targetingService);
+  [targetingService stopMocking];
   _manager.remoteConfigManager = _mockRemoteConfigManager;
 }
 

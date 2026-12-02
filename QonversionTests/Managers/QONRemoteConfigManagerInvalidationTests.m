@@ -868,6 +868,36 @@
   [self assertCacheHitReissuesAfterInvalidationForList:NO duringPropertyFlush:YES];
 }
 
+- (void)testSuccessfulAttachClearsEvaluationsLoadedWhileTheMutationWasInFlight {
+  [self stubUserStableAndImmediatePropertiesFlush];
+  __block QONRemoteConfigurationAttachCompletionHandler attachReply;
+  OCMStub([self.mockService attachUserToRemoteConfiguration:@"config" completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QONRemoteConfigurationAttachCompletionHandler reply;
+    [invocation getArgument:&reply atIndex:3];
+    attachReply = [reply copy];
+  });
+  QONRemoteConfig *beforeAttach = OCMClassMock([QONRemoteConfig class]);
+  OCMStub(([self.mockService loadRemoteConfig:@"paywall"
+     completion:[OCMArg invokeBlockWithArgs:beforeAttach, [NSNull null], nil]]));
+  XCTestExpectation *attached = [self expectationWithDescription:@"Attach invalidates intervening evaluations before completion"];
+  [self.manager attachUserToRemoteConfiguration:@"config" completion:^(BOOL success, NSError *error) {
+    XCTAssertTrue(success);
+    XCTAssertNil(error);
+    XCTAssertNil(self.manager.loadingStates[@"paywall"].loadedConfig);
+    [attached fulfill];
+  }];
+  [self.manager obtainRemoteConfigWithContextKey:@"paywall" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertEqual(config, beforeAttach);
+    XCTAssertNil(error);
+  }];
+  XCTAssertEqual(self.manager.loadingStates[@"paywall"].loadedConfig, beforeAttach);
+  XCTAssertNotNil(attachReply);
+  if (attachReply) {
+    attachReply(YES, nil);
+  }
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+}
+
 - (void)testInvalidatedListCacheHitReissuesAfterFlushingProperties {
   [self assertCacheHitReissuesAfterInvalidationForList:YES duringPropertyFlush:YES];
 }

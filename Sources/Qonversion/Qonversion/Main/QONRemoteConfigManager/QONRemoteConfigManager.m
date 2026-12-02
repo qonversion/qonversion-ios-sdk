@@ -618,38 +618,70 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 }
 
 - (void)attachUserToExperiment:(NSString *)experimentId groupId:(NSString *)groupId completion:(QONExperimentAttachCompletionHandler)completion {
-  [self performTargetingMutation:^{
-    [self.remoteConfigService attachUserToExperiment:experimentId groupId:groupId completion:completion];
-  }];
+  [self performTargetingMutation:^(QONExperimentAttachCompletionHandler reply) {
+    [self.remoteConfigService attachUserToExperiment:experimentId groupId:groupId completion:reply];
+  } completion:completion];
 }
 
 - (void)detachUserFromExperiment:(NSString *)experimentId completion:(QONExperimentAttachCompletionHandler)completion {
-  [self performTargetingMutation:^{
-    [self.remoteConfigService detachUserFromExperiment:experimentId completion:completion];
-  }];
+  [self performTargetingMutation:^(QONExperimentAttachCompletionHandler reply) {
+    [self.remoteConfigService detachUserFromExperiment:experimentId completion:reply];
+  } completion:completion];
 }
 
 - (void)attachUserToRemoteConfiguration:(NSString *)remoteConfigurationId completion:(QONRemoteConfigurationAttachCompletionHandler)completion {
-  [self performTargetingMutation:^{
-    [self.remoteConfigService attachUserToRemoteConfiguration:remoteConfigurationId completion:completion];
-  }];
+  [self performTargetingMutation:^(QONExperimentAttachCompletionHandler reply) {
+    [self.remoteConfigService attachUserToRemoteConfiguration:remoteConfigurationId completion:reply];
+  } completion:completion];
 }
 
 - (void)detachUserFromRemoteConfiguration:(NSString *)remoteConfigurationId completion:(QONRemoteConfigurationAttachCompletionHandler)completion {
-  [self performTargetingMutation:^{
-    [self.remoteConfigService detachUserFromRemoteConfiguration:remoteConfigurationId completion:completion];
-  }];
+  [self performTargetingMutation:^(QONExperimentAttachCompletionHandler reply) {
+    [self.remoteConfigService detachUserFromRemoteConfiguration:remoteConfigurationId completion:reply];
+  } completion:completion];
 }
 
-- (void)performTargetingMutation:(dispatch_block_t)mutation {
+- (void)performTargetingMutation:(void (^)(QONExperimentAttachCompletionHandler))mutation
+                     completion:(QONExperimentAttachCompletionHandler)completion {
+  NSUInteger generation;
   QNProductCenterManager *productCenter = self.productCenterManager;
   @synchronized (productCenter) {
-    if ([productCenter deferTargetingMutationDuringDelivery:^{ [self performTargetingMutation:mutation]; }]) {
+    generation = productCenter.identityGeneration;
+  }
+  [self performTargetingMutation:mutation generation:generation completion:completion];
+}
+
+- (void)performTargetingMutation:(void (^)(QONExperimentAttachCompletionHandler))mutation
+                     generation:(NSUInteger)generation completion:(QONExperimentAttachCompletionHandler)completion {
+  QNProductCenterManager *productCenter = self.productCenterManager;
+  @synchronized (productCenter) {
+    if (generation != productCenter.identityGeneration) {
+      dispatch_async(dispatch_get_main_queue(), ^{ run_block(completion, NO, [self targetingCancellationError]); });
+      return;
+    }
+    if ([productCenter deferTargetingMutationDuringDelivery:^{
+      [self performTargetingMutation:mutation generation:generation completion:completion];
+    }]) {
       return;
     }
     [self invalidateLoadedConfigs];
+    // The transport snapshots its UID before the identity lock is released.
+    mutation(^(BOOL success, NSError *error) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        BOOL current;
+        @synchronized (productCenter) {
+          current = generation == productCenter.identityGeneration;
+          if (current && success) {
+            [self invalidateLoadedConfigs];
+          }
+          [productCenter beginIdentityBoundDelivery];
+        }
+        [self completeClaimedDelivery:^{
+          run_block(completion, current && success, current ? error : [self targetingCancellationError]);
+        } productCenter:productCenter];
+      });
+    });
   }
-  mutation();
 }
 
 // An attach/detach is addressed by experiment/configuration id, and the SDK

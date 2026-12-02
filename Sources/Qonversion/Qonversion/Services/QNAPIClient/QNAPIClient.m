@@ -589,60 +589,64 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 }
 
 - (void)attachUserToExperiment:(NSString *)experimentId groupId:(NSString *)groupId completion:(QNAPIClientEmptyCompletionHandler)completion {
+  NSString *userID = self.userID;
   [self.rateLimiter validateRateLimit:QONRateLimitedRequestTypeAttachUserToExperiment
-                                 hash:[[NSString stringWithFormat:@"%@%@%@", self.userID, experimentId, groupId] hash]
+                                 hash:[[NSString stringWithFormat:@"%@%@%@", userID, experimentId, groupId] hash]
                            completion:^(NSError *rateLimitError) {
     if (rateLimitError != nil) {
       completion(rateLimitError);
       return;
     }
 
-    NSURLRequest *request = [self.requestBuilder makeAttachUserToExperimentRequest:experimentId groupId:groupId userID:self.userID];
+    NSURLRequest *request = [self.requestBuilder makeAttachUserToExperimentRequest:experimentId groupId:groupId userID:userID];
 
     [self processRequestWithoutResponse:request completion:completion];
   }];
 }
 
 - (void)detachUserFromExperiment:(NSString *)experimentId completion:(QNAPIClientEmptyCompletionHandler)completion {
+  NSString *userID = self.userID;
   [self.rateLimiter validateRateLimit:QONRateLimitedRequestTypeDetachUserFromExperiment
-                                 hash:[[NSString stringWithFormat:@"%@%@", self.userID, experimentId] hash]
+                                 hash:[[NSString stringWithFormat:@"%@%@", userID, experimentId] hash]
                            completion:^(NSError *rateLimitError) {
     if (rateLimitError != nil) {
       completion(rateLimitError);
       return;
     }
 
-    NSURLRequest *request = [self.requestBuilder makeDetachUserFromExperimentRequest:experimentId userID:self.userID];
+    NSURLRequest *request = [self.requestBuilder makeDetachUserFromExperimentRequest:experimentId userID:userID];
 
     [self processRequestWithoutResponse:request completion:completion];
   }];
 }
 
 - (void)attachUserToRemoteConfiguration:(NSString *)remoteConfigurationId completion:(QNAPIClientEmptyCompletionHandler)completion {
+  NSString *userID = self.userID;
   [self.rateLimiter validateRateLimit:QONRateLimitedRequestTypeAttachUserToRemoteConfiguration
-                                 hash:[[NSString stringWithFormat:@"%@%@", self.userID, remoteConfigurationId] hash]
+                                 hash:[[NSString stringWithFormat:@"%@%@", userID, remoteConfigurationId] hash]
                            completion:^(NSError *rateLimitError) {
     if (rateLimitError != nil) {
       completion(rateLimitError);
       return;
     }
 
-    NSURLRequest *request = [self.requestBuilder makeAttachUserToRemoteConfigurationRequest:remoteConfigurationId userID:self.userID];
+    NSURLRequest *request = [self.requestBuilder makeAttachUserToRemoteConfigurationRequest:remoteConfigurationId userID:userID];
 
     [self processRequestWithoutResponse:request completion:completion];
   }];
 }
 
 - (void)detachUserFromRemoteConfiguration:(NSString *)remoteConfigurationId completion:(QNAPIClientEmptyCompletionHandler)completion {
+  NSString *userID = self.userID;
   [self.rateLimiter validateRateLimit:QONRateLimitedRequestTypeDetachUserFromRemoteConfiguration
-                                 hash:[[NSString stringWithFormat:@"%@%@", self.userID, remoteConfigurationId] hash]
+                                 hash:[[NSString stringWithFormat:@"%@%@", userID, remoteConfigurationId] hash]
                            completion:^(NSError *rateLimitError) {
     if (rateLimitError != nil) {
       completion(rateLimitError);
       return;
     }
 
-    NSURLRequest *request = [self.requestBuilder makeDetachUserFromRemoteConfigurationRequest:remoteConfigurationId userID:self.userID];
+    NSURLRequest *request = [self.requestBuilder makeDetachUserFromRemoteConfigurationRequest:remoteConfigurationId userID:userID];
 
     [self processRequestWithoutResponse:request completion:completion];
   }];
