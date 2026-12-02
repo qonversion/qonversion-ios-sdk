@@ -110,14 +110,18 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
 }
 
 - (void)testLegacyMigrationRecoversAUsableReceiptForTheFirstOwner {
-  [self assertLegacyMigrationPreservesTheReceiptWithFirstReceipt:nil];
+  [self assertLegacyMigrationPreservesTheReceiptWithFirstReceipt:nil terminalFallback:NO];
 }
 
 - (void)testLegacyMigrationRetriesWithADistinctReceiptOfTheFirstOwner {
-  [self assertLegacyMigrationPreservesTheReceiptWithFirstReceipt:@"stale-receipt"];
+  [self assertLegacyMigrationPreservesTheReceiptWithFirstReceipt:@"stale-receipt" terminalFallback:NO];
 }
 
-- (void)assertLegacyMigrationPreservesTheReceiptWithFirstReceipt:(NSString *)firstReceipt {
+- (void)testTerminalFallbackDoesNotClearAPrimaryReceiptThatFailedTemporarily {
+  [self assertLegacyMigrationPreservesTheReceiptWithFirstReceipt:@"initial-receipt" terminalFallback:YES];
+}
+
+- (void)assertLegacyMigrationPreservesTheReceiptWithFirstReceipt:(NSString *)firstReceipt terminalFallback:(BOOL)terminalFallback {
   NSURL *url = [NSURL URLWithString:@"https://example.test/v1/user/purchase"];
   NSDictionary *purchase = @{@"transaction_id": @"transaction"};
   NSMutableURLRequest *empty = [NSMutableURLRequest requestWithURL:url];
@@ -176,12 +180,32 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
     XCTAssertEqual(fallbacks.count, 2u);
     XCTAssertEqualObjects(fallbacks.firstObject.HTTPBody, usable.HTTPBody);
     XCTAssertEqualObjects(fallbacks.lastObject.HTTPBody, newer.HTTPBody);
-    NSError *unconfirmed = [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
+    NSError *unconfirmed = terminalFallback ? [NSError errorWithDomain:QonversionErrorDomain code:500 userInfo:nil] :
+      [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
     if (replies.count > 0) {
       replies[0](nil, unconfirmed);
     }
     XCTAssertEqual(sent.count, 2u);
     XCTAssertEqualObjects(sent.lastObject.HTTPBody, newer.HTTPBody);
+    if (terminalFallback) {
+      if (replies.count > 1) {
+        replies[1](nil, [NSError errorWithDomain:QonversionErrorDomain code:403 userInfo:nil]);
+      }
+      XCTAssertEqual(sent.count, 2u);
+      NSURLRequest *pending = [QNKeyedArchiver unarchiveObjectWithData:keyed][@"transaction"];
+      NSArray *otherPending = [QNKeyedArchiver unarchiveObjectWithData:legacy];
+      NSMutableArray *retainedBodies = [NSMutableArray new];
+      for (NSURLRequest *retained in otherPending) {
+        [retainedBodies addObject:retained.HTTPBody];
+      }
+      if (pending.HTTPBody) {
+        [retainedBodies addObject:pending.HTTPBody];
+      }
+      XCTAssertTrue([retainedBodies containsObject:empty.HTTPBody]);
+      XCTAssertFalse([retainedBodies containsObject:newer.HTTPBody]);
+      [transport stopMocking];
+      return;
+    }
     if (replies.count > 1) {
       replies[1](nil, unconfirmed);
     }

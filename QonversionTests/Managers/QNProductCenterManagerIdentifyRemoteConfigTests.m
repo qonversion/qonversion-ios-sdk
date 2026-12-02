@@ -3495,18 +3495,23 @@
 }
 
 - (void)testAcceptedPurchaseWithoutPermissionsKeepsAccessAndRequestsARefresh {
-  [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:NO ownerReturns:NO];
+  [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:NO ownerReturns:NO checksEntitlements:NO];
 }
 
 - (void)testAcceptedPurchaseCanBeRedeliveredAfterAccessVerificationFails {
-  [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:YES ownerReturns:NO];
+  [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:YES ownerReturns:NO checksEntitlements:NO];
 }
 
 - (void)testRedeliveredPurchaseCanFinishAfterItsOwnerReturnsInANewIdentityGeneration {
-  [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:YES ownerReturns:YES];
+  [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:YES ownerReturns:YES checksEntitlements:NO];
 }
 
-- (void)assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:(BOOL)refreshFails ownerReturns:(BOOL)ownerReturns {
+- (void)testAcceptedPurchaseFinishesWhenALaterAccessCheckSucceedsWithoutRedelivery {
+  [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:YES ownerReturns:NO checksEntitlements:YES];
+}
+
+- (void)assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:(BOOL)refreshFails
+                                                               ownerReturns:(BOOL)ownerReturns checksEntitlements:(BOOL)checksEntitlements {
   _manager.launchingFinished = YES;
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];
@@ -3581,7 +3586,14 @@
       XCTAssertGreaterThan([[_manager valueForKey:@"identityGeneration"] unsignedIntegerValue], originalGeneration);
     }
     accessReply = nil;
-    [_manager handlePurchasedTransaction:transaction forProduct:product];
+    if (checksEntitlements) {
+      [_manager checkEntitlements:^(NSDictionary *entitlements, NSError *error) {
+        XCTAssertNil(error);
+        XCTAssertTrue([entitlements[@"new-access"] isActive]);
+      }];
+    } else {
+      [_manager handlePurchasedTransaction:transaction forProduct:product];
+    }
     [self waitForIdentityCallbacks];
     [self waitForIdentityCallbacks];
     XCTAssertNotNil(accessReply);
@@ -3590,6 +3602,9 @@
     }
     [self waitForIdentityCallbacks];
     OCMVerify(times(1), [store finishTransaction:transaction]);
+    OCMVerify(times(1), [_mockClient purchaseRequestWith:product transaction:transaction receipt:@"synthetic-receipt"
+                                      purchaseOptions:nil userID:@"installation_uid" requestTrigger:QONRequestTriggerPurchase
+                                           completion:OCMOCK_ANY]);
     XCTAssertTrue(_manager.launchResult.entitlements[@"new-access"].isActive);
     XCTAssertEqual(callbacks, 1u);
     [store stopMocking];

@@ -13,6 +13,7 @@ NSString * const kSdkLogsBaseURL = @"https://sdk-logs.qonversion.io/";
 
 NSString * const kInitEndpoint = @"v1/user/init";
 NSString * const kPurchaseEndpoint = @"v1/user/purchase";
+NSString * const kPurchaseRetryRetainedErrorKey = @"QONPurchaseRetryRetained";
 NSString * const kPostPromoOfferDetailsEndpoint = @"v3/users/%@/offers/%@/signatures";
 NSString * const kProductsEndpoint = @"v1/products/get";
 NSString * const kPropertiesEndpoint = @"v3/users/%@/properties";
