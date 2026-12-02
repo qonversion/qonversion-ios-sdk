@@ -446,6 +446,45 @@
   XCTAssertNil(self.manager.loadingStates[@"ctx"].loadedConfig);
 }
 
+- (void)testFailedReissueAfterAnAcceptedAttachReturnsTheError {
+  [self stubUserStableAndImmediatePropertiesFlush];
+  __block QONRemoteConfigCompletionHandler serviceCompletion;
+  __block NSUInteger sends = 0;
+  OCMStub([self.mockService loadRemoteConfig:@"ctx" completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QONRemoteConfigCompletionHandler completion;
+    [invocation getArgument:&completion atIndex:3];
+    serviceCompletion = [completion copy];
+    sends++;
+  });
+  OCMStub(([self.mockService attachUserToRemoteConfiguration:@"config"
+    completion:[OCMArg invokeBlockWithArgs:@YES, [NSNull null], nil]]));
+  NSError *offline = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil];
+  XCTestExpectation *completed = [[XCTestExpectation alloc] initWithDescription:@"The replacement load returns its error"];
+  [self.manager obtainRemoteConfigWithContextKey:@"ctx" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertNil(config);
+    XCTAssertEqualObjects(error, offline);
+    [completed fulfill];
+  }];
+  XCTestExpectation *attached = [[XCTestExpectation alloc] initWithDescription:@"The attach was accepted"];
+  [self.manager attachUserToRemoteConfiguration:@"config" completion:^(BOOL success, NSError *error) {
+    XCTAssertTrue(success);
+    XCTAssertNil(error);
+    [attached fulfill];
+  }];
+  XCTAssertEqual([XCTWaiter waitForExpectations:@[attached] timeout:1], XCTWaiterResultCompleted);
+  QONRemoteConfigCompletionHandler initial = serviceCompletion;
+  XCTAssertNotNil(initial);
+  if (initial) {
+    initial([QONRemoteConfig new], nil);
+  }
+  XCTAssertEqual(sends, 2u);
+  if (sends == 2) {
+    serviceCompletion(nil, offline);
+  }
+  XCTAssertEqual([XCTWaiter waitForExpectations:@[completed] timeout:1], XCTWaiterResultCompleted);
+  XCTAssertNil(self.manager.loadingStates[@"ctx"].loadedConfig);
+}
+
 - (void)testLateJoinerDuringRetryReceivesBaseline {
   // given - a load is in flight
   [self stubUserStableAndImmediatePropertiesFlush];
@@ -1319,7 +1358,7 @@
   XCTAssertNil(self.manager.loadingStates[@"ctx"]);
 }
 
-- (void)testAttachInvalidationPreventsInFlightListLoadFromReCachingStaleConfigs {
+- (void)testAcceptedAttachCancelsAnInFlightListWithPreMutationEvaluations {
   // given - the user is stable and a list load is in flight (attach does NOT
   // replace the states map, so the generation guard is the only barrier here)
   OCMStub([self.mockProductCenterManager isUserStable]).andReturn(YES);
@@ -1338,17 +1377,26 @@
     serviceCompletion = [completion copy];
   });
 
-  __block QONRemoteConfigList *deliveredList = nil;
+  XCTestExpectation *cancelled = [[XCTestExpectation alloc] initWithDescription:@"List evaluation is superseded"];
   [self.manager obtainRemoteConfigListWithContextKeys:@[@"ctx"]
                                includeEmptyContextKey:NO
                                            completion:^(QONRemoteConfigList * _Nullable remoteConfigList, NSError * _Nullable error) {
-    deliveredList = remoteConfigList;
+    XCTAssertNil(remoteConfigList);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [cancelled fulfill];
   }];
   XCTAssertNotNil(serviceCompletion, @"the list load must reach the service");
 
   // when - the attach invalidates mid-flight, then the pre-attach list lands
-  [self.manager attachUserToRemoteConfiguration:@"config_id"
-                                     completion:^(BOOL success, NSError * _Nullable error) {}];
+  OCMStub(([self.mockService attachUserToRemoteConfiguration:@"config_id"
+    completion:[OCMArg invokeBlockWithArgs:@YES, [NSNull null], nil]]));
+  XCTestExpectation *attached = [[XCTestExpectation alloc] initWithDescription:@"Attach completed"];
+  [self.manager attachUserToRemoteConfiguration:@"config_id" completion:^(BOOL success, NSError *error) {
+    XCTAssertTrue(success);
+    XCTAssertNil(error);
+    [attached fulfill];
+  }];
+  XCTAssertEqual([XCTWaiter waitForExpectations:@[attached] timeout:1], XCTWaiterResultCompleted);
 
   // Typed receivers: with plain id the compiler cannot disambiguate the many
   // -source selectors in scope and fails the build.
@@ -1359,8 +1407,7 @@
   QONRemoteConfigList *staleList = [[QONRemoteConfigList alloc] initWithRemoteConfigs:@[staleConfig]];
   serviceCompletion(staleList, nil);
 
-  // then - the list is delivered but nothing from it is cached
-  XCTAssertEqual(deliveredList, staleList);
+  XCTAssertEqual([XCTWaiter waitForExpectations:@[cancelled] timeout:1], XCTWaiterResultCompleted);
   XCTAssertNil(self.manager.loadingStates[@"ctx"].loadedConfig);
 }
 

@@ -64,6 +64,26 @@ static const NSTimeInterval kProductLookupRetryDelay = 1;
   }
 }
 
+- (BOOL)hasUnfinishedPaidTransactionForProduct:(NSString *)productID {
+  for (SKPaymentTransaction *transaction in [SKPaymentQueue defaultQueue].transactions) {
+    if (transaction.transactionState == SKPaymentTransactionStatePurchased &&
+        [productID isEqualToString:transaction.payment.productIdentifier]) {
+      return YES;
+    }
+  }
+  return NO;
+}
+
+- (SKPaymentTransaction *)unfinishedPaidTransactionWithID:(NSString *)transactionID {
+  for (SKPaymentTransaction *transaction in [SKPaymentQueue defaultQueue].transactions) {
+    if (transaction.transactionState == SKPaymentTransactionStatePurchased &&
+        [transactionID isEqualToString:transaction.transactionIdentifier]) {
+      return transaction;
+    }
+  }
+  return nil;
+}
+
 - (void)purchaseProduct:(SKProduct *)product options:(QONPurchaseOptions * _Nullable)options identityId:(NSString *)identityId {
   SKMutablePayment *payment = [SKMutablePayment paymentWithProduct:product];
   

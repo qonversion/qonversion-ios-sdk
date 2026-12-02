@@ -37,6 +37,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 // in-flight response evaluated before the invalidating event must not be
 // re-cached as fresh. Completions are still delivered either way.
 @property (atomic, assign) NSUInteger cacheGeneration;
+@property (atomic, assign) NSUInteger targetingMutationGeneration;
 
 @end
 
@@ -342,6 +343,12 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     return;
   }
 
+  [self fetchRemoteConfigWithContextKey:contextKey loadingState:loadingState generation:generationAtStart completion:completion];
+}
+
+- (void)fetchRemoteConfigWithContextKey:(NSString *)contextKey loadingState:(QONRemoteConfigLoadingState *)loadingState
+                            generation:(NSUInteger)generationAtStart completion:(QONRemoteConfigCompletionHandler)completion {
+  __weak QONRemoteConfigManager *weakSelf = self;
   [self.userPropertiesManager forceSendProperties:^{
     if ([weakSelf.productCenterManager isTargetingIdentityChanging] || [weakSelf loadingStateForContextKey:contextKey] != loadingState) {
       [weakSelf fireRemoteConfig:nil contextKey:contextKey loadingState:loadingState error:[weakSelf targetingCancellationError]
@@ -380,25 +387,45 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 }
 
 - (void)fireRemoteConfig:(QONRemoteConfig *)remoteConfig contextKey:(NSString *)contextKey loadingState:(QONRemoteConfigLoadingState *)loadingState error:(NSError *)error generation:(NSUInteger)generation isFallback:(BOOL)isFallback completion:(QONRemoteConfigCompletionHandler)completion {
+  if (!NSThread.isMainThread) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [self fireRemoteConfig:remoteConfig contextKey:contextKey loadingState:loadingState error:error
+                   generation:generation isFallback:isFallback completion:completion];
+    });
+    return;
+  }
   NSArray<QONRemoteConfigCompletionHandler> *waiters;
   QONRemoteConfig *baseline;
   BOOL current;
+  BOOL supersededTargeting;
   BOOL reissue = NO;
-  @synchronized (self) {
-    current = [self loadingStateForContextKey:contextKey] == loadingState;
-    waiters = [loadingState.completions copy];
-    [loadingState.completions removeAllObjects];
-    baseline = loadingState.retryBaseline;
-    loadingState.retryBaseline = nil;
-    loadingState.isInProgress = NO;
-    if (current && !error && !isFallback) {
-      NSUInteger currentGeneration = self.cacheGeneration;
-      if (generation == currentGeneration) {
-        loadingState.loadedConfig = remoteConfig;
-      } else if (loadingState.reissuedForGeneration != currentGeneration) {
-        loadingState.reissuedForGeneration = currentGeneration;
-        loadingState.retryBaseline = remoteConfig;
-        reissue = YES;
+  BOOL reservedRetry = NO;
+  NSUInteger retryGeneration = 0;
+  QNProductCenterManager *productCenter = self.productCenterManager;
+  @synchronized (productCenter) {
+    @synchronized (self) {
+      current = [self loadingStateForContextKey:contextKey] == loadingState;
+      supersededTargeting = generation < self.targetingMutationGeneration;
+      waiters = [loadingState.completions copy];
+      [loadingState.completions removeAllObjects];
+      baseline = supersededTargeting ? nil : loadingState.retryBaseline;
+      loadingState.retryBaseline = nil;
+      loadingState.isInProgress = NO;
+      if (current && !error && !isFallback) {
+        NSUInteger currentGeneration = self.cacheGeneration;
+        if (generation == currentGeneration) {
+          loadingState.loadedConfig = remoteConfig;
+        } else if (loadingState.reissuedForGeneration != currentGeneration) {
+          loadingState.reissuedForGeneration = currentGeneration;
+          loadingState.retryBaseline = supersededTargeting ? nil : remoteConfig;
+          reservedRetry = !loadingState.loadedConfig && [productCenter isUserStable];
+          if (reservedRetry) {
+            loadingState.isInProgress = YES;
+            [loadingState.completions addObjectsFromArray:waiters];
+            retryGeneration = currentGeneration;
+          }
+          reissue = YES;
+        }
       }
     }
   }
@@ -434,14 +461,22 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     return;
   }
 
+  if (reservedRetry) {
+    [self fetchRemoteConfigWithContextKey:contextKey loadingState:loadingState generation:retryGeneration completion:completion];
+    return;
+  }
   if (reissue) {
-    QONRemoteConfigCompletionHandler deliverToAll = ^(QONRemoteConfig * _Nullable freshConfig, NSError * _Nullable retryError) {
-      for (QONRemoteConfigCompletionHandler waiter in waiters) {
-        waiter(freshConfig, retryError);
-      }
+    [self obtainRemoteConfigWithContextKey:contextKey expectedState:loadingState
+                                completion:^(QONRemoteConfig *freshConfig, NSError *retryError) {
+      [self completeRemoteConfigWaiters:waiters remoteConfig:freshConfig error:retryError];
       completion(freshConfig, retryError);
-    };
-    [self obtainRemoteConfigWithContextKey:contextKey expectedState:loadingState completion:deliverToAll];
+    }];
+    return;
+  }
+  if (supersededTargeting) {
+    NSError *cancellation = [self targetingCancellationError];
+    [self completeRemoteConfigWaiters:waiters remoteConfig:nil error:cancellation];
+    completion(nil, cancellation);
     return;
   }
   [self completeRemoteConfigWaiters:waiters remoteConfig:remoteConfig error:nil];
@@ -588,12 +623,13 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     }
   }
 
-  QONRemoteConfigListCompletionHandler completion = [self remoteConfigListCompletionWrapper:callback contextKeys:request.contextKeys includeEmptyContextKey:request.includeEmptyContextKey states:requestStates];
   [self.userPropertiesManager forceSendProperties:^{
     if ([weakSelf.productCenterManager isTargetingIdentityChanging] || ![weakSelf usesLoadingStates:requestStates]) {
       callback(nil, [weakSelf targetingCancellationError]);
       return;
     }
+    QONRemoteConfigListCompletionHandler completion = [weakSelf remoteConfigListCompletionWrapper:callback contextKeys:request.contextKeys
+                                                                               includeEmptyContextKey:request.includeEmptyContextKey states:requestStates];
     if (request.contextKeys) {
       [weakSelf.remoteConfigService loadRemoteConfigList:request.contextKeys includeEmptyContextKey:request.includeEmptyContextKey completion:completion];
     } else {
@@ -674,7 +710,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
           current = generation == productCenter.identityGeneration;
           BOOL sameUser = userID ? [userID isEqualToString:[productCenter currentTargetingUserID]] : current;
           if (success && sameUser) {
-            [self invalidateLoadedConfigs];
+            [self invalidateLoadedConfigsAfterTargetingMutation:YES];
           }
           [productCenter beginIdentityBoundDelivery];
         }
@@ -693,16 +729,28 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 // pending completions survive. The generation bump also stops in-flight loads
 // from re-caching a pre-attach response.
 - (void)invalidateLoadedConfigs {
+  [self invalidateLoadedConfigsAfterTargetingMutation:NO];
+}
+
+- (void)invalidateLoadedConfigsAfterTargetingMutation:(BOOL)targetingMutation {
   QNProductCenterManager *productCenter = self.productCenterManager;
   // Use the same lock as cached delivery. Always take it before the state lock.
   @synchronized (productCenter) {
-    if ([productCenter deferTargetingMutationDuringDelivery:^{ [self invalidateLoadedConfigs]; }]) {
+    if ([productCenter deferTargetingMutationDuringDelivery:^{
+      [self invalidateLoadedConfigsAfterTargetingMutation:targetingMutation];
+    }]) {
       return;
     }
     @synchronized (self) {
       self.cacheGeneration++;
+      if (targetingMutation) {
+        self.targetingMutationGeneration = self.cacheGeneration;
+      }
       for (QONRemoteConfigLoadingState *loadingState in self.loadingStates.allValues) {
         loadingState.loadedConfig = nil;
+        if (targetingMutation) {
+          loadingState.retryBaseline = nil;
+        }
       }
     }
   }
@@ -726,11 +774,15 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 
   __block __weak QONRemoteConfigManager *weakSelf = self;
   QONRemoteConfigListCompletionHandler deliver = ^(QONRemoteConfigList *configs, NSError *error) {
-    if ([weakSelf usesLoadingStates:localLoadingStates]) {
-      completion(configs, error);
-    } else {
-      completion(nil, [weakSelf targetingCancellationError]);
-    }
+    dispatch_block_t deliverOnMain = ^{
+      QONRemoteConfigManager *manager = weakSelf;
+      if ([manager usesLoadingStates:localLoadingStates] && generationAtStart >= manager.targetingMutationGeneration) {
+        completion(configs, error);
+      } else {
+        completion(nil, [manager targetingCancellationError]);
+      }
+    };
+    run_block_on_main(deliverOnMain);
   };
 
   return ^(QONRemoteConfigList * _Nullable remoteConfigList, NSError * _Nullable error) {
@@ -761,8 +813,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 
     @synchronized (weakSelf) {
       // Cache only when no invalidation happened while the list load was in
-      // flight — pre-attach evaluations must not be re-cached as fresh. The
-      // list is still delivered below either way.
+      // flight. The delivery check also rejects a superseded mutation result.
       if (remoteConfigList && weakSelf.loadingStates == localLoadingStates && generationAtStart == weakSelf.cacheGeneration) {
         for (QONRemoteConfig *remoteConfig in remoteConfigList.remoteConfigs) {
           NSString *contextKey = remoteConfig.source.contextKey ?: kEmptyContextKey;

@@ -732,6 +732,12 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
   for (QNAPIClientDictCompletionHandler waiter in waiters) {
     waiter(response, resultError);
   }
+  if (accepted && !completion && waiters.count == 0 && transactionID.length && owner.length) {
+    void (^acknowledged)(NSString *, NSString *) = self.storedPurchaseAcknowledged;
+    if (acknowledged) {
+      acknowledged(transactionID, owner);
+    }
+  }
 }
 
 - (NSURLRequest *)nextPurchaseReceiptAfterRequest:(NSURLRequest *)request transactionID:(NSString *)transactionID

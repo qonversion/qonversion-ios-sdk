@@ -23,6 +23,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL debug;
 @property (nonatomic, strong) id<QNLocalStorage> localStorage;
 @property (nonatomic, strong) QNRequestSerializer *requestSerializer;
+@property (atomic, copy, nullable) void (^storedPurchaseAcknowledged)(NSString *transactionID, NSString *owner);
 
 - (void)setSDKVersion:(NSString *)version;
 - (void)setBaseURL:(NSString *)url;
