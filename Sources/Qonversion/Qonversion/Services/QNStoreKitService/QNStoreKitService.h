@@ -22,8 +22,9 @@ typedef void(^QNStoreKitServiceReceiptFetchWithReceiptCompletionHandler)(NSStrin
 - (void)presentCodeRedemptionSheet;
 - (void)restore;
 - (nullable SKProduct *)productAt:(NSString *)productID;
-- (BOOL)hasUnfinishedPaidTransactionForProduct:(NSString *)productID;
-- (nullable SKPaymentTransaction *)unfinishedPaidTransactionWithID:(NSString *)transactionID;
+- (nullable SKPaymentTransaction *)unfinishedPaidTransactionForProduct:(NSString *)productID;
+- (nullable SKPaymentTransaction *)unfinishedTransactionWithID:(NSString *)transactionID;
+- (void)resumeUnfinishedTransaction:(SKPaymentTransaction *)transaction;
 - (void)finishTransaction:(SKPaymentTransaction *)transaction;
 - (NSArray<SKProduct *> *)getLoadedProducts;
 #pragma clang diagnostic pop

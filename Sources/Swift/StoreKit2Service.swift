@@ -38,8 +38,14 @@ public class StoreKit2Service: StoreKit2ServiceInterface {
   }
   
   func handleTransactions(_ transactions: [Transaction]) async throws {
-    let productIds: [String] = transactions.map { $0.productID }
-    try await handleTransactions(transactions, for: productIds)
+    let orderedTransactions = transactions.sorted {
+      if $0.purchaseDate == $1.purchaseDate {
+        return $0.id == $0.originalID && $1.id != $1.originalID
+      }
+      return $0.purchaseDate < $1.purchaseDate
+    }
+    let productIds = orderedTransactions.map { $0.productID }
+    try await handleTransactions(orderedTransactions, for: productIds)
   }
   
   // MARK: - Private

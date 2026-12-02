@@ -64,24 +64,35 @@ static const NSTimeInterval kProductLookupRetryDelay = 1;
   }
 }
 
-- (BOOL)hasUnfinishedPaidTransactionForProduct:(NSString *)productID {
+- (SKPaymentTransaction *)unfinishedPaidTransactionForProduct:(NSString *)productID {
   for (SKPaymentTransaction *transaction in [SKPaymentQueue defaultQueue].transactions) {
     if (transaction.transactionState == SKPaymentTransactionStatePurchased &&
         [productID isEqualToString:transaction.payment.productIdentifier]) {
-      return YES;
+      return transaction;
     }
   }
-  return NO;
+  return nil;
 }
 
-- (SKPaymentTransaction *)unfinishedPaidTransactionWithID:(NSString *)transactionID {
+- (SKPaymentTransaction *)unfinishedTransactionWithID:(NSString *)transactionID {
   for (SKPaymentTransaction *transaction in [SKPaymentQueue defaultQueue].transactions) {
-    if (transaction.transactionState == SKPaymentTransactionStatePurchased &&
+    if ((transaction.transactionState == SKPaymentTransactionStatePurchased ||
+         transaction.transactionState == SKPaymentTransactionStateRestored) &&
         [transactionID isEqualToString:transaction.transactionIdentifier]) {
       return transaction;
     }
   }
   return nil;
+}
+
+- (void)resumeUnfinishedTransaction:(SKPaymentTransaction *)transaction {
+  NSString *productID = transaction.payment.productIdentifier;
+  @synchronized (self) {
+    if (!self.productRequests[productID]) {
+      [self.retriedProductLookups removeObject:productID];
+    }
+  }
+  [self handleTransaction:transaction];
 }
 
 - (void)purchaseProduct:(SKProduct *)product options:(QONPurchaseOptions * _Nullable)options identityId:(NSString *)identityId {

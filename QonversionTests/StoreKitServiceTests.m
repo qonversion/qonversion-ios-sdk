@@ -4,6 +4,7 @@
 
 @interface QNStoreKitService (Testing)
 - (void)cacheProductAndProcessWaitingTransactions:(SKProduct *)product;
+- (SKProductsRequest *)registerProductLookup:(NSString *)productID;
 @end
 
 @interface QNStoreKitServiceTests : XCTestCase
@@ -81,6 +82,29 @@
 
 - (void)testPendingPurchaseRetriesProductLookupAfterFailure {
   [self assertTransactionMetadataRetryWithState:SKPaymentTransactionStatePurchased secondFailure:NO];
+}
+
+- (void)testExplicitResumeRestartsAnExhaustedProductLookup {
+  id queue = OCMClassMock([SKPaymentQueue class]);
+  OCMStub([queue defaultQueue]).andReturn(queue);
+  QNStoreKitService *service = [[QNStoreKitService alloc] initWithDelegate:nil];
+  id payment = OCMClassMock([SKPayment class]);
+  OCMStub([payment productIdentifier]).andReturn(@"example");
+  SKPaymentTransaction *transaction = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([transaction payment]).andReturn(payment);
+  OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  [service setValue:[@{@"example": @[transaction]} mutableCopy] forKey:@"processingTransactions"];
+  [[service valueForKey:@"retriedProductLookups"] addObject:@"example"];
+  id request = OCMClassMock([SKProductsRequest class]);
+  id lookup = OCMPartialMock(service);
+  OCMExpect([lookup registerProductLookup:@"example"]).andReturn(request);
+  OCMExpect([(SKProductsRequest *)request start]);
+  [service resumeUnfinishedTransaction:transaction];
+  XCTAssertFalse([[service valueForKey:@"retriedProductLookups"] containsObject:@"example"]);
+  OCMVerifyAll(lookup);
+  OCMVerifyAll(request);
+  [lookup stopMocking];
+  [queue stopMocking];
 }
 
 - (void)testRestoreRemainsPendingUntilTheMetadataRetryIsExhausted {
