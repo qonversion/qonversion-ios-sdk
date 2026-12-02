@@ -93,7 +93,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, strong) NSMutableDictionary<NSString *, QNStoreKitPurchaseScope *> *transactionPurchaseScopes;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *transactionOwnerUIDs;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *paymentOwnerUIDs;
-@property (nonatomic, strong) NSMapTable<QONPromotionalOffer *, QNStoreKitPurchaseScope *> *signedPromoScopes;
+@property (nonatomic, strong) NSMapTable<NSObject *, QNStoreKitPurchaseScope *> *signedPromoScopes;
 @property (nonatomic, strong) NSMutableSet<NSString *> *settlingPurchaseIDs;
 @property (nonatomic, strong) NSMutableArray<QNRestoreCompletionHandler> *restorePurchasesBlocks;
 @property (nonatomic, strong) NSMutableArray<QNRestoreCompletionHandler> *receiptRestoreBlocks;
