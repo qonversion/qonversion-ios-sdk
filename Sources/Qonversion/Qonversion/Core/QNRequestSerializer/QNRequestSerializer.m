@@ -21,7 +21,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 static NSString * _Nullable QNValidatedIntroductoryPrice(NSString * _Nullable price) {
-  if (![price isKindOfClass:NSString.class] || price.length == 0) {
+  if (![price isKindOfClass:NSString.class] || price.length == 0 || [price hasPrefix:@"-"]) {
     return nil;
   }
   NSMutableString *normalizedPrice = [NSMutableString stringWithCapacity:price.length];
@@ -40,7 +40,7 @@ static NSString * _Nullable QNValidatedIntroductoryPrice(NSString * _Nullable pr
   scanner.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
   scanner.charactersToBeSkipped = nil;
   double amount;
-  if (![scanner scanDouble:&amount] || !scanner.isAtEnd || !isfinite(amount) || amount < 0) {
+  if (![scanner scanDouble:&amount] || !scanner.isAtEnd || !isfinite(amount)) {
     return nil;
   }
   return normalizedPrice;
