@@ -138,6 +138,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, assign) NSUInteger publishedLaunchOutcomeSequence;
 @property (nonatomic, assign) NSUInteger publishedRestoreSequence;
 @property (nonatomic, assign) NSUInteger publishedAccessSequence;
+@property (nonatomic, assign) NSUInteger minimumIdentityAccessSequence;
 @property (nonatomic, assign) NSUInteger publishedPurchaseSequence;
 @property (nonatomic, assign) BOOL productsRetryInProgress;
 @property (nonatomic, copy) NSString *activeIdentityUserID;
@@ -532,8 +533,16 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           BOOL revalidatesCachedIdentity = [currentIdentityID isEqualToString:identityId] &&
             ![manager.userInfoService hasVerifiedIdentityOnSwitchedUser];
           BOOL changesExternalIdentity = ![currentIdentityID isEqualToString:identityId];
-          if (changesUID || changesExternalIdentity) {
+          BOOL changesAccessScope = changesUID || changesExternalIdentity;
+          BOOL verifiesIdentityAccess = changesAccessScope || revalidatesCachedIdentity;
+          if (verifiesIdentityAccess) {
             acceptedGeneration = [manager advanceIdentityGeneration];
+            manager.minimumIdentityAccessSequence = manager.launchSequence + 1;
+          }
+          if (changesAccessScope) {
+            [manager resetActualPermissionsCache];
+            manager.launchResult.entitlements = @{};
+            manager.launchResult.offerings = nil;
           }
           // Store both values under the same lock used by logout.
           [manager.userInfoService storeIdentity:result];
@@ -549,10 +558,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           } else {
             [manager.remoteConfigManager invalidateRemoteConfigsCache];
           }
-          if (changesUID) {
-            [manager resetActualPermissionsCache];
-          }
-          if (changesUID || changesExternalIdentity || revalidatesCachedIdentity || manager.needsEntitlementRefresh) {
+          if (verifiesIdentityAccess || manager.needsEntitlementRefresh) {
             manager.needsEntitlementRefresh = YES;
             [manager launchWithTrigger:QONRequestTriggerIdentify completion:^(QONLaunchResult *result, NSError *error) {
               QNProductCenterManager *currentManager = weakSelf;
@@ -669,6 +675,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 - (NSUInteger)advanceIdentityGeneration {
   self.productsRetryInProgress = NO;
   self.publishedAccessSequence = 0;
+  self.minimumIdentityAccessSequence = 0;
   self.publishedPurchaseSequence = 0;
   self.entitlementRefreshAfterSequence = 0;
   self.settlementAccessRefreshPending = NO;
@@ -2611,6 +2618,9 @@ identityGeneration:(NSUInteger)generation
 
 - (NSDictionary<NSString *, QONEntitlement *> * _Nullable)getActualEntitlementsForDefaultState:(BOOL)defaultState {
   @synchronized (self) {
+    if (self.publishedAccessSequence < self.minimumIdentityAccessSequence) {
+      return nil;
+    }
     if (self.entitlements) {
       return self.entitlements;
     }

@@ -2433,6 +2433,69 @@
   [store stopMocking];
 }
 
+- (void)testAcceptedPurchaseDuringFirstSameUidBindingDoesNotReturnAnonymousAccess {
+  [_manager setApiClient:_mockClient];
+  _manager.launchingFinished = YES;
+  [_manager setValue:@(QONLaunchModeSubscriptionManagement) forKey:@"launchMode"];
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  OCMStub(([_mockIdentityManager identify:@"login"
+                               completion:[OCMArg invokeBlockWithArgs:@"installation_uid", [NSNull null], nil]]));
+  _manager.launchResult = [QNMapper fillLaunchResult:@{
+    @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[@{@"id": @"anonymous", @"active": @YES}]
+  }];
+  _manager.launchResult.offerings = OCMClassMock([QONOfferings class]);
+  [_manager setValue:_manager.launchResult.entitlements forKey:@"entitlements"];
+  OCMExpect([_mockLocalStorage removeObjectForKey:kKeyQUserDefaultsPermissions]);
+  __block QNAPIClientDictCompletionHandler identifyReply;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerIdentify completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler reply;
+    [invocation getArgument:&reply atIndex:3];
+    identifyReply = [reply copy];
+  });
+  [_manager identify:@"login" completion:nil];
+  [self waitForIdentityCallbacks];
+  XCTAssertNotNil(identifyReply);
+  XCTAssertNil(_manager.launchResult.offerings);
+
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  SKPaymentTransaction *transaction = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  OCMStub([transaction transactionIdentifier]).andReturn(@"new-transaction");
+  SKProduct *product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"example");
+  NSDictionary *accepted = @{@"success": @YES, @"data": @{@"uid": @"installation_uid"}};
+  OCMExpect(([_mockClient purchaseRequestWith:product transaction:transaction receipt:@"synthetic-receipt" purchaseOptions:nil
+                         userID:@"installation_uid" requestTrigger:QONRequestTriggerPurchase
+                     completion:[OCMArg invokeBlockWithArgs:accepted, [NSNull null], nil]]));
+  OCMExpect([store finishTransaction:transaction]);
+  XCTestExpectation *purchased = [self expectationWithDescription:@"Accepted purchase completes without anonymous access"];
+  NSMutableDictionary *buyers = [_manager valueForKey:@"purchasingBlocks"];
+  buyers[@"example"] = [^(QONPurchaseResult *result) {
+    XCTAssertTrue(result.isSuccessful);
+    XCTAssertEqual(result.entitlements.count, 0u);
+    [purchased fulfill];
+  } copy];
+  [_manager handlePurchasedTransaction:transaction forProduct:product];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+
+  NSDictionary *fresh = @{@"success": @YES, @"data": @{
+    @"uid": @"installation_uid", @"timestamp": @3, @"permissions": @[@{@"id": @"linked", @"active": @YES}]
+  }};
+  OCMExpect(([_mockClient launchRequest:QONRequestTriggerActualizePermissions
+                          completion:[OCMArg invokeBlockWithArgs:fresh, [NSNull null], nil]]));
+  if (identifyReply) {
+    identifyReply(@{@"success": @YES, @"data": @{@"uid": @"installation_uid", @"timestamp": @2, @"permissions": @[]}}, nil);
+  }
+  [self waitForIdentityCallbacks];
+  XCTAssertTrue(_manager.launchResult.entitlements[@"linked"].isActive);
+  OCMVerifyAll(_mockClient);
+  OCMVerifyAll(_mockLocalStorage);
+  OCMVerifyAll(store);
+  [store stopMocking];
+}
+
 - (void)testAcceptedPurchaseWithoutPermissionsKeepsAccessAndRequestsARefresh {
   _manager.launchingFinished = YES;
   id store = OCMClassMock([QNStoreKitService class]);
