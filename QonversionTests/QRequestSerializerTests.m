@@ -79,7 +79,7 @@
 
 - (void)testStoreKit2OfferWithAnInvalidPriceOmitsTheOffer {
     QONStoreKit2PurchaseModel *model = [self storeKit2SubscriptionWithPaidIntro];
-    for (NSString *price in @[@"abc", @"2.99 USD", @"NaN", @"-0.01", @"1e999", @"１２.３"]) {
+    for (NSString *price in @[@"abc", @"2.99 USD", @"NaN", @"-0.01", @"1e999", @"１２.３", @"١٬٠٠٠"]) {
         model.introductoryPrice = price;
 
         NSDictionary *data = [self.serializer purchaseInfo:model receipt:nil];
@@ -107,6 +107,25 @@
     NSDictionary *data = [self.serializer purchaseInfo:model receipt:nil];
 
     XCTAssertNil(data[@"introductory_offer"]);
+}
+
+- (void)testStoreKit2OfferWithInvalidPeriodCountsOmitsTheOffer {
+    for (NSString *count in @[@"0", @"-1", @"1.5", @"9223372036854775808"]) {
+        QONStoreKit2PurchaseModel *model = [self storeKit2SubscriptionWithPaidIntro];
+        model.introductoryNumberOfPeriods = count;
+        XCTAssertNil([self.serializer purchaseInfo:model receipt:nil][@"introductory_offer"]);
+
+        model.introductoryNumberOfPeriods = @"1";
+        model.introductoryPeriodNumberOfUnits = count;
+        XCTAssertNil([self.serializer purchaseInfo:model receipt:nil][@"introductory_offer"]);
+    }
+}
+
+- (void)testStoreKit2OfferWithAnUnknownPaymentModeOmitsTheOffer {
+    QONStoreKit2PurchaseModel *model = [self storeKit2SubscriptionWithPaidIntro];
+    model.introductoryPaymentMode = @"3";
+
+    XCTAssertNil([self.serializer purchaseInfo:model receipt:nil][@"introductory_offer"]);
 }
 
 - (QONStoreKit2PurchaseModel *)storeKit2SubscriptionWithPaidIntro {

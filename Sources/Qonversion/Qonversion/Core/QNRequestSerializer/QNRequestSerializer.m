@@ -24,10 +24,23 @@ static NSString * _Nullable QNValidatedIntroductoryPrice(NSString * _Nullable pr
   if (![price isKindOfClass:NSString.class] || price.length == 0) {
     return nil;
   }
-  NSString *latinPrice = [price stringByApplyingTransform:NSStringTransformToLatin reverse:NO] ?: price;
-  NSString *normalizedPrice = [latinPrice stringByReplacingOccurrencesOfString:@"," withString:@"."];
-  if (![normalizedPrice canBeConvertedToEncoding:NSASCIIStringEncoding]) {
-    return nil;
+  NSString *normalizedPrice;
+  if ([price canBeConvertedToEncoding:NSASCIIStringEncoding]) {
+    normalizedPrice = [price stringByReplacingOccurrencesOfString:@"," withString:@"."];
+  } else {
+    // Match the server's Arabic-Indic digit and decimal-separator handling.
+    NSMutableString *decimalPrice = [NSMutableString stringWithCapacity:price.length];
+    for (NSUInteger index = 0; index < price.length; index++) {
+      unichar character = [price characterAtIndex:index];
+      if (character >= 0x0660 && character <= 0x0669) {
+        [decimalPrice appendFormat:@"%C", (unichar)('0' + character - 0x0660)];
+      } else if (character == 0x066B) {
+        [decimalPrice appendString:@"."];
+      } else {
+        return nil;
+      }
+    }
+    normalizedPrice = decimalPrice;
   }
   NSScanner *scanner = [NSScanner scannerWithString:normalizedPrice];
   scanner.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
