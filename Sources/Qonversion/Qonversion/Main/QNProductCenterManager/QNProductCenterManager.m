@@ -968,10 +968,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   
   if (product.storeID.length > 0) {
     if (@available(iOS 12.2, macOS 10.14.4, watchOS 6.2, visionOS 1.0, tvOS 12.2, *)) {
-      NSUUID *nonce = options.promoOffer.paymentDiscount.nonce;
-      QNStoreKitPurchaseScope *signingScope = nonce ? self.signedPromoScopes[nonce] : nil;
-      if (signingScope && (signingScope.generation != self.identityGeneration ||
-          ![signingScope.uid isEqualToString:[self.userInfoService obtainUserID]])) {
+      if (![self canUseSignedPromoNonce:options.promoOffer.paymentDiscount.nonce]) {
         [self handlePurchaseError:[self identityCancellationError] completion:completion];
         return;
       }
@@ -1004,6 +1001,11 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   scope.generation = self.identityGeneration;
   scope.uid = [self.userInfoService obtainUserID];
   return scope;
+}
+
+- (BOOL)canUseSignedPromoNonce:(NSUUID *)nonce {
+  QNStoreKitPurchaseScope *scope = nonce ? self.signedPromoScopes[nonce] : nil;
+  return !scope || (scope.generation == self.identityGeneration && [scope.uid isEqualToString:[self.userInfoService obtainUserID]]);
 }
 
 - (BOOL)hasCurrentPurchaseForStoreID:(NSString *)storeID {
@@ -2037,14 +2039,33 @@ identityGeneration:(NSUInteger)generation
 }
 
 - (void)handleTransactionsWithUnavailableProducts:(NSArray<SKPaymentTransaction *> *)transactions {
+  NSMutableArray<QONPurchaseResultCompletionHandler> *buyers = [NSMutableArray new];
   @synchronized (self) {
     QNStoreKitRestoreContext *context = self.historicalRestoreContext;
     for (SKPaymentTransaction *transaction in transactions) {
       if ([self.restoredTransactionContexts objectForKey:transaction] == context) {
         [context.transactionsAwaitingProducts removeObject:transaction];
       }
+      NSString *storeID = transaction.payment.productIdentifier;
+      if (transaction.transactionState != SKPaymentTransactionStatePurchased || storeID.length == 0) {
+        continue;
+      }
+      if (transaction.transactionIdentifier && [self.settlingPurchaseIDs containsObject:transaction.transactionIdentifier]) {
+        continue;
+      }
+      QNStoreKitPurchaseScope *scope = self.pendingPurchaseScopes[storeID];
+      QONPurchaseResultCompletionHandler buyer = self.purchasingBlocks[storeID];
+      if (buyer && scope && [self transaction:transaction matchesPendingScope:scope storeID:storeID]) {
+        // Keep the transaction and its owner available for settlement when StoreKit returns the product.
+        [buyers addObject:buyer];
+        [self.purchasingBlocks removeObjectForKey:storeID];
+      }
     }
     [self startHistoricalRestoreIfReady:context];
+  }
+  NSError *error = [QONErrors errorWithQONErrorCode:QONErrorCodeProductNotFound];
+  for (QONPurchaseResultCompletionHandler buyer in buyers) {
+    [self handlePurchaseError:error completion:buyer];
   }
 }
 
@@ -2650,7 +2671,7 @@ identityGeneration:(NSUInteger)generation
 }
 
 - (BOOL)paymentQueue:(SKPaymentQueue *)queue shouldAddStorePayment:(SKPayment *)payment forProduct:(SKProduct *)product {
-  __block __weak QNProductCenterManager *weakSelf = self;
+  __weak QNProductCenterManager *weakSelf = self;
   
   if ([self.promoPurchasesDelegate respondsToSelector:@selector(shouldPurchasePromoProductWithIdentifier:executionBlock:)]) {
     [self.promoPurchasesDelegate shouldPurchasePromoProductWithIdentifier:product.productIdentifier executionBlock:^(QONPurchaseCompletionHandler _Nonnull completion) {
@@ -2671,42 +2692,68 @@ identityGeneration:(NSUInteger)generation
         }
       };
       
-      QNProductCenterManager *manager = weakSelf;
-      BOOL alreadyPending;
-      @synchronized (manager) {
-        alreadyPending = [manager hasCurrentPurchaseForStoreID:product.productIdentifier];
-        if (!alreadyPending) {
-          SKMutablePayment *acceptedPayment = [payment mutableCopy];
-          NSString *storeID = product.productIdentifier;
-          QNStoreKitPurchaseScope *scope = [manager scopeForAppStorePayment:acceptedPayment product:product];
-          alreadyPending = ![manager storePaymentScope:scope storeID:storeID completion:resultCompletion
-                                          previousBuyer:manager.purchasingBlocks[storeID]];
-          if (!alreadyPending) {
-            [manager.storeKitService enqueuePayment:acceptedPayment forProduct:product queue:queue];
-          }
-        }
-      }
-      if (alreadyPending) {
-        resultCompletion([QONPurchaseResult pending]);
-      }
+      [weakSelf enqueueAppStorePayment:payment forProduct:product queue:queue completion:resultCompletion];
     }];
     
     return NO;
   }
   
-  SKMutablePayment *acceptedPayment = [payment mutableCopy];
+  [self enqueueAppStorePayment:payment forProduct:product queue:queue completion:nil];
+  return NO;
+}
+
+- (void)enqueueAppStorePayment:(SKPayment *)payment forProduct:(SKProduct *)product queue:(SKPaymentQueue *)queue
+                    completion:(nullable QONPurchaseResultCompletionHandler)completion {
+  __weak QNProductCenterManager *weakSelf = self;
   @synchronized (self) {
-    if (![self persistPaymentScope:[self scopeForAppStorePayment:acceptedPayment product:product]]) {
-      QONVERSION_LOG(@"StoreKit promotion skipped while its payment token is already pending");
-      return NO;
+    if ([self deferRequestUntilIdentifyCompletes:^(NSError *error) {
+      if (error) {
+        if (completion) {
+          [weakSelf handlePurchaseError:error completion:completion];
+        } else {
+          QONVERSION_LOG(@"StoreKit promotion skipped because identify failed with code %ld", (long)error.code);
+        }
+      } else {
+        [weakSelf enqueueAppStorePayment:payment forProduct:product queue:queue completion:completion];
+      }
+    }]) {
+      return;
+    }
+    if (self.identityInProgress) {
+      if (completion) {
+        [self handlePurchaseError:[self identityCancellationError] completion:completion];
+      }
+      return;
+    }
+    if (@available(iOS 12.2, macOS 10.14.4, watchOS 6.2, visionOS 1.0, tvOS 12.2, *)) {
+      if (![self canUseSignedPromoNonce:payment.paymentDiscount.nonce]) {
+        if (completion) {
+          [self handlePurchaseError:[self identityCancellationError] completion:completion];
+        }
+        return;
+      }
+    }
+    NSString *storeID = product.productIdentifier;
+    if (!completion || ![self hasCurrentPurchaseForStoreID:storeID]) {
+      SKMutablePayment *acceptedPayment = [payment mutableCopy];
+      QNStoreKitPurchaseScope *scope = [self scopeForAppStorePayment:acceptedPayment product:product];
+      BOOL saved = completion ? [self storePaymentScope:scope storeID:storeID completion:completion
+                                         previousBuyer:self.purchasingBlocks[storeID]] : [self persistPaymentScope:scope];
+      if (saved) {
+        if (self.storeKitService) {
+          [self.storeKitService enqueuePayment:acceptedPayment forProduct:product queue:queue];
+        } else {
+          [queue addPayment:[acceptedPayment copy]];
+        }
+        return;
+      }
     }
   }
-  if (self.storeKitService) {
-    [self.storeKitService enqueuePayment:acceptedPayment forProduct:product queue:queue];
+  if (completion) {
+    completion([QONPurchaseResult pending]);
   } else {
-    [queue addPayment:[acceptedPayment copy]];
+    QONVERSION_LOG(@"StoreKit promotion skipped while its payment token is already pending");
   }
-  return NO;
 }
 
 - (NSUInteger)latestAccessPublicationSequence {
