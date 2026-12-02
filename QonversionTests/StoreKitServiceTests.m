@@ -40,6 +40,7 @@
       [restored addObject:transaction];
     }
     OCMReject([finishObserver finishTransaction:transaction]);
+    OCMReject([queue finishTransaction:transaction]);
   }
   OCMExpect([delegate handleRestoredTransactions:restored]);
   for (SKPaymentTransaction *transaction in transactions) {

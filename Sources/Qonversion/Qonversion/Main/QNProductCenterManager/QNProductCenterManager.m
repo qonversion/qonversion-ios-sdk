@@ -42,6 +42,7 @@ static NSString *QNStoreKitPaymentOwnerKey(NSString *token, NSString *storeID) {
   return uuid && storeID.length > 0 ? [NSString stringWithFormat:@"%@:%@", uuid, storeID] : nil;
 }
 static const NSTimeInterval kRestoredTransactionProcessingTimeout = 30;
+static const NSTimeInterval kSignedPromoLifetime = 24 * 60 * 60;
 
 static BOOL QNLaunchPublishesAccess(QONRequestTrigger trigger) {
   return trigger == QONRequestTriggerInit || trigger == QONRequestTriggerIdentify ||
@@ -55,6 +56,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, assign) NSUInteger generation;
 @property (nonatomic, strong) QONPurchaseOptions *options;
 @property (nonatomic, copy) NSString *paymentToken;
+@property (nonatomic, strong) NSDate *signedOfferExpiresAt;
 @property (nonatomic, copy) NSArray<NSString *> *paymentOwnerKeys;
 @end
 
@@ -95,7 +97,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, strong) NSMutableDictionary<NSString *, QNStoreKitPurchaseScope *> *transactionPurchaseScopes;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *transactionOwnerUIDs;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *paymentOwners;
-@property (nonatomic, strong) NSMapTable<NSObject *, QNStoreKitPurchaseScope *> *signedPromoScopes;
+@property (nonatomic, strong) NSMutableDictionary<NSUUID *, QNStoreKitPurchaseScope *> *signedPromoScopes;
 @property (nonatomic, strong) NSMutableSet<NSString *> *settlingPurchaseIDs;
 @property (nonatomic, strong) NSMutableArray<QNRestoreCompletionHandler> *restorePurchasesBlocks;
 @property (nonatomic, strong) NSMutableArray<QNRestoreCompletionHandler> *receiptRestoreBlocks;
@@ -179,7 +181,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     id savedPayments = [_persistentStorage loadObjectForKey:kStoreKitPaymentOwners];
     _paymentOwners = [savedPayments isKindOfClass:NSDictionary.class] ? [savedPayments mutableCopy] : [NSMutableDictionary new];
     _settlingPurchaseIDs = [NSMutableSet new];
-    _signedPromoScopes = [NSMapTable weakToStrongObjectsMapTable];
+    _signedPromoScopes = [NSMutableDictionary new];
     _restorePurchasesBlocks = [NSMutableArray new];
     _restoredTransactionContexts = [NSMapTable weakToStrongObjectsMapTable];
     _receiptRestoreBlocks = [NSMutableArray new];
@@ -327,13 +329,23 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     BOOL obsolete;
     BOOL finished;
     BOOL validatedPartialAccess = NO;
+    QONLaunchResult *newerIdentifyResult;
     @synchronized (manager) {
       BOOL permissionsRefresh = QNLaunchPublishesAccess(requestTrigger);
       NSUInteger publishedSequence = permissionsRefresh ? manager.publishedAccessSequence : manager.publishedLaunchSequence;
       BOOL olderAccess = permissionsRefresh && sequence < manager.publishedAccessSequence;
       BOOL suppliesCatalog = requestTrigger == QONRequestTriggerInit && !error &&
         [manager canApplyCatalogData:data sequence:sequence];
-      obsolete = generation != manager.identityGeneration || (sequence < publishedSequence && !suppliesCatalog);
+      BOOL currentGeneration = generation == manager.identityGeneration;
+      obsolete = !currentGeneration || (sequence < publishedSequence && !suppliesCatalog);
+      if (requestTrigger == QONRequestTriggerIdentify && currentGeneration && olderAccess &&
+          [manager.launchResult.uid isEqualToString:[manager.userInfoService obtainUserID]]) {
+        newerIdentifyResult = manager.launchResult;
+        if (manager.publishedAccessSequence > manager.entitlementRefreshAfterSequence) {
+          manager.needsEntitlementRefresh = NO;
+          manager.settlementAccessRefreshPending = NO;
+        }
+      }
       if (!obsolete) {
         validatedPartialAccess = error && requestTrigger == QONRequestTriggerActualizePermissions &&
           [manager hasValidLaunchTimestamp:data[@"timestamp"]] && [manager hasCompletePermissions:data[@"permissions"]] &&
@@ -380,7 +392,8 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     if (obsolete) {
       if (requestTrigger == QONRequestTriggerIdentify) {
         if (generation == manager.identityGeneration) {
-          run_block_on_main(completion, [QONLaunchResult new], [manager identityCancellationError]);
+          run_block_on_main(completion, newerIdentifyResult ?: [QONLaunchResult new],
+                            newerIdentifyResult ? nil : [manager identityCancellationError]);
         }
       } else {
         if (requestTrigger != QONRequestTriggerProducts) {
@@ -892,7 +905,8 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   
   if (product.storeID.length > 0) {
     if (@available(iOS 12.2, macOS 10.14.4, watchOS 6.2, visionOS 1.0, tvOS 12.2, *)) {
-      QNStoreKitPurchaseScope *signingScope = options.promoOffer ? [self.signedPromoScopes objectForKey:options.promoOffer] : nil;
+      NSUUID *nonce = options.promoOffer.paymentDiscount.nonce;
+      QNStoreKitPurchaseScope *signingScope = nonce ? self.signedPromoScopes[nonce] : nil;
       if (signingScope && (signingScope.generation != self.identityGeneration ||
           ![signingScope.uid isEqualToString:[self.userInfoService obtainUserID]])) {
         [self handlePurchaseError:[self identityCancellationError] completion:completion];
@@ -937,10 +951,11 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   NSString *discountKey;
   if (@available(iOS 12.2, macOS 10.14.4, watchOS 6.2, visionOS 1.0, tvOS 12.2, *)) {
     if (options.promoOffer) {
-      QNStoreKitPurchaseScope *signingScope = [self.signedPromoScopes objectForKey:options.promoOffer];
+      NSUUID *nonce = options.promoOffer.paymentDiscount.nonce;
+      QNStoreKitPurchaseScope *signingScope = nonce ? self.signedPromoScopes[nonce] : nil;
       // A caller-signed offer must retain the application username used in its signature.
       scope.paymentToken = signingScope ? signingScope.paymentToken : [self.userInfoService obtainCustomIdentityUserID];
-      discountKey = QNStoreKitPaymentOwnerKey(options.promoOffer.paymentDiscount.nonce.UUIDString, storeID);
+      discountKey = QNStoreKitPaymentOwnerKey(nonce.UUIDString, storeID);
     }
   }
   scope.paymentOwnerKeys = [self paymentOwnerKeysForUsername:scope.paymentToken discountKey:discountKey storeID:storeID];
@@ -2410,10 +2425,21 @@ identityGeneration:(NSUInteger)generation
       }
       NSError *mappingError;
       QONPromotionalOffer *offer = [QNMapper mapPromoOffer:dict productDiscount:discount mappingError:&mappingError];
-      if (offer) {
-        QNProductCenterManager *manager = weakSelf;
-        @synchronized (manager) {
-          [manager.signedPromoScopes setObject:signingScope forKey:offer];
+      if (@available(iOS 12.2, macOS 10.14.4, watchOS 6.2, visionOS 1.0, tvOS 12.2, *)) {
+        NSUUID *nonce = offer.paymentDiscount.nonce;
+        if (nonce) {
+          NSTimeInterval signedAt = offer.paymentDiscount.timestamp.doubleValue / 1000;
+          signingScope.signedOfferExpiresAt = [NSDate dateWithTimeIntervalSince1970:signedAt + kSignedPromoLifetime];
+          QNProductCenterManager *manager = weakSelf;
+          @synchronized (manager) {
+            NSDate *now = [NSDate date];
+            for (NSUUID *cachedNonce in manager.signedPromoScopes.allKeys) {
+              if ([manager.signedPromoScopes[cachedNonce].signedOfferExpiresAt compare:now] != NSOrderedDescending) {
+                [manager.signedPromoScopes removeObjectForKey:cachedNonce];
+              }
+            }
+            manager.signedPromoScopes[nonce] = signingScope;
+          }
         }
       }
       run_block_on_main(completion, offer, mappingError);

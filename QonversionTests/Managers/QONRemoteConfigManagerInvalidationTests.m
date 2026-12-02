@@ -668,7 +668,6 @@
   stable = YES;
   bindOnNextCheck = YES;
   [self.manager handlePendingRequests];
-  [self.manager handlePendingRequests];
   [self waitForExpectationsWithTimeout:1 handler:nil];
   OCMVerifyAll(self.mockService);
 }
