@@ -405,9 +405,6 @@ static const NSTimeInterval kProductLookupRetryDelay = 1;
       retry = [self registerProductLookup:productIdentifier];
     }
   }
-  if (transactions.count && [self.delegate respondsToSelector:@selector(handleTransactionsWithUnavailableProducts:)]) {
-    [self.delegate handleTransactionsWithUnavailableProducts:transactions];
-  }
   if (retry) {
     __weak QNStoreKitService *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kProductLookupRetryDelay * NSEC_PER_SEC)),
@@ -419,6 +416,9 @@ static const NSTimeInterval kProductLookupRetryDelay = 1;
         }
       }
     });
+  } else if (transactions.count && [self.delegate respondsToSelector:@selector(handleTransactionsWithUnavailableProducts:)]) {
+    // Restore can wait for the pending metadata retry until its own deadline.
+    [self.delegate handleTransactionsWithUnavailableProducts:transactions];
   }
 }
 

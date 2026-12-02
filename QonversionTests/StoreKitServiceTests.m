@@ -80,6 +80,14 @@
 }
 
 - (void)testPendingPurchaseRetriesProductLookupAfterFailure {
+  [self assertTransactionMetadataRetryWithState:SKPaymentTransactionStatePurchased secondFailure:NO];
+}
+
+- (void)testRestoreRemainsPendingUntilTheMetadataRetryIsExhausted {
+  [self assertTransactionMetadataRetryWithState:SKPaymentTransactionStateRestored secondFailure:YES];
+}
+
+- (void)assertTransactionMetadataRetryWithState:(SKPaymentTransactionState)state secondFailure:(BOOL)secondFailure {
   id delegate = OCMProtocolMock(@protocol(QNStoreKitServiceDelegate));
   id queue = OCMClassMock([SKPaymentQueue class]);
   OCMStub([queue defaultQueue]).andReturn(queue);
@@ -90,14 +98,14 @@
   OCMStub([payment productIdentifier]).andReturn(@"example");
   id transaction = OCMClassMock([SKPaymentTransaction class]);
   OCMStub([transaction payment]).andReturn(payment);
-  OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  OCMStub([transaction transactionState]).andReturn(state);
   id failedRequest = OCMClassMock([SKProductsRequest class]);
   [service setValue:[@{@"example": @[transaction]} mutableCopy] forKey:@"processingTransactions"];
   [service setValue:[@{@"example": failedRequest} mutableCopy] forKey:@"productRequests"];
-  OCMExpect([delegate handleTransactionsWithUnavailableProducts:@[transaction]]);
   NSError *offline = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil];
 
   [(id<SKRequestDelegate>)service request:failedRequest didFailWithError:offline];
+  OCMVerify(never(), [delegate handleTransactionsWithUnavailableProducts:@[transaction]]);
   SKProductsRequest *retry = [service valueForKey:@"productRequests"][@"example"];
   XCTAssertNotNil(retry);
   XCTAssertNotEqual(retry, failedRequest);
@@ -114,6 +122,12 @@
   OCMVerifyAll(retryObserver);
   [retryObserver stopMocking];
 
+  if (secondFailure) {
+    OCMExpect([delegate handleTransactionsWithUnavailableProducts:@[transaction]]);
+    [(id<SKRequestDelegate>)service request:retry didFailWithError:offline];
+    XCTAssertEqual([[service valueForKey:@"productRequests"] count], 0u);
+    XCTAssertEqual([[service valueForKey:@"processingTransactions"] count], 1u);
+  }
   OCMExpect([delegate handlePurchasedTransaction:transaction forProduct:product]);
   [service cacheProductAndProcessWaitingTransactions:product];
 
