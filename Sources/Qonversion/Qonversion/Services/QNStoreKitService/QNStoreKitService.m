@@ -296,9 +296,17 @@ static const NSTimeInterval kProductLookupRetryDelay = 1;
     transactions = self.processingTransactions[productID];
     [self.productRequests removeObjectForKey:productID];
     [self.retriedProductLookups removeObject:productID];
-    [self.processingTransactions removeObjectForKey:productID];
   }
   for (SKPaymentTransaction *transaction in transactions) {
+    @synchronized (self) {
+      NSMutableArray<SKPaymentTransaction *> *waiting = [self.processingTransactions[productID] mutableCopy];
+      if (!waiting || [waiting indexOfObjectIdenticalTo:transaction] == NSNotFound) {
+        continue;
+      }
+      // A removal can still discard transactions whose delivery has not been claimed.
+      [waiting removeObjectIdenticalTo:transaction];
+      self.processingTransactions[productID] = waiting.count > 0 ? [waiting copy] : nil;
+    }
     [self handleTransaction:transaction];
   }
 }

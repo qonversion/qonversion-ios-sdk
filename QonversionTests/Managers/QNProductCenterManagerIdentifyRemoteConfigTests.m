@@ -42,6 +42,7 @@
 - (void)handleUserSwitchIfNeededWithResult:(QONLaunchResult *)result;
 - (void)handleRestoreCompletedTransactionsFinished;
 - (void)handleProducts:(NSArray<SKProduct *> *)products;
+- (void)handleProductsRequestFailed:(NSError *)error;
 - (void)handleRestoreCompletedTransactionsFailed:(NSError *)error;
 - (void)scheduleHistoricalRestoreDeadline:(dispatch_block_t)deadline;
 - (void)handleRestoredTransactions:(NSArray<SKPaymentTransaction *> *)transactions;
@@ -708,6 +709,14 @@
 }
 
 - (void)testProductsWaitForTheCurrentCatalogWhenStoreMetadataIsAlreadyLoading {
+  [self assertProductsWaitForTheCurrentCatalogWithOldLoadFailure:NO];
+}
+
+- (void)testOldStoreMetadataFailureDoesNotFailTheNewAccountsProducts {
+  [self assertProductsWaitForTheCurrentCatalogWithOldLoadFailure:YES];
+}
+
+- (void)assertProductsWaitForTheCurrentCatalogWithOldLoadFailure:(BOOL)oldLoadFails {
   _manager.launchingFinished = YES;
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];
@@ -722,6 +731,10 @@
   OCMExpect([store loadProducts:[NSSet setWithObject:@"old_sku"]]);
   [_manager products:^(NSDictionary *products, NSError *error) {}];
 
+  if (oldLoadFails) {
+    QONLaunchResult *switchResult = [QNMapper fillLaunchResult:@{@"uid": @"new_uid"}];
+    [_manager handleUserSwitchIfNeededWithResult:switchResult];
+  }
   _manager.launchResult.products = @{@"new": next};
   __block BOOL called = NO;
   [_manager products:^(NSDictionary<NSString *, QONProduct *> *products, NSError *error) {
@@ -730,13 +743,18 @@
     called = YES;
   }];
   OCMExpect([store loadProducts:[NSSet setWithObject:@"new_sku"]]);
-  [_manager handleProducts:@[]];
+  if (oldLoadFails) {
+    [_manager handleProductsRequestFailed:[NSError errorWithDomain:@"store-test" code:42 userInfo:nil]];
+  } else {
+    [_manager handleProducts:@[]];
+  }
   XCTAssertFalse(called);
 
   SKProduct *product = OCMClassMock([SKProduct class]);
   OCMStub([store productAt:@"new_sku"]).andReturn(product);
   [_manager handleProducts:@[product]];
   XCTAssertTrue(called);
+  [self waitForIdentityCallbacks];
   OCMVerifyAll(store);
   [store stopMocking];
 }
@@ -3289,7 +3307,11 @@
   legacyRequest.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
     @"q_uid": @"original_uid", @"purchase": @{@"transaction_id": @"storekit2-transaction"}
   } options:0 error:nil];
-  __block NSData *legacy = [QNKeyedArchiver archivedDataWithObject:@[legacyRequest]];
+  NSMutableURLRequest *conflictingLegacy = [legacyRequest mutableCopy];
+  conflictingLegacy.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
+    @"q_uid": @"replacement_uid", @"purchase": @{@"transaction_id": @"storekit2-transaction"}
+  } options:0 error:nil];
+  __block NSData *legacy = [QNKeyedArchiver archivedDataWithObject:@[legacyRequest, conflictingLegacy]];
   OCMStub([_mockLocalStorage loadObjectForKey:kStoredRequestsKey]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained NSData *value = legacy;
     [invocation setReturnValue:&value];
@@ -3358,6 +3380,10 @@
   };
   [client handlePurchase:model receipt:@"latest-receipt" userID:@"replacement_uid"
           requestTrigger:QONRequestTriggerHandleStoreKit2Transactions completion:completion];
+  NSURLRequest *pending = [QNKeyedArchiver unarchiveObjectWithData:storedRequests][model.transactionId];
+  NSDictionary *pendingBody = [NSJSONSerialization JSONObjectWithData:pending.HTTPBody ?: [NSData data] options:0 error:nil];
+  XCTAssertEqualObjects(pendingBody[@"receipt"], @"latest-receipt");
+  XCTAssertEqualObjects(pendingBody[@"q_uid"], @"original_uid");
   [client purchaseRequestWith:@{@"purchase": @{@"transaction_id": model.transactionId}}
                requestTrigger:QONRequestTriggerPurchase completion:completion];
   XCTAssertEqual(liveReplies.count, 1u);
@@ -3566,7 +3592,15 @@
   [self assertAppStorePromotionRecordsOwnershipBeforeEnqueueWithUsername:@"legacy-username"];
 }
 
+- (void)testUnsignedAppStorePromotionKeepsAReusedTokenWithItsPreviousOwner {
+  [self assertAppStorePromotionRecordsOwnershipBeforeEnqueueWithUsername:NSUUID.UUID.UUIDString previousOwner:@"previous_uid"];
+}
+
 - (void)assertAppStorePromotionRecordsOwnershipBeforeEnqueueWithUsername:(NSString *)username {
+  [self assertAppStorePromotionRecordsOwnershipBeforeEnqueueWithUsername:username previousOwner:nil];
+}
+
+- (void)assertAppStorePromotionRecordsOwnershipBeforeEnqueueWithUsername:(NSString *)username previousOwner:(NSString *)previousOwner {
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];
@@ -3586,6 +3620,11 @@
     __unsafe_unretained NSString *value = token;
     [invocation setReturnValue:&value];
   });
+  NSString *previousKey = [username stringByAppendingString:@":promo"];
+  if (previousOwner) {
+    [_manager setValue:[@{previousKey: @{@"uid": previousOwner, @"keys": @[previousKey]}} mutableCopy]
+                forKey:@"paymentOwners"];
+  }
   __block NSDictionary *payments;
   OCMStub([_mockLocalStorage storeObject:OCMOCK_ANY forKey:@"qonversion.storekit.payment.owners"]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained NSDictionary *value;
@@ -3595,11 +3634,40 @@
   OCMExpect([store enqueuePayment:copy forProduct:product queue:queue]).andDo(^(NSInvocation *invocation) {
     XCTAssertNotNil([[NSUUID alloc] initWithUUIDString:token]);
     XCTAssertEqualObjects(payments[[token stringByAppendingString:@":promo"]][@"uid"], @"installation_uid");
+    if (previousOwner) {
+      XCTAssertNotEqualObjects(token, username);
+      XCTAssertEqualObjects(payments[previousKey][@"uid"], previousOwner);
+    }
   });
   BOOL automaticallyEnqueued = [(id<QNStoreKitServiceDelegate>)_manager paymentQueue:queue shouldAddStorePayment:original forProduct:product];
   XCTAssertFalse(automaticallyEnqueued);
   OCMVerifyAll(store);
   [store stopMocking];
+}
+
+- (void)testSignedAppStorePromotionCannotReplaceAnUnsettledOwnersNonce {
+  if (@available(iOS 12.2, *)) {
+    OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+    id store = OCMClassMock([QNStoreKitService class]);
+    [_manager setValue:store forKey:@"storeKitService"];
+    SKProduct *product = OCMClassMock([SKProduct class]);
+    OCMStub([product productIdentifier]).andReturn(@"promo");
+    NSUUID *nonce = NSUUID.UUID;
+    SKPaymentDiscount *discount = OCMClassMock([SKPaymentDiscount class]);
+    OCMStub([discount nonce]).andReturn(nonce);
+    SKPayment *original = OCMClassMock([SKPayment class]);
+    SKMutablePayment *copy = OCMClassMock([SKMutablePayment class]);
+    OCMStub([original mutableCopy]).andReturn(copy);
+    OCMStub([copy paymentDiscount]).andReturn(discount);
+    NSString *key = [nonce.UUIDString stringByAppendingString:@":promo"];
+    [_manager setValue:[@{key: @{@"uid": @"previous_uid", @"keys": @[key]}} mutableCopy] forKey:@"paymentOwners"];
+    OCMReject([store enqueuePayment:copy forProduct:product queue:_mockPaymentQueue]);
+    XCTAssertFalse([(id<QNStoreKitServiceDelegate>)_manager paymentQueue:_mockPaymentQueue
+                                                   shouldAddStorePayment:original forProduct:product]);
+    XCTAssertEqualObjects([_manager valueForKey:@"paymentOwners"][key][@"uid"], @"previous_uid");
+    OCMVerifyAll(store);
+    [store stopMocking];
+  }
 }
 
 - (void)testReconstructedSdkSignedPromotionUsesTheOriginalSigningUuid {

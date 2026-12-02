@@ -244,7 +244,9 @@
   QONRemoteConfig *fresh = OCMClassMock([QONRemoteConfig class]);
   __block NSUInteger deliveries = 0;
   [self.manager obtainRemoteConfigWithContextKey:@"paywall" completion:^(QONRemoteConfig *config, NSError *error) {
-    XCTAssertEqual(config, previous);
+    XCTAssertNil(config);
+    XCTAssertEqualObjects(error.domain, NSURLErrorDomain);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
     deliveries++;
   }];
   XCTAssertNotNil(serviceReply);
@@ -788,6 +790,36 @@
   [self waitForExpectationsWithTimeout:1 handler:nil];
   OCMVerifyAll(self.mockService);
   [keys stopMocking];
+}
+
+- (void)testNetworkConfigListCancelsWhileIdentifyIsUnstable {
+  __block BOOL stable = YES;
+  OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
+    BOOL current = stable;
+    [invocation setReturnValue:&current];
+  });
+  OCMStub(([self.mockUserPropertiesManager forceSendProperties:[OCMArg invokeBlock]]));
+  __block QONRemoteConfigListCompletionHandler reply;
+  OCMStub([self.mockService loadRemoteConfigList:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QONRemoteConfigListCompletionHandler callback;
+    [invocation getArgument:&callback atIndex:2];
+    reply = [callback copy];
+  });
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"The old network reply is cancelled during identify"];
+  [self.manager obtainRemoteConfigList:^(QONRemoteConfigList *configs, NSError *error) {
+    XCTAssertNil(configs);
+    XCTAssertEqualObjects(error.domain, NSURLErrorDomain);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [cancelled fulfill];
+  }];
+
+  stable = NO;
+  XCTAssertNotNil(reply);
+  if (reply) {
+    QONRemoteConfig *config = OCMClassMock([QONRemoteConfig class]);
+    reply([[QONRemoteConfigList alloc] initWithRemoteConfigs:@[config]], nil);
+  }
+  [self waitForExpectationsWithTimeout:1 handler:nil];
 }
 
 - (void)testCachedConfigCancelsIfIdentityBecomesUnstableBeforeDelivery {

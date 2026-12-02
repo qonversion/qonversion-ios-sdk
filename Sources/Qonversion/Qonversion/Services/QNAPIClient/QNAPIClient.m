@@ -22,6 +22,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 @property (nonatomic, strong) QNErrorsMapper *errorsMapper;
 @property (nonatomic, strong) QONRateLimiter *rateLimiter;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QNAPIClientDictCompletionHandler> *> *purchaseRequestWaiters;
+@property (nonatomic, strong) NSMutableSet<NSString *> *replayingStoredPurchaseIDs;
 @property (nonatomic, copy) NSArray<NSString *> *retriableRequests;
 @property (nonatomic, copy) NSArray<NSNumber *> *criticalErrorCodes;
 @property (nonatomic, strong) NSError *criticalError;
@@ -39,6 +40,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     _errorsMapper = [QNErrorsMapper new];
     _rateLimiter = [[QONRateLimiter alloc] initWithMaxRequestsPerSecond:kMaxSimilarRequestsPerSecond];
     _purchaseRequestWaiters = [NSMutableDictionary new];
+    _replayingStoredPurchaseIDs = [NSMutableSet new];
     
     _apiKey = @"";
     _userID = @"";
@@ -151,7 +153,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     owner = [self storedPurchaseOwnerForTransactionId:transactionID] ?: userID;
     NSDictionary *resultData = [self enrichParameters:body userID:owner];
     request = [self.requestBuilder makePurchaseRequestWith:resultData requestTrigger:requestTrigger];
-    if (![self beginLivePurchaseForTransactionID:transactionID owner:owner completion:completion]) {
+    if (![self beginLivePurchaseForTransactionID:transactionID request:request owner:owner completion:completion]) {
       return [request copy];
     }
     [self keepPurchaseRequestIfNotStored:request transactionID:transactionID];
@@ -215,7 +217,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
   NSURLRequest *request = [self.requestBuilder makePurchaseRequestWith:resultData requestTrigger:requestTrigger];
   NSString *transactionID = [self purchaseTransactionIDFromRequest:request];
   @synchronized (self) {
-    if (![self beginLivePurchaseForTransactionID:transactionID owner:userID completion:completion]) {
+    if (![self beginLivePurchaseForTransactionID:transactionID request:request owner:userID completion:completion]) {
       return [request copy];
     }
     [self keepPurchaseRequestIfNotStored:request transactionID:transactionID];
@@ -401,20 +403,32 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
   return [data isKindOfClass:NSDictionary.class] && [response[@"success"] isEqual:@YES] && [owner isEqual:data[@"uid"]];
 }
 
-- (BOOL)beginLivePurchaseForTransactionID:(NSString *)transactionID owner:(NSString *)owner
-                               completion:(QNAPIClientDictCompletionHandler)completion {
+- (BOOL)beginLivePurchaseForTransactionID:(NSString *)transactionID request:(NSURLRequest *)request
+                                    owner:(NSString *)owner completion:(QNAPIClientDictCompletionHandler)completion {
   if (transactionID.length == 0) {
     return YES;
   }
   @synchronized (self) {
     NSMutableArray<QNAPIClientDictCompletionHandler> *waiters = self.purchaseRequestWaiters[transactionID];
     if (waiters) {
+      id receipt = [self requestBody:request][@"receipt"];
+      BOOL preservesFreshReceipt = [self.replayingStoredPurchaseIDs containsObject:transactionID] &&
+        [receipt isKindOfClass:NSString.class] && [receipt length] > 0;
+      if (preservesFreshReceipt) {
+        [self storeRequestForRetry:request transactionId:transactionID];
+      }
       [waiters addObject:[^(NSDictionary *response, NSError *error) {
-        if (!error && ![self purchaseResponse:response acknowledgesOwner:owner]) {
-          error = [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
-          response = nil;
+        if (!error) {
+          if (![self purchaseResponse:response acknowledgesOwner:owner]) {
+            error = [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
+            response = nil;
+          } else if (preservesFreshReceipt) {
+            [self removeStoredPurchaseRequest:request transactionId:transactionID];
+          }
         }
-        completion(response, error);
+        if (completion) {
+          completion(response, error);
+        }
       } copy]];
       return NO;
     }
@@ -432,6 +446,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       if ([request isKindOfClass:NSURLRequest.class] && !self.purchaseRequestWaiters[transactionID]) {
         requestsToReplay[transactionID] = request;
         self.purchaseRequestWaiters[transactionID] = [NSMutableArray new];
+        [self.replayingStoredPurchaseIDs addObject:transactionID];
       }
     }
   }
@@ -456,6 +471,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     @synchronized (self) {
       waiters = self.purchaseRequestWaiters[transactionID];
       [self.purchaseRequestWaiters removeObjectForKey:transactionID];
+      [self.replayingStoredPurchaseIDs removeObject:transactionID];
     }
   }
   if (completion) {
@@ -798,16 +814,13 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
   }
   @synchronized (self) {
     NSMutableDictionary *storedRequests = [[self storedPurchasesRequests] mutableCopy];
-    NSString *owner = [self purchaseOwnerFromRequest:storedRequests[transactionId]] ?:
-      [self storedPurchaseOwnerForTransactionId:transactionId];
     NSData *legacyData = [self.localStorage loadObjectForKey:kStoredRequestsKey];
     id legacyRequests = legacyData.length > 0 ? [QNKeyedArchiver unarchiveObjectWithData:legacyData] : nil;
-    if (owner && [legacyRequests isKindOfClass:NSArray.class]) {
+    if ([legacyRequests isKindOfClass:NSArray.class]) {
       NSMutableArray *remaining = [NSMutableArray new];
       for (id request in legacyRequests) {
         if (![request isKindOfClass:NSURLRequest.class] ||
-            ![[self purchaseTransactionIDFromRequest:request] isEqualToString:transactionId] ||
-            ![[self purchaseOwnerFromRequest:request] isEqualToString:owner]) {
+            ![[self purchaseTransactionIDFromRequest:request] isEqualToString:transactionId]) {
           [remaining addObject:request];
         }
       }

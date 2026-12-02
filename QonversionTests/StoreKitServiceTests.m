@@ -137,6 +137,38 @@
   [queue stopMocking];
 }
 
+- (void)testRemovalDuringProductDeliveryDiscardsTheRemainingTransaction {
+  id delegate = OCMProtocolMock(@protocol(QNStoreKitServiceDelegate));
+  id queue = OCMClassMock([SKPaymentQueue class]);
+  OCMStub([queue defaultQueue]).andReturn(queue);
+  QNStoreKitService *service = [[QNStoreKitService alloc] initWithDelegate:delegate];
+  id product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"example");
+  id payment = OCMClassMock([SKPayment class]);
+  OCMStub([payment productIdentifier]).andReturn(@"example");
+  id first = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([first payment]).andReturn(payment);
+  OCMStub([first transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  id second = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([second payment]).andReturn(payment);
+  OCMStub([second transactionIdentifier]).andReturn(@"removed");
+  OCMStub([second transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  [service setValue:[@{@"example": @[first, second]} mutableCopy] forKey:@"processingTransactions"];
+  id removal = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([removal transactionIdentifier]).andReturn(@"removed");
+  OCMExpect([delegate handlePurchasedTransaction:first forProduct:product]).andDo(^(NSInvocation *invocation) {
+    [(id<SKPaymentTransactionObserver>)service paymentQueue:queue removedTransactions:@[removal]];
+  });
+  OCMExpect([delegate handleTransactionsWithUnavailableProducts:@[second]]);
+  OCMReject([delegate handlePurchasedTransaction:second forProduct:product]);
+
+  [service cacheProductAndProcessWaitingTransactions:product];
+
+  OCMVerifyAll(delegate);
+  XCTAssertEqual([[service valueForKey:@"processingTransactions"] count], 0u);
+  [queue stopMocking];
+}
+
 - (void)testRemovedTransactionDoesNotResumeWhenItsProductArrives {
   id delegate = OCMProtocolMock(@protocol(QNStoreKitServiceDelegate));
   id queue = OCMClassMock([SKPaymentQueue class]);
