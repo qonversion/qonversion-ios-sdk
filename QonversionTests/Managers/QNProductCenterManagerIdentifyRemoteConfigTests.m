@@ -2481,6 +2481,58 @@
   [self assertPurchaseRequestedDuringIdentifyUsesProductIdentifier:YES];
 }
 
+- (void)testTrialEligibilityReceivesTheIdentifyErrorBeforeCatalogLookup {
+  _manager.launchingFinished = YES;
+  [_manager setApiClient:_mockClient];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  NSError *identityError = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil];
+  OCMStub(([_mockIdentityManager identify:@"login"
+                               completion:[OCMArg invokeBlockWithArgs:[NSNull null], identityError, nil]]));
+  OCMReject([_mockClient checkTrialIntroEligibilityParamsForProducts:OCMOCK_ANY completion:OCMOCK_ANY]);
+  [_manager identify:@"login" completion:nil];
+  XCTestExpectation *completed = [self expectationWithDescription:@"The identify error reaches the eligibility caller"];
+  [_manager checkTrialIntroEligibilityForProductIds:@[@"example"] completion:^(NSDictionary *result, NSError *error) {
+    XCTAssertEqual(result.count, 0u);
+    XCTAssertEqualObjects(error, identityError);
+    [completed fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerifyAll(_mockClient);
+}
+
+- (void)testTrialEligibilityReplyIsCancelledAfterTheAccountChanges {
+  _manager.launchingFinished = YES;
+  [_manager setApiClient:_mockClient];
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  SKProduct *loaded = OCMClassMock([SKProduct class]);
+  OCMStub([store productAt:@"sku"]).andReturn(loaded);
+  QONProduct *product = [QONProduct new];
+  product.qonversionID = @"example";
+  product.storeID = @"sku";
+  _manager.launchResult = [QONLaunchResult new];
+  _manager.launchResult.products = @{@"example": product};
+  __block QNAPIClientDictCompletionHandler eligibilityReply;
+  OCMStub([_mockClient checkTrialIntroEligibilityParamsForProducts:@[product] completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler reply;
+    [invocation getArgument:&reply atIndex:3];
+    eligibilityReply = [reply copy];
+  });
+  XCTestExpectation *completed = [self expectationWithDescription:@"The previous account's eligibility is cancelled"];
+  [_manager checkTrialIntroEligibilityForProductIds:@[@"example"] completion:^(NSDictionary *result, NSError *error) {
+    XCTAssertEqual(result.count, 0u);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [completed fulfill];
+  }];
+  [self logoutWithPendingIdentity];
+  XCTAssertNotNil(eligibilityReply);
+  if (eligibilityReply) {
+    eligibilityReply(@{@"success": @YES, @"data": @{}}, nil);
+  }
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  [store stopMocking];
+}
+
 - (void)assertPurchaseRequestedDuringIdentifyUsesProductIdentifier:(BOOL)byIdentifier {
   _manager.launchingFinished = YES;
   [_manager setApiClient:_mockClient];

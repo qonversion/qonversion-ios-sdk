@@ -1602,6 +1602,10 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   
   __block __weak QNProductCenterManager *weakSelf = self;
   [self products:^(NSDictionary<NSString *,QONProduct *> * _Nonnull result, NSError * _Nullable error) {
+    if (error) {
+      run_block_on_main(completion, @{}, error);
+      return;
+    }
     for (NSString *identifier in uniqueProductIdentifiers) {
       QONProduct *product = result[identifier];
       if (!product) {
@@ -1614,11 +1618,22 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     NSArray<QONProduct *> *products = [result.allValues filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(QONProduct *product, NSDictionary *bindings) {
       return product.storeID.length > 0;
     }]];
-    
+    NSUInteger generation = weakSelf.identityGeneration;
+    QONEligibilityCompletionHandler deliver = ^(NSDictionary *eligibility, NSError *resultError) {
+      QNProductCenterManager *manager = weakSelf;
+      @synchronized (manager) {
+        BOOL current = generation == manager.identityGeneration;
+        run_block(completion, current ? eligibility : @{}, current ? resultError : [manager identityCancellationError]);
+      }
+    };
     [weakSelf.apiClient checkTrialIntroEligibilityParamsForProducts:products completion:^(NSDictionary * _Nullable dict, NSError * _Nullable error) {
+      if (error) {
+        run_block_on_main(deliver, @{}, error);
+        return;
+      }
       QNMapperObject *result = [QNMapper mapperObjectFrom:dict];
       if (result.error) {
-        run_block_on_main(completion, @{}, result.error);
+        run_block_on_main(deliver, @{}, result.error);
         return;
       }
       
@@ -1632,7 +1647,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
         }
       }
       
-      run_block_on_main(completion, [resultEligibility copy], nil);
+      run_block_on_main(deliver, [resultEligibility copy], nil);
     }];
   }];
 }
