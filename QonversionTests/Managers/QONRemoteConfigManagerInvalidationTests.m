@@ -691,6 +691,57 @@
   XCTAssertEqual(checks, 2u);
 }
 
+- (void)testInvalidatedSingleCacheHitReissuesBeforeDelivery {
+  [self assertCacheHitReissuesAfterInvalidationForList:NO];
+}
+
+- (void)testInvalidatedListCacheHitReissuesBeforeDelivery {
+  [self assertCacheHitReissuesAfterInvalidationForList:YES];
+}
+
+- (void)assertCacheHitReissuesAfterInvalidationForList:(BOOL)list {
+  QONRemoteConfigLoadingState *state = [QONRemoteConfigLoadingState new];
+  state.loadedConfig = OCMClassMock([QONRemoteConfig class]);
+  self.manager.loadingStates[@"paywall"] = state;
+  __block NSUInteger stabilityChecks = 0;
+  OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
+    if (++stabilityChecks == 2) {
+      [self.manager invalidateRemoteConfigsCache];
+    }
+    BOOL stable = YES;
+    [invocation setReturnValue:&stable];
+  });
+  OCMStub([self.mockUserPropertiesManager forceSendProperties:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained dispatch_block_t callback;
+    [invocation getArgument:&callback atIndex:2];
+    if (callback) {
+      callback();
+    }
+  });
+  QONRemoteConfig *fresh = OCMClassMock([QONRemoteConfig class]);
+  QONRemoteConfigList *freshList = [[QONRemoteConfigList alloc] initWithRemoteConfigs:@[fresh]];
+  OCMStub(([self.mockService loadRemoteConfig:@"paywall" completion:[OCMArg invokeBlockWithArgs:fresh, [NSNull null], nil]]));
+  OCMStub(([self.mockService loadRemoteConfigList:@[@"paywall"] includeEmptyContextKey:NO
+                    completion:[OCMArg invokeBlockWithArgs:freshList, [NSNull null], nil]]));
+  XCTestExpectation *completed = [self expectationWithDescription:@"Invalidated cached response is replaced"];
+  if (list) {
+    [self.manager obtainRemoteConfigListWithContextKeys:@[@"paywall"] includeEmptyContextKey:NO
+                                             completion:^(QONRemoteConfigList *configs, NSError *error) {
+      XCTAssertEqual(configs, freshList);
+      XCTAssertNil(error);
+      [completed fulfill];
+    }];
+  } else {
+    [self.manager obtainRemoteConfigWithContextKey:@"paywall"
+                                      completion:^(QONRemoteConfig *config, NSError *error) {
+      XCTAssertEqual(config, fresh);
+      XCTAssertNil(error);
+      [completed fulfill];
+    }];
+  }
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+}
+
 - (void)testTargetingChangeCancelsAQueuedConfig {
   OCMStub([self.mockProductCenterManager isUserStable]).andReturn(NO);
   XCTestExpectation *cancelled = [self expectationWithDescription:@"Queued config was cancelled"];

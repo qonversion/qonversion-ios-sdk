@@ -347,7 +347,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           } else {
             NSDictionary *cachedEntitlements = [manager getActualEntitlementsForDefaultState:NO];
             result.entitlements = cachedEntitlements ?: @{};
-            if (requestTrigger == QONRequestTriggerInit && !cachedEntitlements) {
+            if (!cachedEntitlements) {
               manager.needsEntitlementRefresh = YES;
             }
           }
@@ -365,7 +365,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
         if (sequence >= manager.publishedLaunchOutcomeSequence ||
             (requestTrigger == QONRequestTriggerIdentify && !error)) {
           manager.publishedLaunchOutcomeSequence = MAX(manager.publishedLaunchOutcomeSequence, sequence);
-          if (error || verifiedAccess || !manager.needsEntitlementRefresh) {
+          if (error || verifiedAccess || requestTrigger == QONRequestTriggerProducts || !manager.needsEntitlementRefresh) {
             manager.launchError = validatedPartialAccess ? nil : error;
           }
         }
@@ -530,7 +530,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           }
           if (changesUID || (changesExternalIdentity && currentIdentityID.length > 0)) {
             [manager.remoteConfigManager userHasBeenChanged];
-          } else if (changesExternalIdentity) {
+          } else if (changesExternalIdentity || revalidatesCachedIdentity) {
             [manager.remoteConfigManager bindFirstExternalIdentity];
           } else {
             [manager.remoteConfigManager invalidateRemoteConfigsCache];
@@ -1796,15 +1796,24 @@ identityGeneration:(NSUInteger)generation
   }
   __weak QNProductCenterManager *weakSelf = self;
   [self.storeKitService receipt:^(NSString *receipt) {
-    QNAPIClient *client = weakSelf.apiClient;
+    QNProductCenterManager *manager = weakSelf;
+    QNAPIClient *client = manager.apiClient;
     if (!client) {
       return;
     }
     dispatch_group_t submitted = dispatch_group_create();
     __block NSError *firstError;
     for (QONStoreKit2PurchaseModel *purchaseModel in purchasesInfo) {
+      NSString *transactionID = purchaseModel.transactionId;
+      NSString *owner = uid;
+      @synchronized (manager) {
+        id recordedOwner = transactionID.length > 0 ? manager.transactionOwnerUIDs[transactionID] : nil;
+        NSString *retryOwner = [client storedPurchaseOwnerForTransactionId:transactionID];
+        owner = retryOwner ?: ([recordedOwner isKindOfClass:NSString.class] ? recordedOwner : uid);
+        [manager rememberPurchaseOwner:owner transactionID:transactionID];
+      }
       dispatch_group_enter(submitted);
-      [client handlePurchase:purchaseModel receipt:receipt userID:uid
+      [client handlePurchase:purchaseModel receipt:receipt userID:owner
                 requestTrigger:QONRequestTriggerHandleStoreKit2Transactions
                     completion:^(NSDictionary *response, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -2249,7 +2258,14 @@ identityGeneration:(NSUInteger)generation
     }
     BOOL cancelled = [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled;
     if (error && !cancelled && [self shouldCalculateEntitlementsForError:error]) {
-      NSArray<SKProduct *> *products = [self.storeKitService getLoadedProducts] ?: @[];
+      NSMutableArray<SKProduct *> *products = [NSMutableArray new];
+      for (SKPaymentTransaction *transaction in transactions) {
+        NSString *storeID = transaction.payment.productIdentifier;
+        SKProduct *product = storeID.length > 0 ? [self.storeKitService productAt:storeID] : nil;
+        if (product) {
+          [products addObject:product];
+        }
+      }
       if ([self canCalculateRestoredEntitlements:transactions products:products]) {
         entitlements = [self calculateEntitlementsForRestoredTransactions:transactions products:products];
         error = nil;
@@ -2300,6 +2316,7 @@ identityGeneration:(NSUInteger)generation
     completions = [self takeHistoricalRestoreCompletions];
   }
   [self deliverHistoricalRestoreCompletions:completions entitlements:@{} error:error generation:generation];
+  [self resumeProductsAfterInterruptedLaunch];
 }
 
 - (NSArray<QNRestoreCompletionHandler> *)takeHistoricalRestoreCompletions {

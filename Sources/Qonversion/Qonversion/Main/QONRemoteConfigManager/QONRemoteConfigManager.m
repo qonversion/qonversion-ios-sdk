@@ -263,12 +263,27 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   if (cachedConfig) {
     dispatch_block_t deliverCached = ^{
       BOOL stillStable = [self.productCenterManager isUserStable];
-      NSError *error = stillStable ? nil : [self targetingCancellationError];
-      if (stillStable) {
+      BOOL sameState;
+      BOOL invalidated;
+      @synchronized (self) {
+        sameState = [self loadingStateForContextKey:contextKey] == loadingState;
+        invalidated = self.cacheGeneration != generationAtStart;
+      }
+      if (stillStable && sameState && invalidated) {
+        [self obtainRemoteConfigWithContextKey:contextKey expectedState:loadingState
+                                    completion:^(QONRemoteConfig *fresh, NSError *error) {
+          [self completeRemoteConfigWaiters:cachedWaiters remoteConfig:fresh error:error];
+          completion(fresh, error);
+        }];
+        return;
+      }
+      BOOL canUseCache = stillStable && sameState;
+      NSError *error = canUseCache ? nil : [self targetingCancellationError];
+      if (canUseCache) {
         // A cache hit still needs to send properties set before this request.
         [self.userPropertiesManager forceSendProperties:nil];
       }
-      QONRemoteConfig *result = stillStable ? cachedConfig : nil;
+      QONRemoteConfig *result = canUseCache ? cachedConfig : nil;
       [self completeRemoteConfigWaiters:cachedWaiters remoteConfig:result error:error];
       completion(result, error);
     };
@@ -447,7 +462,9 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
       [keys addObject:kEmptyContextKey];
     }
     NSMutableArray<QONRemoteConfig *> *configs = [NSMutableArray new];
+    NSUInteger generation;
     @synchronized (self) {
+      generation = self.cacheGeneration;
       if (self.loadingStates == states) {
         for (NSString *key in keys) {
           QONRemoteConfig *config = states[key].loadedConfig;
@@ -461,11 +478,22 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 
     if (configs.count == keys.count) {
       dispatch_block_t deliverCached = ^{
-        if ([self.productCenterManager isUserStable]) {
+        BOOL stillStable = [self.productCenterManager isUserStable];
+        BOOL sameState;
+        BOOL invalidated;
+        @synchronized (self) {
+          sameState = self.loadingStates == states;
+          invalidated = self.cacheGeneration != generation;
+        }
+        if (!stillStable || !sameState) {
+          callback(nil, [self targetingCancellationError]);
+        } else if (invalidated) {
+          if ([self takeActiveRequest:requestID]) {
+            [self loadRemoteConfigList:request states:states];
+          }
+        } else {
           [self.userPropertiesManager forceSendProperties:nil];
           callback([[QONRemoteConfigList alloc] initWithRemoteConfigs:configs], nil);
-        } else {
-          callback(nil, [self targetingCancellationError]);
         }
       };
       run_block_on_main(deliverCached);
