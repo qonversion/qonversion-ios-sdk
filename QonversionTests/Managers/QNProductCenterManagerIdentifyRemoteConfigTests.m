@@ -3299,6 +3299,14 @@
 }
 
 - (void)testStoreKitRedeliveryKeepsTheOwnerAndSharesAnActiveReplay {
+  [self assertStoreKitRedeliveryWithFailedStoredReplay:NO];
+}
+
+- (void)testFreshStoreKitReceiptIsSentAfterTheFirstStoredReplayFails {
+  [self assertStoreKitRedeliveryWithFailedStoredReplay:YES];
+}
+
+- (void)assertStoreKitRedeliveryWithFailedStoredReplay:(BOOL)storedReplayFails {
   QNAPIClient *client = [QNAPIClient new];
   client.localStorage = _mockLocalStorage;
   [client setBaseURL:@"https://example.test/"];
@@ -3338,8 +3346,12 @@
   });
   __block NSUInteger replayCount = 0;
   __block QNAPIClientCommonCompletionHandler replayReply;
+  __block NSURLRequest *replayedRequest;
   OCMStub([transport dataTaskWithRequest:OCMOCK_ANY completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
     replayCount++;
+    __unsafe_unretained NSURLRequest *sent;
+    [invocation getArgument:&sent atIndex:2];
+    replayedRequest = sent;
     __unsafe_unretained QNAPIClientCommonCompletionHandler completion;
     [invocation getArgument:&completion atIndex:3];
     replayReply = [completion copy];
@@ -3389,7 +3401,16 @@
   XCTAssertEqual(liveReplies.count, 1u);
   XCTAssertEqual(joined, 0u);
   XCTAssertNotNil(replayReply);
-  if (replayReply) {
+  if (storedReplayFails && replayReply) {
+    replayReply(nil, offline);
+    XCTAssertEqual(replayCount, 2u);
+    XCTAssertEqual(joined, 0u);
+    NSDictionary *wire = [NSJSONSerialization JSONObjectWithData:replayedRequest.HTTPBody ?: [NSData data]
+                                                           options:0 error:nil];
+    XCTAssertEqualObjects(wire[@"receipt"], @"latest-receipt");
+    XCTAssertEqualObjects(wire[@"q_uid"], @"original_uid");
+  }
+  if (replayReply && (!storedReplayFails || replayCount == 2)) {
     replayReply(@{@"success": @YES, @"data": @{@"uid": @"original_uid"}}, nil);
   }
   XCTAssertEqual(joined, 2u);
@@ -3762,10 +3783,11 @@
   OCMStub([store getLoadedProducts]).andReturn(@[product]);
   OCMStub([store productAt:@"example"]).andReturn(product);
   id signedDiscount = nil;
+  NSString *signingUsername = discountNonce ? NSUUID.UUID.UUIDString : nil;
   QONPurchaseOptions *options = [[QONPurchaseOptions alloc] initWithContextKeys:@[@"checkout"] screenUid:@"screen-1"];
   if (@available(iOS 12.2, *)) {
     if (discountNonce) {
-      OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(NSUUID.UUID.UUIDString);
+      OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(signingUsername);
       signedDiscount = [[SKPaymentDiscount alloc] initWithIdentifier:@"promo" keyIdentifier:@"key" nonce:discountNonce
                                                           signature:@"signature" timestamp:@123];
       id productDiscount = OCMClassMock([SKProductDiscount class]);
@@ -3781,6 +3803,7 @@
     NSString *usernameKey = [[[NSUUID alloc] initWithUUIDString:token].UUIDString stringByAppendingString:@":example"];
     XCTAssertEqualObjects(payments[usernameKey][@"uid"], @"original_uid");
     if (discountNonce) {
+      XCTAssertEqualObjects(token, signingUsername);
       NSString *nonceKey = [discountNonce.UUIDString stringByAppendingString:@":example"];
       XCTAssertEqualObjects(payments[nonceKey], payments[usernameKey]);
     }

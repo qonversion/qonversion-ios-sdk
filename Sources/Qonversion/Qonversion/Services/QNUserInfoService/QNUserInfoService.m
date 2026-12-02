@@ -81,7 +81,8 @@ static NSString *const kVerifiedIdentityBinding = @"com.qonversion.keys.verified
 - (void)storeCustomIdentityUserID:(NSString *)userID {
   [self.localStorage setString:userID forKey:kKeyQUserDefaultsIdentityUserID];
   NSString *uid = userID.length > 0 ? [self.localStorage loadStringForKey:kKeyQUserDefaultsUserID] : nil;
-  if (uid.length > 0) {
+  NSString *installationUID = uid.length > 0 ? [self.localStorage loadStringForKey:kKeyQUserDefaultsOriginalUserID] : nil;
+  if (uid.length > 0 && installationUID.length > 0 && ![uid isEqualToString:installationUID]) {
     [self.localStorage storeObject:@{@"uid": uid, @"externalID": userID} forKey:kVerifiedIdentityBinding];
   } else {
     [self.localStorage removeObjectForKey:kVerifiedIdentityBinding];

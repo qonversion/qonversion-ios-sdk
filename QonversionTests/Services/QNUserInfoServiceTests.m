@@ -60,8 +60,13 @@
 - (void)testOriginalUserIsNotAnIdentitySwitch {
   OCMStub([self.mockLocalStorage loadStringForKey:[self originalUserIDKey]]).andReturn(@"installation_uid");
   OCMStub([self.mockLocalStorage loadStringForKey:[self storedUserIDKey]]).andReturn(@"installation_uid");
+  OCMExpect([self.mockLocalStorage setString:@"login" forKey:@"com.qonversion.keys.identityUserID"]);
+  OCMReject([self.mockLocalStorage storeObject:OCMOCK_ANY forKey:@"com.qonversion.keys.verifiedIdentityBinding"]);
+  OCMExpect([self.mockLocalStorage removeObjectForKey:@"com.qonversion.keys.verifiedIdentityBinding"]);
 
+  [self.service storeCustomIdentityUserID:@"login"];
   XCTAssertFalse([self.service hasVerifiedIdentityOnSwitchedUser]);
+  OCMVerifyAll(self.mockLocalStorage);
 }
 
 - (void)testDistinctCurrentUserWithoutAVerifiedBindingIsNotAnIdentitySwitch {

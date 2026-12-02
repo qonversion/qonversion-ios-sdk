@@ -2205,19 +2205,18 @@ identityGeneration:(NSUInteger)generation
     }
   }
 
-  BOOL current;
   @synchronized (self) {
     BOOL ownerIsActive = [uid isEqualToString:[self.userInfoService obtainUserID]];
-    current = generation == self.identityGeneration && ownerIsActive;
+    BOOL current = generation == self.identityGeneration && ownerIsActive;
     if (ownerIsActive && (refreshAccess || (!current && !purchaseError))) {
       [self refreshEntitlementsForActiveOwner:uid];
       current = generation == self.identityGeneration && [uid isEqualToString:[self.userInfoService obtainUserID]];
     }
-  }
-  if (ownsBuyer) {
-    buyer(current ? purchaseResult : [QONPurchaseResult errorWithError:[self identityCancellationError]]);
-  } else if (!buyer && current && !purchaseResult.error) {
-    [self.deferredPurchasesListener deferredPurchaseCompleted:purchaseResult];
+    if (ownsBuyer) {
+      buyer(current ? purchaseResult : [QONPurchaseResult errorWithError:[self identityCancellationError]]);
+    } else if (!buyer && current && !purchaseResult.error) {
+      [self.deferredPurchasesListener deferredPurchaseCompleted:purchaseResult];
+    }
   }
 }
 

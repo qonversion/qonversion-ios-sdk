@@ -98,6 +98,47 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   [transport stopMocking];
 }
 
+- (void)testAnEmptyReceiptCannotReplaceAValidPurchaseRetry {
+  [self assertEmptyReceiptDoesNotReplacePersistedReceiptInLegacyQueue:NO];
+}
+
+- (void)testAnEmptyReceiptCannotReplaceALegacyPurchaseRetry {
+  [self assertEmptyReceiptDoesNotReplacePersistedReceiptInLegacyQueue:YES];
+}
+
+- (void)assertEmptyReceiptDoesNotReplacePersistedReceiptInLegacyQueue:(BOOL)legacy {
+  NSURL *url = [NSURL URLWithString:@"https://example.test/v1/user/purchase"];
+  NSMutableURLRequest *original = [NSMutableURLRequest requestWithURL:url];
+  original.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
+    @"q_uid": @"original_uid", @"receipt": @"valid-receipt", @"purchase": @{@"transaction_id": @"transaction"}
+  } options:0 error:nil];
+  NSMutableURLRequest *empty = [original mutableCopy];
+  empty.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
+    @"q_uid": @"original_uid", @"receipt": @"", @"purchase": @{@"transaction_id": @"transaction"}
+  } options:0 error:nil];
+  __block NSData *archive = legacy ? nil : [QNKeyedArchiver archivedDataWithObject:@{@"transaction": original}];
+  id storage = OCMProtocolMock(@protocol(QNLocalStorage));
+  _client.localStorage = storage;
+  if (legacy) {
+    NSData *legacyArchive = [QNKeyedArchiver archivedDataWithObject:@[original]];
+    OCMStub([storage loadObjectForKey:kStoredRequestsKey]).andReturn(legacyArchive);
+  }
+  OCMStub([storage loadObjectForKey:kKeyQUserDefaultsStoredPurchasesRequests]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value = archive;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([storage storeObject:OCMOCK_ANY forKey:kKeyQUserDefaultsStoredPurchasesRequests]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value;
+    [invocation getArgument:&value atIndex:2];
+    archive = value;
+  });
+
+  [_client storeRequestForRetry:empty transactionId:@"transaction"];
+
+  NSURLRequest *pending = [QNKeyedArchiver unarchiveObjectWithData:archive][@"transaction"];
+  XCTAssertEqualObjects(pending.HTTPBody, original.HTTPBody);
+}
+
 - (void)testPurchaseReplayKeepsTheRequestOnHttpRateLimiting {
   [self assertPurchaseReplayWithStatus:429 retainsRequest:YES];
 }
@@ -131,12 +172,22 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
     @"success": @NO
   } options:0 error:nil];
   OCMStub([_mockRequestSerializer addTryCountToHeader:OCMOCK_ANY request:request]).andReturn(request);
-  OCMExpect(([_mockSession dataTaskWithRequest:request
-                            completionHandler:[OCMArg invokeBlockWithArgs:body, response, [NSNull null], nil]]));
+  __block void (^reply)(NSData *, NSURLResponse *, NSError *);
+  OCMExpect([_mockSession dataTaskWithRequest:request completionHandler:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained void (^completion)(NSData *, NSURLResponse *, NSError *);
+      [invocation getArgument:&completion atIndex:3];
+      reply = [completion copy];
+    });
 
   [_client processStoredRequests];
 
   OCMVerifyAll(_mockSession);
+  XCTAssertEqualObjects([QNKeyedArchiver unarchiveObjectWithData:archive][@"transaction"], request);
+  XCTAssertNotNil(reply);
+  if (reply) {
+    reply(body, response, nil);
+  }
   NSDictionary *remaining = [QNKeyedArchiver unarchiveObjectWithData:archive];
   if (retainsRequest) {
     XCTAssertEqualObjects(remaining[@"transaction"], request);

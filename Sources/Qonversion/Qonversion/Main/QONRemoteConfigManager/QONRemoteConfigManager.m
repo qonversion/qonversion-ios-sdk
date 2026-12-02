@@ -189,16 +189,16 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   }
 }
 
-- (BOOL)takeActiveRequestForDelivery:(NSUUID *)requestID error:(NSError **)error {
+- (void)deliverActiveRequest:(NSUUID *)requestID error:(NSError *)error using:(void (^)(NSError *))deliver {
   QNProductCenterManager *productCenter = self.productCenterManager;
   @synchronized (productCenter) {
     if (![self takeActiveRequest:requestID]) {
-      return NO;
+      return;
     }
-    if (!*error && ![productCenter isUserStable]) {
-      *error = [self targetingCancellationError];
+    if (!error && ![productCenter isUserStable]) {
+      error = [self targetingCancellationError];
     }
-    return YES;
+    deliver(error);
   }
 }
 
@@ -220,10 +220,9 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   __weak QONRemoteConfigManager *weakSelf = self;
   QONRemoteConfigCompletionHandler completion = ^(QONRemoteConfig *config, NSError *error) {
     dispatch_block_t deliver = ^{
-      NSError *deliveryError = error;
-      if ([weakSelf takeActiveRequestForDelivery:requestID error:&deliveryError]) {
+      [weakSelf deliverActiveRequest:requestID error:error using:^(NSError *deliveryError) {
         callback(deliveryError ? nil : config, deliveryError);
-      }
+      }];
     };
     run_block_on_main(deliver);
   };
@@ -511,10 +510,9 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   }
   QONRemoteConfigListCompletionHandler callback = ^(QONRemoteConfigList *configs, NSError *error) {
     dispatch_block_t deliver = ^{
-      NSError *deliveryError = error;
-      if ([weakSelf takeActiveRequestForDelivery:requestID error:&deliveryError]) {
+      [weakSelf deliverActiveRequest:requestID error:error using:^(NSError *deliveryError) {
         request.completion(deliveryError ? nil : configs, deliveryError);
-      }
+      }];
     };
     run_block_on_main(deliver);
   };
