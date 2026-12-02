@@ -1425,10 +1425,16 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 - (void)offerings:(QONOfferingsCompletionHandler)completion {
   @synchronized (self) {
     [self.offeringsBlocks addObject:completion];
-    
-    __block __weak QNProductCenterManager *weakSelf = self;
-    QONProductsCompletionHandler productsCompletion = ^(NSDictionary<NSString *, QONProduct *> *result, NSError  *_Nullable error) {
-      [weakSelf executeOfferingsBlocksWithError:error];
+
+    NSUInteger generation = self.identityGeneration;
+    __weak QNProductCenterManager *weakSelf = self;
+    QONProductsCompletionHandler productsCompletion = ^(NSDictionary<NSString *, QONProduct *> *result, NSError *_Nullable error) {
+      QNProductCenterManager *manager = weakSelf;
+      @synchronized (manager) {
+        if (generation == manager.identityGeneration) {
+          [manager executeOfferingsBlocksWithError:error];
+        }
+      }
     };
     
     [self products:productsCompletion];
@@ -1930,11 +1936,14 @@ identityGeneration:(NSUInteger)generation
 
   BOOL current;
   @synchronized (self) {
-    current = generation == self.identityGeneration && [uid isEqualToString:[self.userInfoService obtainUserID]];
-  }
-  if (current && refreshAccess) {
-    [self actualizeEntitlements:^(NSDictionary *entitlements, NSError *refreshError) {}];
-    @synchronized (self) {
+    BOOL ownerIsActive = [uid isEqualToString:[self.userInfoService obtainUserID]];
+    current = generation == self.identityGeneration && ownerIsActive;
+    if (ownerIsActive && !current && !purchaseError) {
+      self.needsEntitlementRefresh = YES;
+      refreshAccess = [self isUserStable];
+    }
+    if (ownerIsActive && refreshAccess) {
+      [self actualizeEntitlements:^(NSDictionary *entitlements, NSError *refreshError) {}];
       current = generation == self.identityGeneration && [uid isEqualToString:[self.userInfoService obtainUserID]];
     }
   }

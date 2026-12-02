@@ -2,6 +2,10 @@
 #import <OCMock/OCMock.h>
 #import "QNStoreKitService.h"
 
+@interface QNStoreKitService (Testing)
+- (void)cacheProductAndProcessWaitingTransactions:(SKProduct *)product;
+@end
+
 @interface QNStoreKitServiceTests : XCTestCase
 @end
 
@@ -9,6 +13,7 @@
 
 - (void)testPaidAndRestoredTransactionsSharingAnOriginalAreAllForwarded {
   id delegate = OCMProtocolMock(@protocol(QNStoreKitServiceDelegate));
+  [delegate setExpectationOrderMatters:YES];
   QNStoreKitService *service = [[QNStoreKitService alloc] initWithDelegate:delegate];
   id finishObserver = OCMPartialMock(service);
   id product = OCMClassMock([SKProduct class]);
@@ -32,16 +37,38 @@
     if (state == SKPaymentTransactionStateRestored) {
       [restored addObject:transaction];
     }
-    OCMExpect([delegate handlePurchasedTransaction:transaction forProduct:product]);
     OCMReject([finishObserver finishTransaction:transaction]);
   }
   OCMExpect([delegate handleRestoredTransactions:restored]);
+  for (SKPaymentTransaction *transaction in transactions) {
+    OCMExpect([delegate handlePurchasedTransaction:transaction forProduct:product]);
+  }
 
   SKPaymentQueue *queue = [SKPaymentQueue defaultQueue];
   [(id<SKPaymentTransactionObserver>)service paymentQueue:queue updatedTransactions:transactions];
   OCMVerifyAll(delegate);
   [queue removeTransactionObserver:(id<SKPaymentTransactionObserver>)service];
   [finishObserver stopMocking];
+}
+
+- (void)testSupplyingAProductDrainsTransactionsWaitingForIt {
+  id delegate = OCMProtocolMock(@protocol(QNStoreKitServiceDelegate));
+  QNStoreKitService *service = [[QNStoreKitService alloc] initWithDelegate:delegate];
+  id product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"example");
+  id payment = OCMClassMock([SKPayment class]);
+  OCMStub([payment productIdentifier]).andReturn(@"example");
+  id transaction = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([transaction payment]).andReturn(payment);
+  OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  [service setValue:[@{@"example": @[transaction]} mutableCopy] forKey:@"processingTransactions"];
+  OCMExpect([delegate handlePurchasedTransaction:transaction forProduct:product]);
+
+  [service cacheProductAndProcessWaitingTransactions:product];
+
+  OCMVerifyAll(delegate);
+  XCTAssertEqual([[service valueForKey:@"processingTransactions"] count], 0u);
+  [[SKPaymentQueue defaultQueue] removeTransactionObserver:(id<SKPaymentTransactionObserver>)service];
 }
 
 @end

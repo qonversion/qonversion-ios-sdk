@@ -64,9 +64,9 @@
 - (void)purchaseProduct:(SKProduct *)product options:(QONPurchaseOptions * _Nullable)options identityId:(NSString *)identityId {
   @synchronized (self) {
     self->_purchasingCurrently = product.productIdentifier;
-    self.products[product.productIdentifier] = product;
   }
-  
+  [self cacheProductAndProcessWaitingTransactions:product];
+
   SKMutablePayment *payment = [SKMutablePayment paymentWithProduct:product];
   
   if (options.quantity > 1) {
@@ -236,16 +236,7 @@
     autoTracked = [self.productRequests allKeysForObject:request].count > 0;
   }
   for (SKProduct *product in response.products) {
-    NSArray<SKPaymentTransaction *> *transactions;
-    @synchronized (self) {
-      self.products[product.productIdentifier] = product;
-      transactions = self.processingTransactions[product.productIdentifier];
-      [self.productRequests removeObjectForKey:product.productIdentifier];
-      [self.processingTransactions removeObjectForKey:product.productIdentifier];
-    }
-    for (SKPaymentTransaction *transaction in transactions) {
-      [self handleTransaction:transaction];
-    }
+    [self cacheProductAndProcessWaitingTransactions:product];
   }
   [self notifyTransactionsWithoutProductForRequest:request];
   
@@ -259,6 +250,20 @@
   
   if (!autoTracked && [self.delegate respondsToSelector:@selector(handleProducts:)]) {
     [self.delegate handleProducts:response.products];
+  }
+}
+
+- (void)cacheProductAndProcessWaitingTransactions:(SKProduct *)product {
+  NSString *productID = product.productIdentifier;
+  NSArray<SKPaymentTransaction *> *transactions;
+  @synchronized (self) {
+    self.products[productID] = product;
+    transactions = self.processingTransactions[productID];
+    [self.productRequests removeObjectForKey:productID];
+    [self.processingTransactions removeObjectForKey:productID];
+  }
+  for (SKPaymentTransaction *transaction in transactions) {
+    [self handleTransaction:transaction];
   }
 }
 
