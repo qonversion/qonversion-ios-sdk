@@ -128,6 +128,8 @@
     refreshReply = [block copy];
   });
   [_manager setValue:@{@"old-access": [QONEntitlement new]} forKey:@"entitlements"];
+  OCMExpect([_mockLocalStorage removeObjectForKey:kKeyQUserDefaultsPermissions]);
+  OCMExpect([_mockLocalStorage removeObjectForKey:kKeyQUserDefaultsPermissionsTimestamp]);
 
   [_manager identify:@"login" completion:nil];
   __block NSUInteger callbacks = 0;
@@ -141,6 +143,7 @@
   XCTAssertEqual(callbacks, 0u);
   XCTAssertNotNil(refreshReply);
   OCMVerify([_mockRemoteConfigManager bindFirstExternalIdentity]);
+  OCMVerifyAll(_mockLocalStorage);
   if (refreshReply) {
     refreshReply(@{@"success": @YES, @"data": @{
       @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[@{@"id": @"premium", @"active": @YES}]
@@ -750,7 +753,12 @@
     [invocation getArgument:&block atIndex:3];
     [replies addObject:[block copy]];
   });
-  [_manager products:^(NSDictionary *products, NSError *error) {}];
+  __block NSUInteger cancelledCallbacks = 0;
+  [_manager products:^(NSDictionary *products, NSError *error) {
+    XCTAssertEqualObjects(error.domain, NSURLErrorDomain);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    cancelledCallbacks++;
+  }];
   [self logoutWithPendingIdentity];
   __block NSUInteger callbacks = 0;
   [_manager products:^(NSDictionary *products, NSError *error) {
@@ -765,6 +773,7 @@
   }
   XCTAssertEqual(callbacks, 1u);
   [self waitForIdentityCallbacks];
+  XCTAssertEqual(cancelledCallbacks, 1u);
   [store stopMocking];
 }
 
@@ -1590,7 +1599,7 @@
     [completed fulfill];
   }];
   [self waitForExpectationsWithTimeout:1 handler:nil];
-  XCTAssertEqualObjects([_manager valueForKey:@"entitlements"], cached);
+  XCTAssertNil([_manager valueForKey:@"entitlements"]);
 }
 
 - (void)testIdentityRefreshRejectsMissingTimestamp {
@@ -2669,10 +2678,31 @@
     }
     [purchased fulfill];
   } copy];
+  NSMutableArray<QNAPIClientDictCompletionHandler> *accessReplies = [NSMutableArray new];
+  OCMStub([_mockClient launchRequest:QONRequestTriggerActualizePermissions completion:OCMOCK_ANY])
+    .andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained QNAPIClientDictCompletionHandler callback;
+      [invocation getArgument:&callback atIndex:3];
+      [accessReplies addObject:[callback copy]];
+    });
+  __block BOOL olderRefreshCompleted = NO;
+  if (mapped) {
+    [_manager actualizeEntitlements:^(NSDictionary *entitlements, NSError *error) {
+      XCTAssertNil(error);
+      XCTAssertTrue([entitlements[@"local"] isActive]);
+      olderRefreshCompleted = YES;
+    }];
+    XCTAssertEqual(accessReplies.count, 1u);
+  }
   [_manager handlePurchasedTransaction:transaction forProduct:product];
   [self waitForExpectationsWithTimeout:1 handler:nil];
-  OCMExpect(([_mockClient launchRequest:QONRequestTriggerActualizePermissions
-                          completion:[OCMArg invokeBlockWithArgs:[NSNull null], offline, nil]]));
+  if (mapped && accessReplies.count == 1) {
+    accessReplies.firstObject(@{@"success": @YES, @"data": @{
+      @"uid": @"installation_uid", @"timestamp": @2, @"permissions": @[]
+    }}, nil);
+    [self waitForIdentityCallbacks];
+    XCTAssertTrue(olderRefreshCompleted);
+  }
   XCTestExpectation *checked = [self expectationWithDescription:@"The current local access is still readable"];
   [_manager checkEntitlements:^(NSDictionary *entitlements, NSError *error) {
     if (mapped) {
@@ -2684,8 +2714,28 @@
     }
     [checked fulfill];
   }];
+  XCTAssertEqual(accessReplies.count, mapped ? 2u : 1u);
+  if (accessReplies.count == (mapped ? 2u : 1u)) {
+    accessReplies.lastObject(nil, offline);
+  }
   [self waitForExpectationsWithTimeout:1 handler:nil];
   XCTAssertTrue([[_manager valueForKey:@"needsEntitlementRefresh"] boolValue]);
+  if (mapped) {
+    XCTestExpectation *verified = [self expectationWithDescription:@"A later verified refresh updates access"];
+    [_manager actualizeEntitlements:^(NSDictionary *entitlements, NSError *error) {
+      XCTAssertNil(error);
+      XCTAssertNil(entitlements[@"local"]);
+      [verified fulfill];
+    }];
+    XCTAssertEqual(accessReplies.count, 3u);
+    if (accessReplies.count == 3) {
+      accessReplies.lastObject(@{@"success": @YES, @"data": @{
+        @"uid": @"installation_uid", @"timestamp": @3, @"permissions": @[]
+      }}, nil);
+    }
+    [self waitForExpectationsWithTimeout:1 handler:nil];
+    XCTAssertFalse([[_manager valueForKey:@"needsEntitlementRefresh"] boolValue]);
+  }
   OCMVerifyAll(_mockClient);
   [store stopMocking];
 }
@@ -3024,6 +3074,7 @@
                          purchaseOptions:nil userID:@"installation_uid" requestTrigger:QONRequestTriggerSyncHistoricalData
                              completion:[OCMArg invokeBlockWithArgs:reply, [NSNull null], nil]])).andReturn(request);
   OCMReject([store finishTransaction:transaction]);
+  OCMReject([_mockClient removeStoredPurchaseRequest:OCMOCK_ANY transactionId:@"restored-transaction"]);
   OCMExpect([_mockClient keepPurchaseRequestIfNotStored:request transactionID:@"restored-transaction"]);
   [_manager handlePurchasedTransaction:transaction forProduct:product];
   [self waitForIdentityCallbacks];

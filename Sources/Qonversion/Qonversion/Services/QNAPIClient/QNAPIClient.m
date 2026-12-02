@@ -371,11 +371,27 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
         }
       }
       [self storePurchaseRequests:purchases];
+      for (NSURLRequest *request in genericRequests) {
+        [self dataTaskWithRequest:request completion:nil];
+      }
+      NSData *pendingData = [self.localStorage loadObjectForKey:kStoredRequestsKey];
+      id pending = [QNKeyedArchiver unarchiveObjectWithData:pendingData];
+      NSMutableArray *remaining = [NSMutableArray new];
+      NSCountedSet *replayed = [[NSCountedSet alloc] initWithArray:storedRequests];
+      if ([pending isKindOfClass:NSArray.class]) {
+        for (id request in pending) {
+          if ([replayed countForObject:request] > 0) {
+            [replayed removeObject:request];
+          } else {
+            [remaining addObject:request];
+          }
+        }
+      }
+      NSData *remainingData = remaining.count ? [QNKeyedArchiver archivedDataWithObject:remaining] : nil;
+      [self.localStorage storeObject:remainingData forKey:kStoredRequestsKey];
+    } else {
+      [self.localStorage storeObject:nil forKey:kStoredRequestsKey];
     }
-    [self.localStorage storeObject:nil forKey:kStoredRequestsKey];
-  }
-  for (NSURLRequest *request in genericRequests) {
-    [self dataTaskWithRequest:request completion:nil];
   }
   [self processStorePurchasesRequests];
 }

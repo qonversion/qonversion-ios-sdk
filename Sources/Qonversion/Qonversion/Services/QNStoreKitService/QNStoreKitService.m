@@ -4,11 +4,14 @@
 #import "QONPromotionalOffer.h"
 #import "QONPurchaseOptions.h"
 
+static const NSTimeInterval kProductLookupRetryDelay = 1;
+
 @interface QNStoreKitService() <SKPaymentTransactionObserver, SKProductsRequestDelegate>
 
 // Use SKProduct.productIdentifier as hash for fast access to entities
 @property (nonatomic, strong, readonly) NSMutableDictionary<NSString *, NSArray<SKPaymentTransaction *> *> *processingTransactions;
 @property (nonatomic, strong, readonly) NSMutableDictionary<NSString *, SKProductsRequest *> *productRequests;
+@property (nonatomic, strong, readonly) NSMutableSet<NSString *> *retriedProductLookups;
 @property (nonatomic, strong, readonly) NSMutableDictionary<NSString *, SKProduct *> *products;
 @property (nonatomic, strong, readonly) NSMutableArray<QNStoreKitServiceReceiptFetchCompletionHandler> *receiptRefreshCompletionHandlers;
 @property (nonatomic, copy) NSString *purchasingCurrently;
@@ -38,6 +41,7 @@
     _delegate = delegate;
     _processingTransactions = [NSMutableDictionary new];
     _productRequests = [NSMutableDictionary new];
+    _retriedProductLookups = [NSMutableSet new];
     _products = [NSMutableDictionary new];
     _receiptRefreshCompletionHandlers = [NSMutableArray new];
     
@@ -202,6 +206,10 @@
         }
       }
       self.processingTransactions[productID] = kept.count > 0 ? [kept copy] : nil;
+      if (kept.count == 0) {
+        [self.productRequests removeObjectForKey:productID];
+        [self.retriedProductLookups removeObject:productID];
+      }
     }
   }
   if ([self.delegate respondsToSelector:@selector(handleRemovedTransactions:)]) {
@@ -287,6 +295,7 @@
     self.products[productID] = product;
     transactions = self.processingTransactions[productID];
     [self.productRequests removeObjectForKey:productID];
+    [self.retriedProductLookups removeObject:productID];
     [self.processingTransactions removeObjectForKey:productID];
   }
   for (SKPaymentTransaction *transaction in transactions) {
@@ -343,9 +352,7 @@
         self.processingTransactions[productIdentifier] = [transactions arrayByAddingObject:transaction];
       }
       if (!self.productRequests[productIdentifier]) {
-        request = [[SKProductsRequest alloc] initWithProductIdentifiers:[NSSet setWithObject:productIdentifier]];
-        self.productRequests[productIdentifier] = request;
-        request.delegate = self;
+        request = [self registerProductLookup:productIdentifier];
       }
     }
   }
@@ -375,18 +382,43 @@
   }
 }
 
+- (SKProductsRequest *)registerProductLookup:(NSString *)productIdentifier {
+  SKProductsRequest *request = [[SKProductsRequest alloc] initWithProductIdentifiers:[NSSet setWithObject:productIdentifier]];
+  request.delegate = self;
+  self.productRequests[productIdentifier] = request;
+  return request;
+}
+
 - (void)notifyTransactionsWithoutProductForRequest:(SKProductsRequest *)request {
   NSArray<SKPaymentTransaction *> *transactions;
+  NSString *productIdentifier;
+  SKProductsRequest *retry;
   @synchronized (self) {
-    NSString *productIdentifier = [self.productRequests allKeysForObject:request].firstObject;
+    productIdentifier = [self.productRequests allKeysForObject:request].firstObject;
     if (!productIdentifier) {
       return;
     }
     transactions = self.processingTransactions[productIdentifier];
     [self.productRequests removeObjectForKey:productIdentifier];
+    if (transactions.count && ![self.retriedProductLookups containsObject:productIdentifier]) {
+      [self.retriedProductLookups addObject:productIdentifier];
+      retry = [self registerProductLookup:productIdentifier];
+    }
   }
   if (transactions.count && [self.delegate respondsToSelector:@selector(handleTransactionsWithUnavailableProducts:)]) {
     [self.delegate handleTransactionsWithUnavailableProducts:transactions];
+  }
+  if (retry) {
+    __weak QNStoreKitService *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kProductLookupRetryDelay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+      QNStoreKitService *service = weakSelf;
+      @synchronized (service) {
+        if (service.productRequests[productIdentifier] == retry) {
+          [retry start];
+        }
+      }
+    });
   }
 }
 

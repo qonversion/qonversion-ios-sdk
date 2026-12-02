@@ -769,6 +769,27 @@
   OCMVerifyAll(self.mockService);
 }
 
+- (void)testConfigListKeepsTheIdentityErrorBetweenSnapshotAndRegistration {
+  [self stubUserStableAndImmediatePropertiesFlush];
+  NSError *identityError = [NSError errorWithDomain:@"test-identity" code:46 userInfo:nil];
+  id keys = OCMPartialMock([NSMutableArray arrayWithObject:@"ctx"]);
+  OCMStub([keys copy]).andDo(^(NSInvocation *invocation) {
+    [self.manager userChangingRequestFailedWithError:identityError];
+  }).andReturn(@[@"ctx"]);
+  OCMReject([self.mockService loadRemoteConfigList:OCMOCK_ANY includeEmptyContextKey:NO completion:OCMOCK_ANY]);
+
+  XCTestExpectation *failed = [self expectationWithDescription:@"The list receives the identity error"];
+  [self.manager obtainRemoteConfigListWithContextKeys:keys includeEmptyContextKey:NO
+                                           completion:^(QONRemoteConfigList *configs, NSError *error) {
+    XCTAssertNil(configs);
+    XCTAssertEqualObjects(error, identityError);
+    [failed fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerifyAll(self.mockService);
+  [keys stopMocking];
+}
+
 - (void)testCachedConfigCancelsIfIdentityBecomesUnstableBeforeDelivery {
   [self assertCachedConfigCancelledWhenInstabilityStartsForList:NO];
 }

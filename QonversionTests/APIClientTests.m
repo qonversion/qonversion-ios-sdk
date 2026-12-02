@@ -2,6 +2,9 @@
 #import <OCMock/OCMock.h>
 #import "QNTestConstants.h"
 #import "QNAPIClient.h"
+#import "QNAPIConstants.h"
+#import "QNKeyedArchiver.h"
+#import "QNLocalStorage.h"
 #import "QNRequestSerializer.h"
 
 #import "Helpers/XCTestCase+TestJSON.h"
@@ -10,6 +13,7 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
 
 @interface QNAPIClient (Private)
 - (NSDictionary *)enrichParameters:(NSDictionary *)parameters;
+- (void)storeRequestIfNeeded:(NSURLRequest *)request;
 
 - (void)dataTaskWithRequest:(NSURLRequest *)request
                  completion:(void (^)(NSDictionary * _Nullable dict, NSError * _Nullable error))completion;
@@ -62,6 +66,35 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   XCTAssertNotNil(result[@"q_uid"]);
   XCTAssertNotNil(result[@"client_uid"]);
   XCTAssertNotNil(result[@"version"]);
+}
+
+- (void)testStoredAttributionRemainsQueuedUntilReplayBegins {
+  NSURLRequest *queued = [NSURLRequest requestWithURL:[NSURL URLWithString:@"https://example.test/attribution"]];
+  NSMutableURLRequest *next = [queued mutableCopy];
+  [next setValue:@"new-attribution" forHTTPHeaderField:@"test-request"];
+  __block NSData *archive = [QNKeyedArchiver archivedDataWithObject:@[queued]];
+  id storage = OCMProtocolMock(@protocol(QNLocalStorage));
+  _client.localStorage = storage;
+  OCMStub([storage loadObjectForKey:kStoredRequestsKey]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value = archive;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([storage storeObject:OCMOCK_ANY forKey:kStoredRequestsKey]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value;
+    [invocation getArgument:&value atIndex:2];
+    archive = value;
+  });
+
+  id transport = OCMPartialMock(_client);
+  OCMExpect([transport dataTaskWithRequest:queued completion:nil]).andDo(^(NSInvocation *invocation) {
+    XCTAssertEqualObjects([QNKeyedArchiver unarchiveObjectWithData:archive], (@[queued]));
+    [self.client storeRequestIfNeeded:next];
+  });
+
+  [_client processStoredRequests];
+  OCMVerifyAll(transport);
+  XCTAssertEqualObjects([QNKeyedArchiver unarchiveObjectWithData:archive], (@[next]));
+  [transport stopMocking];
 }
 
 - (void)testThatClientSendsRequest {

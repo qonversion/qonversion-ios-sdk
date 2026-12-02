@@ -76,7 +76,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   }
 
   for (QONRemoteConfigListRequestData *listRequest in requestsToSend) {
-    [self loadRemoteConfigList:listRequest states:nil];
+    [self loadRemoteConfigList:listRequest states:nil identityFailureGeneration:0];
   }
 }
 
@@ -414,34 +414,31 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 
 - (void)obtainRemoteConfigListWithContextKeys:(NSArray<NSString *> *)contextKeys includeEmptyContextKey:(BOOL)includeEmptyContextKey completion:(QONRemoteConfigListCompletionHandler)completion {
   NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *states;
+  NSUInteger identityFailureGeneration;
   @synchronized (self) {
     states = self.loadingStates;
+    identityFailureGeneration = self.identityFailureGeneration;
   }
   QONRemoteConfigListRequestData *request = [[QONRemoteConfigListRequestData alloc] initWithContextKeys:contextKeys includeEmptyContextKey:includeEmptyContextKey completion:completion];
-  [self loadRemoteConfigList:request states:states];
+  [self loadRemoteConfigList:request states:states identityFailureGeneration:identityFailureGeneration];
 }
 
 - (void)obtainRemoteConfigList:(QONRemoteConfigListCompletionHandler)completion {
   NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *states;
-  @synchronized (self) {
-    states = self.loadingStates;
-  }
-  QONRemoteConfigListRequestData *request = [[QONRemoteConfigListRequestData alloc] initWithCompletion:completion];
-  [self loadRemoteConfigList:request states:states];
-}
-
-- (void)loadRemoteConfigList:(QONRemoteConfigListRequestData *)request states:(NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *)states {
-  BOOL queuedRequest = states == nil;
-  BOOL current;
   NSUInteger identityFailureGeneration;
   @synchronized (self) {
+    states = self.loadingStates;
     identityFailureGeneration = self.identityFailureGeneration;
-    current = queuedRequest || self.loadingStates == states;
   }
-  if (!current) {
-    run_block_on_main(request.completion, nil, [self targetingCancellationError]);
-    return;
-  }
+  QONRemoteConfigListRequestData *request = [[QONRemoteConfigListRequestData alloc] initWithCompletion:completion];
+  [self loadRemoteConfigList:request states:states identityFailureGeneration:identityFailureGeneration];
+}
+
+- (void)loadRemoteConfigList:(QONRemoteConfigListRequestData *)request
+                     states:(NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *)states
+  identityFailureGeneration:(NSUInteger)identityFailureGeneration {
+  BOOL queuedRequest = states == nil;
+  NSUInteger registeredFailureGeneration = 0;
   QNProductCenterManager *productCenter = self.productCenterManager;
   NSUUID *requestID = [NSUUID UUID];
   BOOL stable;
@@ -474,6 +471,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
         }
         registered = self.loadingStates == requestStates;
         if (registered) {
+          registeredFailureGeneration = self.identityFailureGeneration;
           self.activeRequests[requestID] = [^(NSError *error) { request.completion(nil, error); } copy];
         }
       }
@@ -538,7 +536,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
           callback(nil, [self targetingCancellationError]);
         } else if (invalidated) {
           if ([self takeActiveRequest:requestID]) {
-            [self loadRemoteConfigList:request states:requestStates];
+            [self loadRemoteConfigList:request states:requestStates identityFailureGeneration:registeredFailureGeneration];
           }
         } else {
           [self.userPropertiesManager forceSendProperties:nil];

@@ -138,6 +138,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, assign) NSUInteger publishedLaunchOutcomeSequence;
 @property (nonatomic, assign) NSUInteger publishedRestoreSequence;
 @property (nonatomic, assign) NSUInteger publishedAccessSequence;
+@property (nonatomic, assign) NSUInteger localAccessPublicationSequence;
 @property (nonatomic, assign) NSUInteger minimumIdentityAccessSequence;
 @property (nonatomic, assign) BOOL hasLocallyCalculatedEntitlements;
 @property (nonatomic, assign) NSUInteger publishedPurchaseSequence;
@@ -336,13 +337,14 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     NSError *newerOrdinaryError;
     @synchronized (manager) {
       BOOL permissionsRefresh = QNLaunchPublishesAccess(requestTrigger);
-      NSUInteger publishedSequence = permissionsRefresh ? manager.publishedAccessSequence : manager.publishedLaunchSequence;
-      BOOL olderAccess = permissionsRefresh && sequence < manager.publishedAccessSequence;
+      NSUInteger publishedSequence = permissionsRefresh ? [manager latestAccessPublicationSequence] : manager.publishedLaunchSequence;
+      BOOL olderAccess = permissionsRefresh && sequence < publishedSequence;
       BOOL suppliesCatalog = requestTrigger == QONRequestTriggerInit && !error &&
         [manager canApplyCatalogData:data sequence:sequence];
       BOOL currentGeneration = generation == manager.identityGeneration;
       obsolete = !currentGeneration || (sequence < publishedSequence && !suppliesCatalog);
-      if (requestTrigger == QONRequestTriggerIdentify && currentGeneration && olderAccess &&
+      if (requestTrigger == QONRequestTriggerIdentify && currentGeneration && sequence < manager.publishedAccessSequence &&
+          !manager.hasLocallyCalculatedEntitlements &&
           [manager.launchResult.uid isEqualToString:[manager.userInfoService obtainUserID]]) {
         newerIdentifyResult = manager.launchResult;
         if (manager.publishedAccessSequence > manager.entitlementRefreshAfterSequence) {
@@ -352,6 +354,10 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       } else if (obsolete && currentGeneration && requestTrigger != QONRequestTriggerIdentify &&
                  requestTrigger != QONRequestTriggerProducts) {
         newerOrdinaryResult = manager.launchResult;
+        if (permissionsRefresh && manager.hasLocallyCalculatedEntitlements && !newerOrdinaryResult) {
+          newerOrdinaryResult = [QONLaunchResult new];
+          newerOrdinaryResult.entitlements = manager.entitlements;
+        }
         newerOrdinaryError = permissionsRefresh ? nil : manager.launchError;
       }
       if (!obsolete) {
@@ -552,8 +558,6 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           if (verifiesIdentityAccess) {
             acceptedGeneration = [manager advanceIdentityGeneration];
             manager.minimumIdentityAccessSequence = manager.launchSequence + 1;
-          }
-          if (changesAccessScope) {
             [manager resetActualPermissionsCache];
             manager.launchResult.entitlements = @{};
           }
@@ -694,6 +698,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   self.launchResult.offerings = nil;
   self.productsRetryInProgress = NO;
   self.publishedAccessSequence = 0;
+  self.localAccessPublicationSequence = 0;
   self.minimumIdentityAccessSequence = 0;
   self.hasLocallyCalculatedEntitlements = NO;
   self.publishedPurchaseSequence = 0;
@@ -1189,7 +1194,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   }
   // A restore can discover a different account. Other access refreshes can only update the current one.
   BOOL restoresCurrentAccount = !result.uid.length || [result.uid isEqualToString:[self.userInfoService obtainUserID]];
-  return !restoresCurrentAccount || sequence >= self.publishedAccessSequence;
+  return !restoresCurrentAccount || sequence >= [self latestAccessPublicationSequence];
 }
 
 - (void)restoreTransactions:(QNRestoreCompletionHandler)completion {
@@ -1682,7 +1687,7 @@ identityGeneration:(NSUInteger)generation
       id initialCatalog = requestTrigger == QONRequestTriggerInit && [dict isKindOfClass:NSDictionary.class] ? dict[@"data"] : nil;
       @synchronized (manager) {
         NSUInteger publishedSequence = restoreLaunch ? MAX(manager.publishedRestoreSequence, manager.publishedPurchaseSequence) :
-          (permissionsRefresh ? manager.publishedAccessSequence : manager.publishedLaunchSequence);
+          (permissionsRefresh ? [manager latestAccessPublicationSequence] : manager.publishedLaunchSequence);
         BOOL suppliesCatalog = !error && [manager canApplyCatalogData:initialCatalog sequence:sequence];
         obsolete = generation != manager.identityGeneration || (sequence < publishedSequence && !suppliesCatalog);
       }
@@ -1741,7 +1746,7 @@ identityGeneration:(NSUInteger)generation
 
       @synchronized (manager) {
         NSUInteger publishedSequence = restoreLaunch ? MAX(manager.publishedRestoreSequence, manager.publishedPurchaseSequence) :
-          (permissionsRefresh ? manager.publishedAccessSequence : manager.publishedLaunchSequence);
+          (permissionsRefresh ? [manager latestAccessPublicationSequence] : manager.publishedLaunchSequence);
         BOOL suppliesCatalog = [manager canApplyCatalogData:initialCatalog sequence:sequence];
         obsolete = generation != manager.identityGeneration || (sequence < publishedSequence && !suppliesCatalog);
         if (!obsolete && !restoreLaunch && sequence >= publishedSequence) {
@@ -2161,7 +2166,7 @@ identityGeneration:(NSUInteger)generation
     } else {
       self.publishedPurchaseSequence = MAX(self.publishedPurchaseSequence, sequence);
       NSDictionary<NSString *, QONEntitlement *> *entitlements = launchResult.entitlements;
-      if (sequence >= self.publishedAccessSequence) {
+      if (sequence >= [self latestAccessPublicationSequence]) {
         [self preserveCatalogInResult:launchResult data:data sequence:sequence];
         self.publishedLaunchSequence = MAX(self.publishedLaunchSequence, sequence);
         self.publishedAccessSequence = sequence;
@@ -2654,6 +2659,10 @@ identityGeneration:(NSUInteger)generation
   return NO;
 }
 
+- (NSUInteger)latestAccessPublicationSequence {
+  return MAX(self.publishedAccessSequence, self.localAccessPublicationSequence);
+}
+
 - (void)storeEntitlements:(NSDictionary<NSString *, QONEntitlement *> *)entitlements {
   self.entitlements = entitlements;
   self.hasLocallyCalculatedEntitlements = NO;
@@ -2845,7 +2854,10 @@ identityGeneration:(NSUInteger)generation
   NSDictionary<NSString *, QONEntitlement *> *resultEntitlementsCopy = [resultEntitlements copy];
 
   [self storeEntitlements:resultEntitlementsCopy];
+  self.launchResult.entitlements = resultEntitlementsCopy;
   self.hasLocallyCalculatedEntitlements = YES;
+  // An in-flight response predates this grant, even if it started after the purchase.
+  self.localAccessPublicationSequence = ++self.launchSequence;
 
   return resultEntitlementsCopy;
 }

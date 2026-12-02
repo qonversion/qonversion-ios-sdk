@@ -79,6 +79,50 @@
   [queue stopMocking];
 }
 
+- (void)testPendingPurchaseRetriesProductLookupAfterFailure {
+  id delegate = OCMProtocolMock(@protocol(QNStoreKitServiceDelegate));
+  id queue = OCMClassMock([SKPaymentQueue class]);
+  OCMStub([queue defaultQueue]).andReturn(queue);
+  QNStoreKitService *service = [[QNStoreKitService alloc] initWithDelegate:delegate];
+  id product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"example");
+  id payment = OCMClassMock([SKPayment class]);
+  OCMStub([payment productIdentifier]).andReturn(@"example");
+  id transaction = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([transaction payment]).andReturn(payment);
+  OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  id failedRequest = OCMClassMock([SKProductsRequest class]);
+  [service setValue:[@{@"example": @[transaction]} mutableCopy] forKey:@"processingTransactions"];
+  [service setValue:[@{@"example": failedRequest} mutableCopy] forKey:@"productRequests"];
+  OCMExpect([delegate handleTransactionsWithUnavailableProducts:@[transaction]]);
+  NSError *offline = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil];
+
+  [(id<SKRequestDelegate>)service request:failedRequest didFailWithError:offline];
+  SKProductsRequest *retry = [service valueForKey:@"productRequests"][@"example"];
+  XCTAssertNotNil(retry);
+  XCTAssertNotEqual(retry, failedRequest);
+  if (!retry || retry == failedRequest) {
+    [queue stopMocking];
+    return;
+  }
+  XCTestExpectation *retryStarted = [self expectationWithDescription:@"The product lookup retries without another transaction update"];
+  id retryObserver = OCMPartialMock(retry);
+  OCMExpect([(SKProductsRequest *)retryObserver start]).andDo(^(NSInvocation *invocation) {
+    [retryStarted fulfill];
+  });
+  [self waitForExpectationsWithTimeout:3 handler:nil];
+  OCMVerifyAll(retryObserver);
+  [retryObserver stopMocking];
+
+  OCMExpect([delegate handlePurchasedTransaction:transaction forProduct:product]);
+  [service cacheProductAndProcessWaitingTransactions:product];
+
+  OCMVerifyAll(delegate);
+  XCTAssertEqual([[service valueForKey:@"processingTransactions"] count], 0u);
+  XCTAssertEqual([[service valueForKey:@"productRequests"] count], 0u);
+  [queue stopMocking];
+}
+
 - (void)testRemovedTransactionDoesNotResumeWhenItsProductArrives {
   id delegate = OCMProtocolMock(@protocol(QNStoreKitServiceDelegate));
   id queue = OCMClassMock([SKPaymentQueue class]);
