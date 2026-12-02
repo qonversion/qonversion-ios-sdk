@@ -438,6 +438,40 @@
   [self waitForExpectationsWithTimeout:1 handler:nil];
 }
 
+- (void)testLogoutCancelsUncommittedIdentifyAndPreservesCurrentOfferings {
+  _manager.launchingFinished = YES;
+  _manager.launchResult = [QNMapper fillLaunchResult:@{@"uid": @"installation_uid", @"timestamp": @1}];
+  QONOfferings *original = [QONOfferings new];
+  _manager.launchResult.offerings = original;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  __block QNIdentityCompletionHandler identityReply;
+  OCMStub([_mockIdentityManager identify:@"login" completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNIdentityCompletionHandler reply;
+    [invocation getArgument:&reply atIndex:3];
+    identityReply = [reply copy];
+  });
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"The identify never applies"];
+  [_manager identify:@"login" completion:^(QONUser *user, NSError *error) {
+    XCTAssertNil(user);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [cancelled fulfill];
+  }];
+  [_manager logout];
+  OCMReject([_mockUserInfoService storeIdentity:@"linked_uid"]);
+  XCTAssertNotNil(identityReply);
+  if (identityReply) {
+    identityReply(@"linked_uid", nil);
+  }
+  XCTestExpectation *unchanged = [self expectationWithDescription:@"The anonymous offerings remain available"];
+  [_manager offerings:^(QONOfferings *offerings, NSError *error) {
+    XCTAssertEqual(offerings, original);
+    XCTAssertNil(error);
+    [unchanged fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerifyAll(_mockUserInfoService);
+}
+
 - (void)testInlineProductsRateLimitReleasesTheLockBeforeResumingTargeting {
   _manager.launchingFinished = YES;
   [_manager setApiClient:_mockClient];
@@ -3209,15 +3243,21 @@
                          userID:@"installation_uid" requestTrigger:QONRequestTriggerPurchase
                      completion:[OCMArg invokeBlockWithArgs:accepted, [NSNull null], nil]]));
   OCMExpect([store finishTransaction:transaction]);
-  XCTestExpectation *purchased = [self expectationWithDescription:@"Accepted purchase completes without anonymous access"];
+  XCTestExpectation *purchased = [[XCTestExpectation alloc] initWithDescription:@"The purchase waits for its verified access"];
+  __block NSUInteger purchaseCallbacks = 0;
   NSMutableDictionary *buyers = [_manager valueForKey:@"purchasingBlocks"];
   buyers[@"example"] = [^(QONPurchaseResult *result) {
     XCTAssertTrue(result.isSuccessful);
-    XCTAssertEqual(result.entitlements.count, 0u);
+    XCTAssertTrue(result.entitlements[@"linked"].isActive);
+    XCTAssertNil(result.entitlements[@"anonymous"]);
+    purchaseCallbacks++;
     [purchased fulfill];
   } copy];
   [_manager handlePurchasedTransaction:transaction forProduct:product];
-  [self waitForExpectationsWithTimeout:1 handler:nil];
+  [self waitForIdentityCallbacks];
+  [self waitForIdentityCallbacks];
+  OCMVerify([store finishTransaction:transaction]);
+  XCTAssertEqual(purchaseCallbacks, 0u);
 
   NSDictionary *fresh = @{@"success": @YES, @"data": @{
     @"uid": @"installation_uid", @"timestamp": @3, @"permissions": @[@{@"id": @"linked", @"active": @YES}]
@@ -3227,7 +3267,7 @@
   if (identifyReply) {
     identifyReply(@{@"success": @YES, @"data": @{@"uid": @"installation_uid", @"timestamp": @2, @"permissions": @[]}}, nil);
   }
-  [self waitForIdentityCallbacks];
+  XCTAssertEqual([XCTWaiter waitForExpectations:@[purchased] timeout:1], XCTWaiterResultCompleted);
   XCTAssertTrue(_manager.launchResult.entitlements[@"linked"].isActive);
   OCMVerifyAll(_mockClient);
   OCMVerifyAll(_mockLocalStorage);
@@ -3256,18 +3296,26 @@
                          purchaseOptions:nil userID:@"installation_uid" requestTrigger:QONRequestTriggerPurchase
                              completion:[OCMArg invokeBlockWithArgs:accepted, [NSNull null], nil]]));
   OCMExpect([store finishTransaction:transaction]);
-  OCMExpect([_mockClient launchRequest:QONRequestTriggerActualizePermissions completion:OCMOCK_ANY]);
+  __block QNAPIClientDictCompletionHandler accessReply;
+  OCMExpect([_mockClient launchRequest:QONRequestTriggerActualizePermissions completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler reply;
+    [invocation getArgument:&reply atIndex:3];
+    accessReply = [reply copy];
+  });
   __block NSUInteger callbacks = 0;
   NSMutableDictionary *purchasing = [_manager valueForKey:@"purchasingBlocks"];
   purchasing[@"example"] = [^(QONPurchaseResult *result) {
     XCTAssertTrue(result.isSuccessful);
-    XCTAssertNotNil(result.entitlements[@"verified"]);
+    XCTAssertTrue(result.entitlements[@"new-access"].isActive);
+    XCTAssertNil(result.entitlements[@"verified"]);
     callbacks++;
   } copy];
   [_manager handlePurchasedTransaction:transaction forProduct:product];
   [self waitForIdentityCallbacks];
   [self waitForIdentityCallbacks];
-  XCTAssertEqual(callbacks, 1u);
+  XCTAssertEqual(callbacks, 0u);
+  XCTAssertNotNil(accessReply);
+  OCMVerify([store finishTransaction:transaction]);
   XCTAssertNotNil(_manager.launchResult.entitlements[@"verified"]);
   XCTAssertTrue([[_manager valueForKey:@"needsEntitlementRefresh"] boolValue]);
 
@@ -3285,6 +3333,11 @@
   [self waitForIdentityCallbacks];
   XCTAssertTrue(_manager.launchResult.entitlements[@"new-access"].isActive);
   XCTAssertFalse([[_manager valueForKey:@"needsEntitlementRefresh"] boolValue]);
+  if (accessReply) {
+    accessReply(@{@"success": @YES, @"data": @{@"uid": @"installation_uid", @"timestamp": @2, @"permissions": @[]}}, nil);
+  }
+  [self waitForIdentityCallbacks];
+  XCTAssertEqual(callbacks, 1u);
   OCMVerifyAll(_mockClient);
   OCMVerifyAll(store);
   [store stopMocking];
@@ -3821,11 +3874,20 @@
   XCTAssertEqual(replayCount, 0u);
   XCTAssertEqual(liveCallbacks, 0u);
   if (liveReplies.count == 1) {
-    liveReplies[0](nil, offline);
+    liveReplies[0](nil, [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]);
+  }
+  XCTAssertEqual(replayCount, 1u);
+  XCTAssertEqual(liveCallbacks, 0u);
+  NSDictionary *liveFollowUpBody = [NSJSONSerialization JSONObjectWithData:replayedRequest.HTTPBody ?: [NSData data]
+                                                                     options:0 error:nil];
+  XCTAssertEqualObjects(liveFollowUpBody[@"receipt"], @"updated-receipt");
+  XCTAssertEqualObjects(liveFollowUpBody[@"q_uid"], @"original_uid");
+  if (replayReply) {
+    replayReply(nil, offline);
   }
   XCTAssertEqual(liveCallbacks, 2u);
   [client processStorePurchasesRequests];
-  XCTAssertEqual(replayCount, 1u);
+  XCTAssertEqual(replayCount, 2u);
   NSDictionary *firstReplayBody = [NSJSONSerialization JSONObjectWithData:replayedRequest.HTTPBody ?: [NSData data]
                                                                     options:0 error:nil];
   XCTAssertEqualObjects(firstReplayBody[@"receipt"], @"updated-receipt");
@@ -3848,14 +3910,14 @@
   XCTAssertNotNil(replayReply);
   if (storedReplayFails && replayReply) {
     replayReply(nil, offline);
-    XCTAssertEqual(replayCount, 2u);
+    XCTAssertEqual(replayCount, 3u);
     XCTAssertEqual(joined, 0u);
     NSDictionary *wire = [NSJSONSerialization JSONObjectWithData:replayedRequest.HTTPBody ?: [NSData data]
                                                            options:0 error:nil];
     XCTAssertEqualObjects(wire[@"receipt"], @"latest-receipt");
     XCTAssertEqualObjects(wire[@"q_uid"], @"original_uid");
   }
-  if (replayReply && (!storedReplayFails || replayCount == 2)) {
+  if (replayReply && (!storedReplayFails || replayCount == 3)) {
     replayReply(@{@"success": @YES, @"data": @{@"uid": @"original_uid"}}, nil);
   }
   XCTAssertEqual(joined, 2u);

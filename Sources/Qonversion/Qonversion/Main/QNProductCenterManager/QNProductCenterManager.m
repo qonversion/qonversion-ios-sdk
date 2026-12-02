@@ -654,7 +654,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           BOOL changesAccessScope = changesUID || changesExternalIdentity;
           BOOL verifiesIdentityAccess = changesAccessScope || revalidatesCachedIdentity;
           if (verifiesIdentityAccess) {
-            acceptedGeneration = [manager advanceIdentityGeneration];
+            acceptedGeneration = [manager advanceIdentityGenerationClearingOfferings:YES];
             manager.minimumIdentityAccessSequence = manager.launchSequence + 1;
             [manager resetActualPermissionsCache];
             manager.launchResult.entitlements = @{};
@@ -752,7 +752,8 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       });
       return;
     }
-    [self advanceIdentityGeneration];
+    refreshAfterLogout = changedUID || hadIdentity;
+    [self advanceIdentityGenerationClearingOfferings:refreshAfterLogout];
     interruptedIdentity = self.identityInProgress;
     self.pendingIdentityUserID = nil;
     [self resetActiveIdentity];
@@ -768,7 +769,6 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       NSString *userID = [self.userInfoService obtainUserID];
       [[QNAPIClient shared] setUserID:userID];
     }
-    refreshAfterLogout = changedUID || hadIdentity;
     if (refreshAfterLogout) {
       self.unhandledLogoutAvailable = YES;
       self.needsEntitlementRefresh = YES;
@@ -806,13 +806,15 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   self.activeIdentityUserID = nil;
 }
 
-- (NSUInteger)advanceIdentityGeneration {
-  QONLaunchResult *cached = [self cachedLaunchResult];
-  if (cached.offerings) {
-    cached.offerings = nil;
-    [self.persistentStorage storeObject:cached forKey:kLaunchResult];
+- (NSUInteger)advanceIdentityGenerationClearingOfferings:(BOOL)clearOfferings {
+  if (clearOfferings) {
+    QONLaunchResult *cached = [self cachedLaunchResult];
+    if (cached.offerings) {
+      cached.offerings = nil;
+      [self.persistentStorage storeObject:cached forKey:kLaunchResult];
+    }
+    self.launchResult.offerings = nil;
   }
-  self.launchResult.offerings = nil;
   self.productsRetryInProgress = NO;
   self.publishedAccessSequence = 0;
   self.localAccessPublicationSequence = 0;
@@ -2384,8 +2386,6 @@ identityGeneration:(NSUInteger)generation
       // The purchase was accepted. Refresh its access separately.
       self.publishedPurchaseSequence = MAX(self.publishedPurchaseSequence, sequence);
       refreshAccess = YES;
-      NSDictionary *entitlements = [self getActualEntitlementsForDefaultState:NO] ?: @{};
-      purchaseResult = [QONPurchaseResult successWithEntitlements:entitlements transaction:transaction];
     } else {
       self.publishedPurchaseSequence = MAX(self.publishedPurchaseSequence, sequence);
       NSDictionary<NSString *, QONEntitlement *> *entitlements = launchResult.entitlements;
@@ -2417,9 +2417,17 @@ identityGeneration:(NSUInteger)generation
   @synchronized (self) {
     BOOL ownerIsActive = [uid isEqualToString:[self.userInfoService obtainUserID]];
     BOOL current = generation == self.identityGeneration && ownerIsActive;
+    BOOL awaitsAccess = current && !purchaseError && !verifiedAccess;
+    if (awaitsAccess && (ownsBuyer || (!buyer && self.deferredPurchasesListener))) {
+      [self waitForVerifiedAccessAfterSequence:self.launchSequence transaction:transaction scope:scope
+                                         buyer:ownsBuyer ? buyer : nil];
+    }
     if (ownerIsActive && (refreshAccess || (!current && !purchaseError))) {
       [self refreshEntitlementsForActiveOwner:uid];
       current = generation == self.identityGeneration && [uid isEqualToString:[self.userInfoService obtainUserID]];
+    }
+    if (awaitsAccess) {
+      return;
     }
     if (ownsBuyer) {
       deliver = ^{ buyer(current ? purchaseResult : [QONPurchaseResult errorWithError:[self identityCancellationError]]); };
@@ -2433,6 +2441,32 @@ identityGeneration:(NSUInteger)generation
   if (deliver) {
     [self completeIdentityBoundDelivery:deliver];
   }
+}
+
+- (void)waitForVerifiedAccessAfterSequence:(NSUInteger)sequence transaction:(SKPaymentTransaction *)transaction
+                                    scope:(QNStoreKitPurchaseScope *)scope buyer:(QONPurchaseResultCompletionHandler)buyer {
+  __weak QNProductCenterManager *weakSelf = self;
+  QONEntitlementsCompletionHandler completion = ^(NSDictionary *entitlements, NSError *error) {
+    QNProductCenterManager *manager = weakSelf;
+    QONPurchaseResult *result;
+    @synchronized (manager) {
+      BOOL current = scope.generation == manager.identityGeneration && [scope.uid isEqual:[manager.userInfoService obtainUserID]];
+      if (!current) {
+        result = [QONPurchaseResult errorWithError:[manager identityCancellationError]];
+      } else if (manager.publishedAccessSequence > sequence && !manager.hasLocallyCalculatedEntitlements) {
+        NSDictionary *verified = [manager getActualEntitlementsForDefaultState:NO] ?: @{};
+        result = [QONPurchaseResult successWithEntitlements:verified transaction:transaction];
+      } else {
+        result = [QONPurchaseResult errorWithError:error ?: [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]];
+      }
+    }
+    if (buyer) {
+      buyer(result);
+    } else if (result.isSuccessful) {
+      [manager.deferredPurchasesListener deferredPurchaseCompleted:result];
+    }
+  };
+  [self.entitlementsBlocks addObject:[completion copy]];
 }
 
 - (void)handleRemovedTransactions:(NSArray<SKPaymentTransaction *> *)transactions {
@@ -3035,7 +3069,7 @@ identityGeneration:(NSUInteger)generation
     }
     QONVERSION_LOG(@"🔄 Restore: user switch detected");
 
-    generation = [self advanceIdentityGeneration];
+    generation = [self advanceIdentityGenerationClearingOfferings:YES];
     NSString *activeID = self.activeIdentityUserID;
     cancelled = activeID ? [self takeIdentityCompletions:activeID] : nil;
     if ([self.pendingIdentityUserID isEqualToString:activeID]) {

@@ -89,6 +89,12 @@
   });
 }
 
+- (void)waitForTargetingDelivery {
+  XCTestExpectation *checkpoint = [self expectationWithDescription:@"The main queue processed the targeting continuation"];
+  dispatch_async(dispatch_get_main_queue(), ^{ [checkpoint fulfill]; });
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+}
+
 - (void)seedCachedConfigs {
   QONRemoteConfigLoadingState *emptyKeyState = [QONRemoteConfigLoadingState new];
   emptyKeyState.loadedConfig = OCMClassMock([QONRemoteConfig class]);
@@ -1015,6 +1021,7 @@
   });
   __block NSUInteger callbacks = 0;
   XCTestExpectation *cancelled = [self expectationWithDescription:@"Retry was cancelled"];
+  cancelled.assertForOverFulfill = YES;
   [self.manager obtainRemoteConfigWithContextKey:@"paywall" completion:^(QONRemoteConfig *config, NSError *error) {
     XCTAssertNil(config);
     XCTAssertEqual(error.code, NSURLErrorCancelled);
@@ -1030,6 +1037,7 @@
   [self.manager userHasBeenChanged];
   [self waitForExpectationsWithTimeout:1 handler:nil];
   replies[1](nil, [NSError errorWithDomain:@"test" code:42 userInfo:nil]);
+  [self waitForTargetingDelivery];
   XCTAssertEqual(callbacks, 1u);
 }
 
@@ -1153,6 +1161,7 @@
   OCMReject([self.mockService loadRemoteConfigList:OCMOCK_ANY]);
   __block NSUInteger callbacks = 0;
   XCTestExpectation *cancelled = [self expectationWithDescription:@"List was cancelled while waiting for properties"];
+  cancelled.assertForOverFulfill = YES;
   [self.manager obtainRemoteConfigList:^(QONRemoteConfigList *configs, NSError *error) {
     XCTAssertNil(configs);
     XCTAssertEqual(error.code, NSURLErrorCancelled);
@@ -1165,6 +1174,7 @@
   if (flushed) {
     flushed();
   }
+  [self waitForTargetingDelivery];
   XCTAssertEqual(callbacks, 1u);
   OCMVerifyAll(self.mockService);
 }

@@ -7,6 +7,7 @@
 #import "QNKeyedArchiver.h"
 #import "QNLocalStorage.h"
 #import "QNRequestSerializer.h"
+#import "QONErrors.h"
 
 #import "Helpers/XCTestCase+TestJSON.h"
 
@@ -107,10 +108,22 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
 }
 
 - (void)testLegacyMigrationRecoversAUsableReceiptForTheFirstOwner {
+  [self assertLegacyMigrationPreservesTheReceiptWithFirstReceipt:nil];
+}
+
+- (void)testLegacyMigrationRetriesWithADistinctReceiptOfTheFirstOwner {
+  [self assertLegacyMigrationPreservesTheReceiptWithFirstReceipt:@"stale-receipt"];
+}
+
+- (void)assertLegacyMigrationPreservesTheReceiptWithFirstReceipt:(NSString *)firstReceipt {
   NSURL *url = [NSURL URLWithString:@"https://example.test/v1/user/purchase"];
   NSDictionary *purchase = @{@"transaction_id": @"transaction"};
   NSMutableURLRequest *empty = [NSMutableURLRequest requestWithURL:url];
-  empty.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"q_uid": @"first_uid", @"purchase": purchase} options:0 error:nil];
+  NSMutableDictionary *firstBody = [@{@"q_uid": @"first_uid", @"purchase": purchase} mutableCopy];
+  if (firstReceipt) {
+    firstBody[@"receipt"] = firstReceipt;
+  }
+  empty.HTTPBody = [NSJSONSerialization dataWithJSONObject:firstBody options:0 error:nil];
   NSMutableURLRequest *other = [empty mutableCopy];
   other.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"q_uid": @"other_uid", @"purchase": purchase,
     @"receipt": @"different-owner-receipt"} options:0 error:nil];
@@ -125,7 +138,11 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
     __unsafe_unretained NSData *value = legacy;
     [invocation setReturnValue:&value];
   });
-  OCMStub([storage storeObject:nil forKey:kStoredRequestsKey]).andDo(^(NSInvocation *invocation) { legacy = nil; });
+  OCMStub([storage storeObject:OCMOCK_ANY forKey:kStoredRequestsKey]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value;
+    [invocation getArgument:&value atIndex:2];
+    legacy = value;
+  });
   OCMStub([storage loadObjectForKey:kKeyQUserDefaultsStoredPurchasesRequests]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained NSData *value = keyed;
     [invocation setReturnValue:&value];
@@ -136,16 +153,39 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
     keyed = value;
   });
   id transport = OCMPartialMock(_client);
-  OCMExpect([transport dataTaskWithRequest:OCMOCK_ANY completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+  NSMutableArray<NSURLRequest *> *sent = [NSMutableArray new];
+  NSMutableArray<QNAPIClientDictCompletionHandler> *replies = [NSMutableArray new];
+  OCMStub([transport dataTaskWithRequest:OCMOCK_ANY completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained NSURLRequest *request;
     [invocation getArgument:&request atIndex:2];
-    XCTAssertEqualObjects(request.HTTPBody, usable.HTTPBody);
+    [sent addObject:request];
+    __unsafe_unretained QNAPIClientDictCompletionHandler reply;
+    [invocation getArgument:&reply atIndex:3];
+    [replies addObject:[reply copy]];
   });
   [_client processStoredRequests];
-  OCMVerifyAll(transport);
-  XCTAssertNil(legacy);
+  XCTAssertEqual(sent.count, 1u);
+  XCTAssertEqualObjects(sent.firstObject.HTTPBody, firstReceipt ? empty.HTTPBody : usable.HTTPBody);
+  if (firstReceipt) {
+    NSArray<NSURLRequest *> *fallbacks = [QNKeyedArchiver unarchiveObjectWithData:legacy];
+    XCTAssertEqual(fallbacks.count, 1u);
+    XCTAssertEqualObjects(fallbacks.firstObject.HTTPBody, usable.HTTPBody);
+    if (replies.count > 0) {
+      replies[0](nil, [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]);
+    }
+    XCTAssertEqual(sent.count, 2u);
+    XCTAssertEqualObjects(sent.lastObject.HTTPBody, usable.HTTPBody);
+  } else {
+    XCTAssertNil(legacy);
+  }
   NSURLRequest *migrated = [QNKeyedArchiver unarchiveObjectWithData:keyed][@"transaction"];
   XCTAssertEqualObjects(migrated.HTTPBody, usable.HTTPBody);
+  QNAPIClientDictCompletionHandler accepted = replies.lastObject;
+  if (accepted) {
+    accepted(@{@"success": @YES, @"data": @{@"uid": @"first_uid"}}, nil);
+  }
+  XCTAssertNil(legacy);
+  XCTAssertNil([QNKeyedArchiver unarchiveObjectWithData:keyed][@"transaction"]);
   [transport stopMocking];
 }
 
