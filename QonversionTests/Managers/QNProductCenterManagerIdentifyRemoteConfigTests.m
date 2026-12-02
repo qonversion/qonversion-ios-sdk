@@ -424,6 +424,31 @@
   OCMVerifyAll(_mockLocalStorage);
 }
 
+- (void)testAccessRefreshRejectsAnInvalidNumericActiveFlag {
+  [_manager setApiClient:_mockClient];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  NSDictionary *valid = @{@"success": @YES, @"data": @{
+    @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[@{@"id": @"valid", @"active": @1}]
+  }};
+  NSDictionary *invalid = @{@"success": @YES, @"data": @{
+    @"uid": @"installation_uid", @"timestamp": @2, @"permissions": @[@{@"id": @"unexpected", @"active": @2}]
+  }};
+  OCMStub(([_mockClient launchRequest:QONRequestTriggerInit
+                          completion:[OCMArg invokeBlockWithArgs:valid, [NSNull null], nil]]));
+  OCMStub(([_mockClient launchRequest:QONRequestTriggerActualizePermissions
+                          completion:[OCMArg invokeBlockWithArgs:invalid, [NSNull null], nil]]));
+  [_manager launchWithTrigger:QONRequestTriggerInit completion:nil];
+  XCTAssertTrue(_manager.launchResult.entitlements[@"valid"].isActive);
+  __block BOOL called = NO;
+  [_manager launchWithTrigger:QONRequestTriggerActualizePermissions completion:^(QONLaunchResult *result, NSError *error) {
+    XCTAssertEqual(error.code, QONErrorCodeResponseParsingFailed);
+    called = YES;
+  }];
+  XCTAssertTrue(called);
+  XCTAssertTrue(_manager.launchResult.entitlements[@"valid"].isActive);
+  XCTAssertNil(_manager.launchResult.entitlements[@"unexpected"]);
+}
+
 - (void)testInitialLaunchAcceptsCatalogWithoutSavingPermissions {
   [_manager setApiClient:_mockClient];
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");

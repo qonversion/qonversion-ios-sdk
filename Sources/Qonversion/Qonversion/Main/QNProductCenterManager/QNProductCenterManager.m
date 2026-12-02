@@ -1634,8 +1634,12 @@ identityGeneration:(NSUInteger)generation
   }
   for (id permission in permissions) {
     if (![permission isKindOfClass:NSDictionary.class] ||
-        ![permission[@"id"] isKindOfClass:NSString.class] || [permission[@"id"] length] == 0 ||
-        ![permission[@"active"] isKindOfClass:NSNumber.class]) {
+        ![permission[@"id"] isKindOfClass:NSString.class] || [permission[@"id"] length] == 0) {
+      return NO;
+    }
+    id active = permission[@"active"];
+    // The v1 response uses numeric 0 and 1. NSNumber also represents JSON booleans.
+    if (![active isKindOfClass:NSNumber.class] || (![active isEqual:@0] && ![active isEqual:@1])) {
       return NO;
     }
   }
