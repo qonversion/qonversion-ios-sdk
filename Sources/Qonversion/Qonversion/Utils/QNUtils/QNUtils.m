@@ -126,7 +126,8 @@
   }
   
   BOOL unconfirmedResponse = [error.domain isEqualToString:QonversionErrorDomain] &&
-    (error.code == QONErrorCodeInternalError || error.code == QONErrorCodeResponseParsingFailed);
+    (error.code == QONErrorCodeInternalError || error.code == QONErrorCodeResponseParsingFailed ||
+     error.code == QONErrorCodeApiRateLimitExceeded);
   return unconfirmedResponse || [self isConnectionError:error] ||
     (error.code >= kInternalServerErrorFirstCode && error.code <= kInternalServerErrorLastCode);
 }

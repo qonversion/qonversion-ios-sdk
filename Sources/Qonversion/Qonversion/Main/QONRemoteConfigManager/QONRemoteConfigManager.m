@@ -29,6 +29,8 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 @property (nonatomic, strong) NSMutableArray<QONRemoteConfigListRequestData *> *listRequests;
 @property (nonatomic, strong) NSMutableDictionary<NSUUID *, QONRemoteConfigCancellationHandler> *activeRequests;
 @property (nonatomic, strong) QONFallbackObject *fallbackData;
+@property (nonatomic, assign) NSUInteger identityFailureGeneration;
+@property (nonatomic, strong) NSError *latestIdentityFailure;
 
 // Bumped on every cache invalidation (attach/detach, user change). Loads
 // capture it when they start and skip the cache write if it moved — an
@@ -82,6 +84,8 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   NSMutableArray<QONRemoteConfigCompletionHandler> *completions = [NSMutableArray new];
   NSArray<QONRemoteConfigListRequestData *> *lists;
   @synchronized (self) {
+    self.identityFailureGeneration++;
+    self.latestIdentityFailure = error;
     for (QONRemoteConfigLoadingState *state in self.loadingStates.allValues) {
       state.retryBaseline = nil;
       [completions addObjectsFromArray:state.completions];
@@ -186,7 +190,9 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   QONRemoteConfigLoadingState *loadingState;
   NSUUID *requestID = [NSUUID UUID];
   BOOL registered;
+  NSUInteger identityFailureGeneration;
   @synchronized (self) {
+    identityFailureGeneration = self.identityFailureGeneration;
     loadingState = [self loadingStateForContextKey:contextKey];
     registered = !expectedState || loadingState == expectedState;
     if (registered) {
@@ -215,13 +221,17 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   BOOL current;
   BOOL queued = NO;
   BOOL recheckStability = NO;
+  NSError *identityError;
   QONRemoteConfig *cachedConfig;
   NSArray<QONRemoteConfigCompletionHandler> *cachedWaiters;
   NSUInteger generationAtStart;
   @synchronized (self) {
     generationAtStart = self.cacheGeneration;
     current = [self loadingStateForContextKey:contextKey] == loadingState;
-    if (current) {
+    if (!isUserStable && self.identityFailureGeneration != identityFailureGeneration) {
+      identityError = self.latestIdentityFailure;
+    }
+    if (current && !identityError) {
       queued = !isUserStable || loadingState.isInProgress;
       if (!isUserStable) {
         recheckStability = YES;
@@ -245,6 +255,10 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
         }
       }
     }
+  }
+  if (identityError) {
+    completion(nil, identityError);
+    return;
   }
   if (queued) {
     if (recheckStability && [self.productCenterManager isUserStable]) {
@@ -413,7 +427,13 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 
 - (void)loadRemoteConfigList:(QONRemoteConfigListRequestData *)request states:(NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *)states {
   BOOL queuedRequest = states == nil;
-  if (!queuedRequest && ![self usesLoadingStates:states]) {
+  BOOL current;
+  NSUInteger identityFailureGeneration;
+  @synchronized (self) {
+    identityFailureGeneration = self.identityFailureGeneration;
+    current = queuedRequest || self.loadingStates == states;
+  }
+  if (!current) {
     run_block_on_main(request.completion, nil, [self targetingCancellationError]);
     return;
   }
@@ -422,14 +442,18 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
       return;
     }
     BOOL queued;
+    NSError *identityError;
     @synchronized (self) {
-      queued = self.loadingStates == states;
+      if (self.identityFailureGeneration != identityFailureGeneration) {
+        identityError = self.latestIdentityFailure;
+      }
+      queued = self.loadingStates == states && !identityError;
       if (queued) {
         [self.listRequests addObject:request];
       }
     }
     if (!queued) {
-      run_block_on_main(request.completion, nil, [self targetingCancellationError]);
+      run_block_on_main(request.completion, nil, identityError ?: [self targetingCancellationError]);
     } else if ([self.productCenterManager isUserStable]) {
       [self handlePendingRequests];
     }

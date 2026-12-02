@@ -21,8 +21,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 @property (nonatomic, strong) QNRequestBuilder *requestBuilder;
 @property (nonatomic, strong) QNErrorsMapper *errorsMapper;
 @property (nonatomic, strong) QONRateLimiter *rateLimiter;
-@property (nonatomic, strong) NSCountedSet<NSString *> *purchaseRequestsInFlight;
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QNAPIClientDictCompletionHandler> *> *purchaseReplayWaiters;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QNAPIClientDictCompletionHandler> *> *purchaseRequestWaiters;
 @property (nonatomic, copy) NSArray<NSString *> *retriableRequests;
 @property (nonatomic, copy) NSArray<NSNumber *> *criticalErrorCodes;
 @property (nonatomic, strong) NSError *criticalError;
@@ -39,8 +38,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     _requestBuilder = [[QNRequestBuilder alloc] init];
     _errorsMapper = [QNErrorsMapper new];
     _rateLimiter = [[QONRateLimiter alloc] initWithMaxRequestsPerSecond:kMaxSimilarRequestsPerSecond];
-    _purchaseRequestsInFlight = [NSCountedSet new];
-    _purchaseReplayWaiters = [NSMutableDictionary new];
+    _purchaseRequestWaiters = [NSMutableDictionary new];
     
     _apiKey = @"";
     _userID = @"";
@@ -165,8 +163,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
                                params:rateLimitParameters
                            completion:^(NSError *rateLimitError) {
     if (rateLimitError) {
-      [self finishPurchaseRequestForTransactionID:transactionID];
-      completion(nil, rateLimitError);
+      [self completePurchaseRequestForTransactionID:transactionID response:nil error:rateLimitError completion:completion];
       return;
     }
     [self processDictRequest:request completion:^(NSDictionary *response, NSError *error) {
@@ -174,8 +171,8 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       if (accepted || (error && ![QNUtils shouldPurchaseRequestBeRetried:error])) {
         [self removeStoredPurchaseRequest:request transactionId:transactionID];
       }
-      [self finishPurchaseRequestForTransactionID:transactionID];
-      completion(response, accepted || error ? error : [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]);
+      NSError *resultError = accepted || error ? error : [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
+      [self completePurchaseRequestForTransactionID:transactionID response:response error:resultError completion:completion];
     }];
   }];
   return [request copy];
@@ -224,14 +221,12 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
                                params:body
                            completion:^(NSError *rateLimitError) {
     if (rateLimitError != nil) {
-      [self finishPurchaseRequestForTransactionID:transactionID];
-      completion(nil, rateLimitError);
+      [self completePurchaseRequestForTransactionID:transactionID response:nil error:rateLimitError completion:completion];
       return;
     }
 
     [self processDictRequest:request completion:^(NSDictionary *response, NSError *error) {
-      [self finishPurchaseRequestForTransactionID:transactionID];
-      completion(response, error);
+      [self completePurchaseRequestForTransactionID:transactionID response:response error:error completion:completion];
     }];
   }];
 
@@ -391,7 +386,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     return YES;
   }
   @synchronized (self) {
-    NSMutableArray<QNAPIClientDictCompletionHandler> *waiters = self.purchaseReplayWaiters[transactionID];
+    NSMutableArray<QNAPIClientDictCompletionHandler> *waiters = self.purchaseRequestWaiters[transactionID];
     if (waiters) {
       [waiters addObject:[^(NSDictionary *response, NSError *error) {
         if (!error && ![self purchaseResponse:response acknowledgesOwner:owner]) {
@@ -402,7 +397,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       } copy]];
       return NO;
     }
-    [self.purchaseRequestsInFlight addObject:transactionID];
+    self.purchaseRequestWaiters[transactionID] = [NSMutableArray new];
     return YES;
   }
 }
@@ -413,10 +408,9 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     NSDictionary *storedRequests = [self storedPurchasesRequests];
     for (NSString *transactionID in storedRequests) {
       NSURLRequest *request = storedRequests[transactionID];
-      if ([request isKindOfClass:NSURLRequest.class] && !self.purchaseReplayWaiters[transactionID] &&
-          ![self.purchaseRequestsInFlight containsObject:transactionID]) {
+      if ([request isKindOfClass:NSURLRequest.class] && !self.purchaseRequestWaiters[transactionID]) {
         requestsToReplay[transactionID] = request;
-        self.purchaseReplayWaiters[transactionID] = [NSMutableArray new];
+        self.purchaseRequestWaiters[transactionID] = [NSMutableArray new];
       }
     }
   }
@@ -428,24 +422,26 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       if ((error && ![QNUtils shouldPurchaseRequestBeRetried:error]) || (!error && accepted)) {
         [self removeStoredPurchaseRequest:request transactionId:transactionID];
       }
-      NSArray<QNAPIClientDictCompletionHandler> *waiters;
-      @synchronized (self) {
-        waiters = self.purchaseReplayWaiters[transactionID];
-        [self.purchaseReplayWaiters removeObjectForKey:transactionID];
-      }
       NSDictionary *result = [response isKindOfClass:NSDictionary.class] ? response : nil;
-      for (QNAPIClientDictCompletionHandler waiter in waiters) {
-        waiter(result, error);
-      }
+      [self completePurchaseRequestForTransactionID:transactionID response:result error:error completion:nil];
     }];
   }
 }
 
-- (void)finishPurchaseRequestForTransactionID:(NSString *)transactionID {
+- (void)completePurchaseRequestForTransactionID:(NSString *)transactionID response:(NSDictionary *)response
+                                          error:(NSError *)error completion:(QNAPIClientDictCompletionHandler)completion {
+  NSArray<QNAPIClientDictCompletionHandler> *waiters;
   if (transactionID.length > 0) {
     @synchronized (self) {
-      [self.purchaseRequestsInFlight removeObject:transactionID];
+      waiters = self.purchaseRequestWaiters[transactionID];
+      [self.purchaseRequestWaiters removeObjectForKey:transactionID];
     }
+  }
+  if (completion) {
+    completion(response, error);
+  }
+  for (QNAPIClientDictCompletionHandler waiter in waiters) {
+    waiter(response, error);
   }
 }
 

@@ -615,7 +615,7 @@
     [invocation getArgument:&block atIndex:3];
     [replies addObject:[block copy]];
   });
-  XCTestExpectation *cancelled = [self expectationWithDescription:@"Anonymous request retired"];
+  XCTestExpectation *cancelled = [[XCTestExpectation alloc] initWithDescription:@"Anonymous request retired"];
   [self.manager obtainRemoteConfigWithContextKey:@"paywall" completion:^(QONRemoteConfig *config, NSError *error) {
     XCTAssertNil(config);
     XCTAssertEqual(error.code, NSURLErrorCancelled);
@@ -631,6 +631,7 @@
   }];
 
   [self.manager bindFirstExternalIdentity];
+  XCTAssertEqual([XCTWaiter waitForExpectations:@[cancelled] timeout:1], XCTWaiterResultCompleted);
   XCTAssertEqual(replies.count, 1u);
   if (replies.count == 1) {
     replies[0](OCMClassMock([QONRemoteConfig class]), nil);
@@ -688,6 +689,45 @@
   }];
   [self.manager userChangingRequestFailedWithError:identityError];
   stable = YES;
+  [self.manager handlePendingRequests];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerifyAll(self.mockService);
+}
+
+- (void)testSingleConfigGetsAnIdentityErrorReportedDuringItsStabilityCheck {
+  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:NO];
+}
+
+- (void)testConfigListGetsAnIdentityErrorReportedDuringItsStabilityCheck {
+  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:YES];
+}
+
+- (void)assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:(BOOL)list {
+  NSError *identityError = [NSError errorWithDomain:@"test-identity" code:46 userInfo:nil];
+  __block BOOL firstCheck = YES;
+  OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
+    BOOL stable = !firstCheck;
+    if (firstCheck) {
+      firstCheck = NO;
+      [self.manager userChangingRequestFailedWithError:identityError];
+    }
+    [invocation setReturnValue:&stable];
+  });
+  OCMStub(([self.mockUserPropertiesManager forceSendProperties:[OCMArg invokeBlock]]));
+  OCMReject([self.mockService loadRemoteConfig:OCMOCK_ANY completion:OCMOCK_ANY]);
+  OCMReject([self.mockService loadRemoteConfigList:OCMOCK_ANY]);
+  XCTestExpectation *completed = [self expectationWithDescription:@"The request receives the identity error"];
+  void (^check)(id, NSError *) = ^(id result, NSError *error) {
+    XCTAssertNil(result);
+    XCTAssertEqualObjects(error, identityError);
+    [completed fulfill];
+  };
+  if (list) {
+    [self.manager obtainRemoteConfigList:^(QONRemoteConfigList *configs, NSError *error) { check(configs, error); }];
+  } else {
+    [self.manager obtainRemoteConfigWithContextKey:@"ctx"
+                                       completion:^(QONRemoteConfig *config, NSError *error) { check(config, error); }];
+  }
   [self.manager handlePendingRequests];
   [self waitForExpectationsWithTimeout:1 handler:nil];
   OCMVerifyAll(self.mockService);

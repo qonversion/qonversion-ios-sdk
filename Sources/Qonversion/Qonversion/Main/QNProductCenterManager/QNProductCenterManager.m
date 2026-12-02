@@ -802,17 +802,15 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   }
   
   @synchronized (self) {
-    NSArray *storeProducts = [self.storeKitService getLoadedProducts];
     NSString *storeID = product.storeID;
-    BOOL shouldRetryMissingProduct = !self.productsLoading && storeID.length > 0 &&
-      [self.attemptedStoreProductIDs containsObject:storeID] && ![self.storeKitService productAt:storeID];
-    if (shouldRetryMissingProduct) {
+    BOOL needsStoreProduct = storeID.length > 0 && ![self.storeKitService productAt:storeID];
+    if (needsStoreProduct && !self.productsLoading) {
       [self.attemptedStoreProductIDs removeObject:storeID];
     }
-    
+
     if (self.launchError) {
       [self handleLaunchErrorForProduct:product options:options completion:completion];
-    } else if (shouldRetryMissingProduct || (!self.productsLoading && storeProducts.count == 0)) {
+    } else if (needsStoreProduct) {
       [self handleNoProductsForProduct:product options:options completion:completion];
     } else {
       [self handleDirectPurchaseForProduct:product options:options completion:completion];
@@ -850,7 +848,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
                            options:(QONPurchaseOptions *)options 
                         completion:(nonnull QONPurchaseResultCompletionHandler)completion {
   [self prepareDelayedPurchase:product options:options completion:completion];
-  if (![self loadProducts] && self.launchingFinished) {
+  if (![self loadProducts] && !self.productsLoading && self.launchingFinished) {
     [self executeProductsBlocks];
   }
 }
@@ -1383,7 +1381,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (BOOL)loadProducts {
-  if (!self.launchResult || self.productsLoading) {
+  if (self.productsLoading) {
     return NO;
   }
   NSMutableSet<NSString *> *missing = [NSMutableSet new];
@@ -2277,6 +2275,7 @@ identityGeneration:(NSUInteger)generation
     return;
   }
   context.historicalSyncStarted = YES;
+  [context.transactionsAwaitingProducts removeAllObjects];
   NSArray<SKPaymentTransaction *> *transactions = [self.restoredTransactions copy];
   self.restoredTransactions = nil;
   __weak QNProductCenterManager *weakSelf = self;
