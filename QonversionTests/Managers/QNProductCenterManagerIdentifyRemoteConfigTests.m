@@ -1278,6 +1278,7 @@
           @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[]
         }}, nil);
       }
+      XCTAssertTrue(_manager.launchResult.entitlements[@"refreshed"].isActive);
       XCTestExpectation *refreshed = [[XCTestExpectation alloc] initWithDescription:@"Updated access delivered"];
       [_manager checkEntitlements:^(NSDictionary *entitlements, NSError *error) {
         XCTAssertNil(error);
@@ -2047,6 +2048,37 @@
   XCTAssertTrue(called);
   XCTAssertNil(_manager.launchResult.entitlements[@"cached"]);
   XCTAssertEqual(_manager.launchResult.products[@"product"], catalogProduct);
+}
+
+- (void)testSpontaneousRestoredTransactionRefreshesTheActiveOwnerAfterSettlement {
+  _manager.launchingFinished = YES;
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  [_manager setValue:@(QONLaunchModeSubscriptionManagement) forKey:@"launchMode"];
+  [_manager setApiClient:_mockClient];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  SKPaymentTransaction *transaction = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStateRestored);
+  SKProduct *product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"example");
+  NSDictionary *reply = @{@"success": @YES, @"data": @{
+    @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[@{@"id": @"restored", @"active": @YES}]
+  }};
+  OCMExpect(([_mockClient purchaseRequestWith:product transaction:transaction receipt:@"synthetic-receipt"
+                         purchaseOptions:nil userID:@"installation_uid" requestTrigger:QONRequestTriggerSyncHistoricalData
+                             completion:[OCMArg invokeBlockWithArgs:reply, [NSNull null], nil]]));
+  OCMExpect(([_mockClient launchRequest:QONRequestTriggerActualizePermissions
+                          completion:[OCMArg invokeBlockWithArgs:reply, [NSNull null], nil]]));
+  OCMExpect([store finishTransaction:transaction]);
+  [_manager handleRestoredTransactions:@[transaction]];
+  [_manager handlePurchasedTransaction:transaction forProduct:product];
+  [self waitForIdentityCallbacks];
+  [self waitForIdentityCallbacks];
+  XCTAssertTrue(_manager.launchResult.entitlements[@"restored"].isActive);
+  OCMVerifyAll(_mockClient);
+  OCMVerifyAll(store);
+  [store stopMocking];
 }
 
 - (void)testRestoredTransactionWithAnotherUidRemainsAvailableForRetry {

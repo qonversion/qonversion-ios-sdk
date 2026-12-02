@@ -141,6 +141,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, assign) BOOL unhandledLogoutAvailable;
 @property (nonatomic, assign) BOOL needsEntitlementRefresh;
 @property (nonatomic, assign) NSUInteger entitlementRefreshAfterSequence;
+@property (nonatomic, assign) BOOL settlementAccessRefreshPending;
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QONUserInfoCompletionHandler> *> *pendingIdentityBlocks;
 
@@ -356,6 +357,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           if (verifiedAccess && sequence > manager.entitlementRefreshAfterSequence &&
               (requestTrigger == QONRequestTriggerIdentify || (!manager.identityInProgress && !manager.pendingIdentityUserID))) {
             manager.needsEntitlementRefresh = NO;
+            manager.settlementAccessRefreshPending = NO;
           }
           manager.launchResult = result;
           manager.publishedLaunchSequence = MAX(manager.publishedLaunchSequence, sequence);
@@ -654,6 +656,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   self.publishedAccessSequence = 0;
   self.publishedPurchaseSequence = 0;
   self.entitlementRefreshAfterSequence = 0;
+  self.settlementAccessRefreshPending = NO;
   NSMutableArray<QNRestoreCompletionHandler> *cancelled = [self.receiptRestoreBlocks mutableCopy];
   [cancelled addObjectsFromArray:[self takeHistoricalRestoreCompletions]];
   [self.receiptRestoreBlocks removeAllObjects];
@@ -1091,6 +1094,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
         self.entitlements = result.entitlements ?: @{};
         if (sequence > self.entitlementRefreshAfterSequence && !self.identityInProgress && !self.pendingIdentityUserID) {
           self.needsEntitlementRefresh = NO;
+          self.settlementAccessRefreshPending = NO;
         }
       }
       if (!error || [[self.userInfoService obtainUserID] isEqual:result.uid]) {
@@ -2146,15 +2150,13 @@ identityGeneration:(NSUInteger)generation
     if (tracksNativeRestore && belongsToActiveRestore) {
       context.pendingTransactionRequests--;
     }
-    if (accepted && context.historicalSyncStarted) {
-      if (belongsToActiveRestore) {
-        if (!context.ownersNeedingAccessAfterSync) {
-          context.ownersNeedingAccessAfterSync = [NSMutableSet new];
-        }
-        [context.ownersNeedingAccessAfterSync addObject:uid];
-      } else {
-        [self refreshEntitlementsForActiveOwner:uid];
+    if (accepted && !belongsToActiveRestore) {
+      [self refreshEntitlementsForActiveOwner:uid];
+    } else if (accepted && context.historicalSyncStarted) {
+      if (!context.ownersNeedingAccessAfterSync) {
+        context.ownersNeedingAccessAfterSync = [NSMutableSet new];
       }
+      [context.ownersNeedingAccessAfterSync addObject:uid];
     }
     if (belongsToActiveRestore) {
       [self startHistoricalRestoreIfReady:context];
@@ -2166,9 +2168,19 @@ identityGeneration:(NSUInteger)generation
   if ([uid isEqualToString:[self.userInfoService obtainUserID]]) {
     self.needsEntitlementRefresh = YES;
     self.entitlementRefreshAfterSequence = self.launchSequence;
-    if ([self isUserStable]) {
-      [self actualizeEntitlements:^(NSDictionary *entitlements, NSError *error) {}];
+    self.settlementAccessRefreshPending = YES;
+    [self startSettlementAccessRefreshIfStable];
+  }
+}
+
+- (BOOL)startSettlementAccessRefreshIfStable {
+  @synchronized (self) {
+    if (!self.settlementAccessRefreshPending || ![self isUserStable]) {
+      return NO;
     }
+    self.settlementAccessRefreshPending = NO;
+    [self actualizeEntitlements:^(NSDictionary *entitlements, NSError *error) {}];
+    return YES;
   }
 }
 
@@ -2255,6 +2267,7 @@ identityGeneration:(NSUInteger)generation
       self.publishedLaunchOutcomeSequence = MAX(self.publishedLaunchOutcomeSequence, sequence);
       if (sequence > self.entitlementRefreshAfterSequence && !self.identityInProgress && !self.pendingIdentityUserID) {
         self.needsEntitlementRefresh = NO;
+        self.settlementAccessRefreshPending = NO;
       }
       entitlements = result.entitlements ?: @{};
     }
@@ -2713,7 +2726,7 @@ identityGeneration:(NSUInteger)generation
 
   if (shouldHandleLogout) {
     [self handleLogout];
-  } else {
+  } else if (![self startSettlementAccessRefreshIfStable]) {
     [self.remoteConfigManager handlePendingRequests];
     [self executeEntitlementsBlocksWithError:lastError];
   }
