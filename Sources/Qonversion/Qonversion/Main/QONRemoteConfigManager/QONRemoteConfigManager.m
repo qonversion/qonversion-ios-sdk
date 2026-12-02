@@ -220,7 +220,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   NSError *identityError;
   QONRemoteConfig *cachedConfig;
   NSArray<QONRemoteConfigCompletionHandler> *cachedWaiters;
-  NSUInteger generationAtStart;
+  NSUInteger generationAtStart = 0;
   QNProductCenterManager *productCenter = self.productCenterManager;
   // The product center also takes this lock before changing targeting state.
   @synchronized (productCenter) {
