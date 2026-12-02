@@ -1430,8 +1430,29 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   return YES;
 }
 
+- (BOOL)deferCatalogRequestUntilIdentifyCompletes:(void (^)(NSError *error))resume {
+  NSString *identityId = self.pendingIdentityUserID ?: self.activeIdentityUserID;
+  if (identityId.length == 0) {
+    return NO;
+  }
+  [self addIdentityCompletion:identityId completion:^(QONUser *user, NSError *error) {
+    resume(error);
+  }];
+  return YES;
+}
+
 - (void)products:(QONProductsCompletionHandler)completion {
+  __weak QNProductCenterManager *weakSelf = self;
   @synchronized (self) {
+    if ([self deferCatalogRequestUntilIdentifyCompletes:^(NSError *error) {
+      if (error) {
+        completion(@{}, error);
+      } else {
+        [weakSelf products:completion];
+      }
+    }]) {
+      return;
+    }
     [self.productsBlocks addObject:completion];
     
     if (self.productsLoading || self.identityInProgress || [self isRestoringForIdentity]) {
@@ -1523,11 +1544,20 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (void)offerings:(QONOfferingsCompletionHandler)completion {
+  __weak QNProductCenterManager *weakSelf = self;
   @synchronized (self) {
+    if ([self deferCatalogRequestUntilIdentifyCompletes:^(NSError *error) {
+      if (error) {
+        completion(nil, error);
+      } else {
+        [weakSelf offerings:completion];
+      }
+    }]) {
+      return;
+    }
     [self.offeringsBlocks addObject:completion];
 
     NSUInteger generation = self.identityGeneration;
-    __weak QNProductCenterManager *weakSelf = self;
     QONProductsCompletionHandler productsCompletion = ^(NSDictionary<NSString *, QONProduct *> *result, NSError *_Nullable error) {
       QNProductCenterManager *manager = weakSelf;
       @synchronized (manager) {

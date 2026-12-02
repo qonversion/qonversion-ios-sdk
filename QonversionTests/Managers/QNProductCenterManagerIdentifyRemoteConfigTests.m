@@ -22,6 +22,7 @@
 #import "QONPurchaseOptions.h"
 #import "QONPromotionalOffer.h"
 #import "QONOfferings.h"
+#import "QONOffering.h"
 #import "QONStoreKit2PurchaseModel.h"
 #import "QONProduct.h"
 #import "QNInternalConstants.h"
@@ -2223,6 +2224,56 @@
   XCTAssertEqual(callbacks, 1u);
   OCMVerifyAll(_mockClient);
   [store stopMocking];
+}
+
+- (void)testCatalogRequestsMadeDuringIdentifyUseTheNewAccountsOfferings {
+  [_manager setApiClient:_mockClient];
+  _manager.launchingFinished = YES;
+  __block NSString *activeUID = @"installation_uid";
+  OCMStub([_mockUserInfoService obtainUserID]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSString *value = activeUID;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([_mockUserInfoService storeIdentity:@"linked_uid"]).andDo(^(NSInvocation *invocation) {
+    activeUID = @"linked_uid";
+  });
+  OCMStub(([_mockIdentityManager identify:@"login"
+                               completion:[OCMArg invokeBlockWithArgs:@"linked_uid", [NSNull null], nil]]));
+  __block QNAPIClientDictCompletionHandler identifyReply;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerIdentify completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler reply;
+    [invocation getArgument:&reply atIndex:3];
+    identifyReply = [reply copy];
+  });
+  [_manager identify:@"login" completion:nil];
+  XCTestExpectation *productsFinished = [[XCTestExpectation alloc] initWithDescription:@"Products returned after identify"];
+  XCTestExpectation *offeringsFinished = [[XCTestExpectation alloc] initWithDescription:@"Offerings returned after identify"];
+  __block NSUInteger callbacks = 0;
+  [_manager products:^(NSDictionary *products, NSError *error) {
+    XCTAssertNil(error);
+    XCTAssertNotNil(products[@"linked-product"]);
+    callbacks++;
+    [productsFinished fulfill];
+  }];
+  [_manager offerings:^(QONOfferings *offerings, NSError *error) {
+    XCTAssertNil(error);
+    XCTAssertEqualObjects(offerings.main.identifier, @"linked-offering");
+    callbacks++;
+    [offeringsFinished fulfill];
+  }];
+  [self waitForIdentityCallbacks];
+  XCTAssertEqual(callbacks, 0u);
+  XCTAssertNotNil(identifyReply);
+  if (identifyReply) {
+    identifyReply(@{@"success": @YES, @"data": @{
+      @"uid": @"linked_uid", @"timestamp": @2, @"permissions": @[],
+      @"products": @[@{@"id": @"linked-product"}],
+      @"offerings": @[@{@"id": @"linked-offering", @"tag": @1, @"products": @[]}]
+    }}, nil);
+  }
+  NSArray<XCTestExpectation *> *catalog = @[productsFinished, offeringsFinished];
+  XCTAssertEqual([XCTWaiter waitForExpectations:catalog timeout:1], XCTWaiterResultCompleted);
+  XCTAssertEqual(callbacks, 2u);
 }
 
 - (void)testProductsRetryCompletionDoesNotDeliverOfferingsWhileQueuedIdentifyRuns {
