@@ -68,13 +68,19 @@
     XCTAssertNil(data[@"introductory_offer"]);
 }
 
-- (void)testStoreKit2OfferWithoutTheRequiredPeriodOmitsTheOffer {
-    QONStoreKit2PurchaseModel *model = [self storeKit2SubscriptionWithPaidIntro];
-    model.introductoryPeriodUnit = nil;
+- (void)testStoreKit2OfferWithoutRequiredMetadataOmitsTheOffer {
+    NSArray<NSString *> *requiredFields = @[
+        @"introductoryPeriodUnit", @"introductoryNumberOfPeriods",
+        @"introductoryPeriodNumberOfUnits", @"introductoryPaymentMode"
+    ];
+    for (NSString *field in requiredFields) {
+        QONStoreKit2PurchaseModel *model = [self storeKit2SubscriptionWithPaidIntro];
+        [model setValue:nil forKey:field];
 
-    NSDictionary *data = [self.serializer purchaseInfo:model receipt:nil];
+        NSDictionary *data = [self.serializer purchaseInfo:model receipt:nil];
 
-    XCTAssertNil(data[@"introductory_offer"]);
+        XCTAssertNil(data[@"introductory_offer"], @"Unexpected offer when %@ is missing", field);
+    }
 }
 
 - (void)testStoreKit2OfferWithAnInvalidPriceOmitsTheOffer {
@@ -91,7 +97,7 @@
 
 - (void)testStoreKit2OfferAcceptsLocalizedPrices {
     QONStoreKit2PurchaseModel *model = [self storeKit2SubscriptionWithPaidIntro];
-    for (NSString *price in @[@"2,99", @"٢٫٩٩"]) {
+    for (NSString *price in @[@"2,99", @"٢٫٩٩", @"٢.99", @"2٫٩٩", @"2٫99", @"٢,99"]) {
         model.introductoryPrice = price;
 
         NSDictionary *data = [self.serializer purchaseInfo:model receipt:nil];
