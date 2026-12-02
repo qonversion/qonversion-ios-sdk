@@ -213,8 +213,11 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 
   NSURLRequest *request = [self.requestBuilder makePurchaseRequestWith:resultData requestTrigger:requestTrigger];
   NSString *transactionID = [self purchaseTransactionIDFromRequest:request];
-  if (![self beginLivePurchaseForTransactionID:transactionID owner:userID completion:completion]) {
-    return [request copy];
+  @synchronized (self) {
+    if (![self beginLivePurchaseForTransactionID:transactionID owner:userID completion:completion]) {
+      return [request copy];
+    }
+    [self storeRequestForRetry:request transactionId:transactionID];
   }
 
   [self.rateLimiter validateRateLimit:QONRateLimitedRequestTypePurchase

@@ -66,7 +66,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)processStoredRequests;
 - (nullable NSString *)storedPurchaseOwnerForTransactionId:(NSString *)transactionId;
 - (void)storeRequestForRetry:(NSURLRequest *)request transactionId:(NSString *)transactionId;
-- (void)removeStoredRequestForTransactionId:(NSString *)transactionId;
+- (void)keepPurchaseRequestIfNotStored:(NSURLRequest *)request transactionID:(NSString *)transactionId;
+- (void)removeStoredPurchaseRequest:(NSURLRequest *)request transactionId:(NSString *)transactionId;
 - (void)loadRemoteConfig:(NSString * _Nullable)contextKey completion:(QNAPIClientDictCompletionHandler)completion;
 - (void)loadRemoteConfigList:(QNAPIClientArrayCompletionHandler)completion;
 - (void)loadRemoteConfigListForContextKeys:(NSArray<NSString *> *)contextKeys includeEmptyContextKey:(BOOL)includeEmptyContextKey completion:(QNAPIClientArrayCompletionHandler)completion;

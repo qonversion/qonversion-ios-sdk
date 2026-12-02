@@ -39,6 +39,7 @@ final class PurchasesMapper {
     purchaseInfo.currency = currencyCode
     purchaseInfo.transactionId = String(transaction.id)
     purchaseInfo.originalTransactionId = String(transaction.originalID)
+    purchaseInfo.appAccountToken = transaction.appAccountToken
     
     if let subscriptionInfo: Product.SubscriptionInfo = product.subscription {
       purchaseInfo.subscriptionPeriodUnit = convert(periodUnit: subscriptionInfo.subscriptionPeriod.unit)

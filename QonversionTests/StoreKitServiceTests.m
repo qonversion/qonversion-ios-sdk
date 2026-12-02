@@ -23,8 +23,7 @@
 
   id payment = OCMClassMock([SKPayment class]);
   OCMStub([payment productIdentifier]).andReturn(@"subscription");
-  id original = OCMClassMock([SKPaymentTransaction class]);
-  OCMStub([original transactionIdentifier]).andReturn(@"original");
+  SKPaymentTransaction *original;
   NSMutableArray<SKPaymentTransaction *> *transactions = [NSMutableArray new];
   NSMutableArray<SKPaymentTransaction *> *restored = [NSMutableArray new];
   for (NSUInteger index = 0; index < 3; index++) {
@@ -33,7 +32,11 @@
     OCMStub([transaction transactionState]).andReturn(state);
     NSString *transactionID = [NSString stringWithFormat:@"transaction-%lu", (unsigned long)index];
     OCMStub([transaction transactionIdentifier]).andReturn(transactionID);
-    OCMStub([transaction originalTransaction]).andReturn(original);
+    if (index == 0) {
+      original = transaction;
+    } else {
+      OCMStub([transaction originalTransaction]).andReturn(original);
+    }
     OCMStub([transaction payment]).andReturn(payment);
     [transactions addObject:transaction];
     if (state == SKPaymentTransactionStateRestored) {

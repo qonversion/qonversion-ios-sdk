@@ -18,6 +18,7 @@ NS_SWIFT_NAME(Qonversion.StoreKit2PurchaseModel)
 @property (nonatomic, copy, nonnull) NSString *currency;
 @property (nonatomic, copy, nonnull) NSString *transactionId;
 @property (nonatomic, copy, nonnull) NSString *originalTransactionId;
+@property (nonatomic, copy, nullable) NSUUID *appAccountToken;
 @property (nonatomic, copy, nullable) NSString *subscriptionPeriodUnit;
 @property (nonatomic, copy, nullable) NSString *subscriptionPeriodNumberOfUnits;
 @property (nonatomic, copy, nullable) NSString *introductoryPrice;
