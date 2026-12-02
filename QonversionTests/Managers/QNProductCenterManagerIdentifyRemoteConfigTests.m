@@ -19,6 +19,8 @@
 #import "QNStoreKitService.h"
 #import "QONEntitlement.h"
 #import "QONPurchaseResult.h"
+#import "QONPurchaseOptions.h"
+#import "QONPromotionalOffer.h"
 #import "QONProduct.h"
 #import "QNInternalConstants.h"
 #import "QNAPIConstants.h"
@@ -36,6 +38,7 @@
 - (void)handleUserSwitchIfNeededWithResult:(QONLaunchResult *)result;
 - (void)handleRestoreCompletedTransactionsFinished;
 - (void)handleRestoreCompletedTransactionsFailed:(NSError *)error;
+- (void)continueHistoricalRestoreAfterTransactionTimeout:(id)context;
 - (void)handleRestoredTransactions:(NSArray<SKPaymentTransaction *> *)transactions;
 - (void)handleTransactionsWithUnavailableProducts:(NSArray<SKPaymentTransaction *> *)transactions;
 - (void)handlePurchasedTransaction:(SKPaymentTransaction *)transaction forProduct:(SKProduct *)product;
@@ -264,6 +267,25 @@
   }
   XCTAssertTrue(cancelled);
   XCTAssertEqual([_manager valueForKey:@"launchResult"], current);
+}
+
+- (void)testBackgroundUserInfoDeliveryIsCancelledIfLogoutWinsTheMainQueue {
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  XCTestExpectation *completed = [self expectationWithDescription:@"User info callback cancelled"];
+  dispatch_queue_t queue = dispatch_queue_create("io.qonversion.tests.user-info", DISPATCH_QUEUE_SERIAL);
+  dispatch_semaphore_t returned = dispatch_semaphore_create(0);
+  dispatch_async(queue, ^{
+    [self.manager userInfo:^(QONUser *user, NSError *error) {
+      XCTAssertNil(user);
+      XCTAssertEqual(error.code, NSURLErrorCancelled);
+      [completed fulfill];
+    }];
+    dispatch_semaphore_signal(returned);
+  });
+  XCTAssertEqual(dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)), 0);
+  [_manager logout];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
 }
 
 - (void)testProductsStartsANewLaunchAfterLogoutInterruptsInitialization {
@@ -1074,6 +1096,39 @@
   [store stopMocking];
 }
 
+- (void)testHistoricalRestoreDoesNotWaitIndefinitelyForATransactionReceipt {
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  [_manager setApiClient:_mockClient];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  OCMStub([store receipt:OCMOCK_ANY]);
+  SKPaymentTransaction *transaction = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStateRestored);
+  SKProduct *product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"example");
+  NSDictionary *payload = @{@"success": @YES, @"data": @{
+    @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[]
+  }};
+  OCMExpect(([_mockClient launchRequest:QONRequestTriggerSyncHistoricalData
+                          completion:[OCMArg invokeBlockWithArgs:payload, [NSNull null], nil]]));
+
+  XCTestExpectation *completed = [[XCTestExpectation alloc] initWithDescription:@"Full receipt completed after deadline"];
+  [_manager restoreTransactions:^(NSDictionary *entitlements, NSError *error) {
+    XCTAssertNil(error);
+    [completed fulfill];
+  }];
+  [self waitForIdentityCallbacks];
+  [_manager handleRestoredTransactions:@[transaction]];
+  [_manager handlePurchasedTransaction:transaction forProduct:product];
+  [_manager handleRestoreCompletedTransactionsFinished];
+  id context = [_manager valueForKey:@"historicalRestoreContext"];
+  XCTAssertNotNil(context);
+  [_manager continueHistoricalRestoreAfterTransactionTimeout:context];
+  XCTAssertEqual([XCTWaiter waitForExpectations:@[completed] timeout:1], XCTWaiterResultCompleted);
+  OCMVerifyAll(_mockClient);
+  [store stopMocking];
+}
+
 - (void)testNativeRestoreSyncsTheReceiptWhenProductLookupFails {
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];
@@ -1208,6 +1263,8 @@
   } options:0 error:nil];
   [client storeRequestIfNeeded:foreign];
   XCTAssertNil(storedRequests);
+  storedRequests = [QNKeyedArchiver archivedDataWithObject:@{@"transaction": foreign}];
+  XCTAssertEqualObjects([client storedPurchaseOwnerForTransactionId:@"transaction"], @"original_uid");
 
   id transport = OCMPartialMock(client);
   __block NSUInteger requests = 0;
@@ -1724,7 +1781,15 @@
   SKProduct *storeProduct = OCMClassMock([SKProduct class]);
   OCMStub([storeProduct productIdentifier]).andReturn(@"example");
   OCMStub([store getLoadedProducts]).andReturn(@[storeProduct]);
-  OCMStub([store purchase:@"example" options:OCMOCK_ANY identityId:OCMOCK_ANY]).andReturn(storeProduct);
+  SKPayment *payment = OCMClassMock([SKPayment class]);
+  OCMStub([transaction payment]).andReturn(payment);
+  OCMStub([store purchase:@"example" options:OCMOCK_ANY identityId:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSString *token;
+    [invocation getArgument:&token atIndex:4];
+    OCMStub([payment applicationUsername]).andReturn(token);
+    __unsafe_unretained SKProduct *returnValue = storeProduct;
+    [invocation setReturnValue:&returnValue];
+  });
   OCMReject([_mockClient purchaseRequestWith:storeProduct transaction:transaction receipt:OCMOCK_ANY
                   purchaseOptions:OCMOCK_ANY userID:@"replacement_uid" requestTrigger:QONRequestTriggerPurchase completion:OCMOCK_ANY]);
   __block QNAPIClientDictCompletionHandler purchaseReply;
@@ -1806,9 +1871,62 @@
   [transport stopMocking];
 }
 
+- (void)testSdkSignedPromotionUsesTheSameUuidForSigningAndPayment {
+  if (@available(iOS 12.2, *)) {
+    id store = OCMClassMock([QNStoreKitService class]);
+    [_manager setValue:store forKey:@"storeKitService"];
+    [_manager setApiClient:_mockClient];
+    OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+    OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(@"login");
+    OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+    SKProductDiscount *discount = OCMClassMock([SKProductDiscount class]);
+    OCMStub([discount identifier]).andReturn(@"promo");
+    SKProduct *storeProduct = OCMClassMock([SKProduct class]);
+    OCMStub([store getLoadedProducts]).andReturn(@[storeProduct]);
+    QONProduct *product = [QONProduct new];
+    product.storeID = @"example";
+    __block NSString *signedToken;
+    OCMStub([_mockClient getPromotionalOfferForProduct:product discount:discount userId:@"installation_uid"
+                     identityId:OCMOCK_ANY receipt:@"synthetic-receipt" completion:OCMOCK_ANY])
+      .andDo(^(NSInvocation *invocation) {
+        __unsafe_unretained NSString *token;
+        __unsafe_unretained QNAPIClientDictCompletionHandler completion;
+        [invocation getArgument:&token atIndex:5];
+        [invocation getArgument:&completion atIndex:7];
+        signedToken = [token copy];
+        completion(@{
+          @"key_identifier": @"key", @"nonce": NSUUID.UUID.UUIDString,
+          @"signature": @"example-signature", @"timestamp": @"123000"
+        }, nil);
+      });
+    __block QONPromotionalOffer *offer;
+    [_manager getPromotionalOfferForProduct:product discount:discount completion:^(QONPromotionalOffer *result, NSError *error) {
+      XCTAssertNil(error);
+      offer = result;
+    }];
+    XCTAssertNotNil(offer);
+    XCTAssertNotNil([[NSUUID alloc] initWithUUIDString:signedToken]);
+    QONPurchaseOptions *options = [[QONPurchaseOptions alloc] initWithPromoOffer:offer];
+    OCMExpect([store purchase:@"example" options:options identityId:signedToken]).andReturn(storeProduct);
+    [_manager purchaseWithResult:product options:options completion:^(QONPurchaseResult *result) {}];
+    OCMVerifyAll(store);
+    [store stopMocking];
+  }
+}
+
 - (void)testFirstStoreKitDeliveryAfterRestartUsesOwnerSavedAtPaymentCreation {
   NSString *key = @"qonversion.storekit.payment.owners";
   __block NSDictionary *payments = nil;
+  __block NSDictionary *storedOptions = nil;
+  OCMStub([_mockLocalStorage storeObject:OCMOCK_ANY forKey:kKeyQUserDefaultsPurchaseOptions]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSDictionary *value;
+    [invocation getArgument:&value atIndex:2];
+    storedOptions = [QNKeyedArchiver unarchiveObjectWithData:[QNKeyedArchiver archivedDataWithObject:value]];
+  });
+  OCMStub([_mockLocalStorage loadObjectForKey:kKeyQUserDefaultsPurchaseOptions]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSDictionary *value = storedOptions;
+    [invocation setReturnValue:&value];
+  });
   OCMStub([_mockLocalStorage storeObject:OCMOCK_ANY forKey:key]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained NSDictionary *value;
     [invocation getArgument:&value atIndex:2];
@@ -1829,7 +1947,8 @@
   OCMStub([product productIdentifier]).andReturn(@"example");
   OCMStub([store getLoadedProducts]).andReturn(@[product]);
   __block NSString *token;
-  OCMStub([store purchase:@"example" options:nil identityId:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+  QONPurchaseOptions *options = [[QONPurchaseOptions alloc] initWithContextKeys:@[@"checkout"] screenUid:@"screen-1"];
+  OCMStub([store purchase:@"example" options:options identityId:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained NSString *value;
     [invocation getArgument:&value atIndex:4];
     token = [value copy];
@@ -1840,7 +1959,7 @@
   });
   QONProduct *qonProduct = [QONProduct new];
   qonProduct.storeID = @"example";
-  [_manager purchaseWithResult:qonProduct options:nil completion:^(QONPurchaseResult *result) {}];
+  [_manager purchaseWithResult:qonProduct options:options completion:^(QONPurchaseResult *result) {}];
   XCTAssertNotNil(token);
 
   activeUID = @"replacement_uid";
@@ -1858,7 +1977,9 @@
   OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
   NSDictionary *accepted = @{@"success": @YES, @"data": @{@"uid": @"original_uid", @"timestamp": @1, @"permissions": @[]}};
   OCMExpect(([_mockClient purchaseRequestWith:product transaction:transaction receipt:@"synthetic-receipt"
-                 purchaseOptions:nil userID:@"original_uid" requestTrigger:QONRequestTriggerPurchase
+                 purchaseOptions:[OCMArg checkWithBlock:^BOOL(QONPurchaseOptions *value) {
+                   return [value.contextKeys isEqual:@[@"checkout"]] && [value.screenUid isEqual:@"screen-1"];
+                 }] userID:@"original_uid" requestTrigger:QONRequestTriggerPurchase
                      completion:[OCMArg invokeBlockWithArgs:accepted, [NSNull null], nil]]));
   OCMExpect([store finishTransaction:transaction]);
   [manager handlePurchasedTransaction:transaction forProduct:product];
@@ -1933,9 +2054,7 @@
   }
   [self waitForIdentityCallbacks];
   XCTAssertNil(manager.launchResult);
-  if (mode == QONLaunchModeAnalytics) {
-    [manager handleRemovedTransactions:@[transaction]];
-  }
+  [manager handleRemovedTransactions:@[transaction]];
   OCMVerifyAll(store);
   OCMVerifyAll(_mockLocalStorage);
   [store stopMocking];

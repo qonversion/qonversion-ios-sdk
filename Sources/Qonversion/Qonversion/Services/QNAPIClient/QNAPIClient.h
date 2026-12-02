@@ -86,6 +86,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (NSURLRequest *)handlePurchase:(QONStoreKit2PurchaseModel *)purchaseInfo
                          receipt:(nullable NSString *)receipt
+                userID:(NSString *)userID
                   requestTrigger:(QONRequestTrigger)requestTrigger
                       completion:(QNAPIClientDictCompletionHandler)completion;
 - (void)sendCrashReport:(NSDictionary *)data completion:(QNAPIClientEmptyCompletionHandler)completion;

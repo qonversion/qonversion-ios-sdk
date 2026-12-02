@@ -12,7 +12,7 @@ typedef void(^QNStoreKitServiceReceiptFetchWithReceiptCompletionHandler)(NSStrin
 
 @property (nonatomic, weak, nullable) id <QNStoreKitServiceDelegate> delegate;
 
-- (instancetype)initWithDelegate:(id <QNStoreKitServiceDelegate>)delegate;
+- (instancetype)initWithDelegate:(nullable id <QNStoreKitServiceDelegate>)delegate;
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -50,7 +50,6 @@ typedef void(^QNStoreKitServiceReceiptFetchWithReceiptCompletionHandler)(NSStrin
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 - (BOOL)paymentQueue:(SKPaymentQueue *)queue shouldAddStorePayment:(SKPayment *)payment forProduct:(SKProduct *)product;
 - (void)handleRestoredTransactions:(NSArray<SKPaymentTransaction *> *)transactions;
-- (void)handleExcessTransactions:(NSArray<SKPaymentTransaction *> *)transactions;
 - (void)handleTransactionsWithUnavailableProducts:(NSArray<SKPaymentTransaction *> *)transactions;
 - (void)handleRemovedTransactions:(NSArray<SKPaymentTransaction *> *)transactions;
 #pragma clang diagnostic pop

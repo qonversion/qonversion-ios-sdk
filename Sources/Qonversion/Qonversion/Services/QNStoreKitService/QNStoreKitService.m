@@ -21,14 +21,6 @@
 
 @implementation QNStoreKitService
 
-- (instancetype)initWithDelegate:(id <QNStoreKitServiceDelegate>)delegate {
-  self = [self init];
-  if (self) {
-    _delegate = delegate;
-  }
-  return self;
-}
-
 - (void)loadProducts:(NSSet <NSString *> *)products {
   SKProductsRequest *request = [SKProductsRequest.alloc initWithProductIdentifiers:products];
   [request setDelegate:self];
@@ -38,8 +30,13 @@
 }
 
 - (instancetype)init {
-  self = super.init;
+  return [self initWithDelegate:nil];
+}
+
+- (instancetype)initWithDelegate:(id<QNStoreKitServiceDelegate>)delegate {
+  self = [super init];
   if (self) {
+    _delegate = delegate;
     _processingTransactions = [NSMutableDictionary new];
     _productRequests = [NSMutableDictionary new];
     _products = [NSMutableDictionary new];
@@ -47,9 +44,8 @@
     
     _purchasingCurrently = nil;
     _isProductsLoaded = NO;
+    [[SKPaymentQueue defaultQueue] addTransactionObserver:self];
   }
-  
-  [[SKPaymentQueue defaultQueue] addTransactionObserver:self];
   return self;
 }
 
@@ -202,89 +198,9 @@
     [self.delegate handleRestoredTransactions:restoredTransactions];
   }
   
-  if (transactions.count == 1) {
-    [self handleTransaction:[transactions firstObject]];
-  } else {
-    NSArray *filteredTransactions = [self filterTransactions:transactions];
-    for (SKPaymentTransaction *transaction in filteredTransactions) {
-      [self handleTransaction:transaction];
-    }
-    
-    NSArray<SKPaymentTransaction *> *excessTransactions = [transactions filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(id evaluatedObject, NSDictionary *bindings) {
-        return ![filteredTransactions containsObject:evaluatedObject];
-    }]];
-    
-    if (excessTransactions.count > 0 && [self.delegate respondsToSelector:@selector(handleExcessTransactions:)]) {
-      [self.delegate handleExcessTransactions:excessTransactions];
-    }
-  }
-}
-
-- (NSArray<SKPaymentTransaction *> *)sortTransactionsByDate:(NSArray<SKPaymentTransaction *> *)transactions {
-  NSSortDescriptor *dateDescriptor = [NSSortDescriptor sortDescriptorWithKey:@"transactionDate" ascending:YES];
-  NSArray *sortDescriptors = [NSArray arrayWithObject:dateDescriptor];
-  NSArray *sortedTransactions = [transactions sortedArrayUsingDescriptors:sortDescriptors];
-  
-  return sortedTransactions;
-}
-
-- (NSDictionary<NSString *, NSArray<SKPaymentTransaction *> *> *)groupTransactions:(NSArray<SKPaymentTransaction *> *)transactions {
-  NSMutableDictionary *groupedTransactionsMap = [NSMutableDictionary new];
   for (SKPaymentTransaction *transaction in transactions) {
-    if (transaction.transactionIdentifier.length == 0) {
-      continue;
-    }
-    
-    if (!transaction.originalTransaction || transaction.originalTransaction.transactionIdentifier.length == 0) {
-      groupedTransactionsMap[transaction.transactionIdentifier] = [NSMutableArray arrayWithObject:transaction];
-      continue;
-    }
-    
-    NSMutableArray *transactionsByOriginalId = groupedTransactionsMap[transaction.originalTransaction.transactionIdentifier] ?: [NSMutableArray new];
-    
-    [transactionsByOriginalId addObject:transaction];
-    
-    groupedTransactionsMap[transaction.originalTransaction.transactionIdentifier] = transactionsByOriginalId;
+    [self handleTransaction:transaction];
   }
-  
-  return [groupedTransactionsMap copy];
-}
-
-- (NSArray<SKPaymentTransaction *> *)filterGroupedTransactions:(NSDictionary<NSString *, NSArray<SKPaymentTransaction *> *> *)groupedTransactionsMap {
-  NSMutableArray<SKPaymentTransaction *> *resultTransactions = [NSMutableArray new];
-  for (NSString *key in groupedTransactionsMap) {
-    NSArray *groupedTransactions = groupedTransactionsMap[key];
-    if (groupedTransactions.count > 1) {
-      NSString *previousHandledProductId;
-      
-      for (SKPaymentTransaction *transaction in groupedTransactions) {
-        BOOL isTheSameProductId = [previousHandledProductId isEqualToString:transaction.payment.productIdentifier];
-        if (@available(iOS 12.2, macOS 10.14.4, watchOS 6.2, visionOS 1.0, tvOS 12.2, *)) {
-          if (!isTheSameProductId || transaction.payment.paymentDiscount) {
-            [resultTransactions addObject:transaction];
-            previousHandledProductId = transaction.payment.productIdentifier;
-          }
-        } else if (!isTheSameProductId) {
-          [resultTransactions addObject:transaction];
-          previousHandledProductId = transaction.payment.productIdentifier;
-        }
-      }
-    } else {
-      [resultTransactions addObjectsFromArray:groupedTransactions];
-    }
-  }
-  
-  return [resultTransactions copy];
-}
-
-- (NSArray<SKPaymentTransaction *> *)filterTransactions:(NSArray<SKPaymentTransaction *> *)transactions {
-  NSArray *sortedTransactions = [self sortTransactionsByDate:transactions];
-  
-  NSDictionary<NSString *, NSArray<SKPaymentTransaction *> *> *groupedTransactionsMap = [self groupTransactions:sortedTransactions];
-  
-  NSArray *resultTransactions = [self filterGroupedTransactions:groupedTransactionsMap];
-  
-  return resultTransactions;
 }
 
 - (void)handleTransaction:(nonnull SKPaymentTransaction *)transaction {
