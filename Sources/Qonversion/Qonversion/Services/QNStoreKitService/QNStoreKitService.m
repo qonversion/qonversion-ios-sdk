@@ -54,7 +54,7 @@
 }
 
 - (SKProduct *)purchase:(NSString *)productID options:(QONPurchaseOptions * _Nullable)options identityId:(NSString *)identityId {
-  SKProduct *skProduct = self->_products[productID];
+  SKProduct *skProduct = [self productAt:productID];
   
   if (skProduct) {
     [self purchaseProduct:skProduct options:options identityId:identityId];
@@ -103,11 +103,15 @@
 }
 
 - (nullable SKProduct *)productAt:(NSString *)productID {
-  return _products[productID];
+  @synchronized (self) {
+    return self.products[productID];
+  }
 }
 
 - (NSArray<SKProduct *> *)getLoadedProducts {
-  return self.isProductsLoaded ? self.products.allValues : @[];
+  @synchronized (self) {
+    return self.isProductsLoaded ? self.products.allValues : @[];
+  }
 }
 
 - (void)fetchReceipt:(QNStoreKitServiceReceiptFetchCompletionHandler)completion {
@@ -308,20 +312,20 @@
     QONVERSION_LOG(@"❌ Invalid store products identifiers: %@", response.invalidProductIdentifiers);
   }
   
-  BOOL autoTracked = [self.productRequests allKeysForObject:request].count > 0;
+  BOOL autoTracked;
+  @synchronized (self) {
+    autoTracked = [self.productRequests allKeysForObject:request].count > 0;
+  }
   for (SKProduct *product in response.products) {
-    [_products setValue:product forKey:product.productIdentifier];
-  
-    // Transactions for auto-tracking
-    NSArray<SKPaymentTransaction *> *transactions = [self.processingTransactions objectForKey:product.productIdentifier];
-    
-    if (transactions.count > 0) {
+    NSArray<SKPaymentTransaction *> *transactions;
+    @synchronized (self) {
+      self.products[product.productIdentifier] = product;
+      transactions = self.processingTransactions[product.productIdentifier];
       [self.productRequests removeObjectForKey:product.productIdentifier];
       [self.processingTransactions removeObjectForKey:product.productIdentifier];
-      
-      for (SKPaymentTransaction *transaction in transactions) {
-        [self handleTransaction:transaction];
-      }
+    }
+    for (SKPaymentTransaction *transaction in transactions) {
+      [self handleTransaction:transaction];
     }
   }
   [self notifyTransactionsWithoutProductForRequest:request];
@@ -330,7 +334,9 @@
     return;
   }
   
-  self.isProductsLoaded = YES;
+  @synchronized (self) {
+    self.isProductsLoaded = YES;
+  }
   
   if (!autoTracked && [self.delegate respondsToSelector:@selector(handleProducts:)]) {
     [self.delegate handleProducts:response.products];
@@ -349,7 +355,7 @@
 
 - (void)handleFailedTransaction:(SKPaymentTransaction *)transaction {
   NSString *productIdentifier = transaction.payment.productIdentifier;
-  SKProduct *skProduct = _products[productIdentifier];
+  SKProduct *skProduct = [self productAt:productIdentifier];
   [self finishTransaction:transaction];
   
   if (skProduct) {
@@ -361,7 +367,7 @@
 
 - (void)handleDeferredTransaction:(SKPaymentTransaction *)transaction {
   NSString *productIdentifier = transaction.payment.productIdentifier;
-  SKProduct *skProduct = _products[productIdentifier];
+  SKProduct *skProduct = [self productAt:productIdentifier];
   
   if (skProduct) {
     if ([self.delegate respondsToSelector:@selector(handleDeferredTransaction:forProduct:)]) {
@@ -372,7 +378,7 @@
 
 - (void)handlePurchasedTransaction:(SKPaymentTransaction *)transaction {
   NSString *productIdentifier = transaction.payment.productIdentifier;
-  SKProduct *skProduct = _products[productIdentifier];
+  SKProduct *skProduct = [self productAt:productIdentifier];
   
   if (skProduct) {
     if ([self.delegate respondsToSelector:@selector(handlePurchasedTransaction:forProduct:)]) {
@@ -406,31 +412,32 @@
 }
 
 - (void)notifyTransactionsWithoutProductForRequest:(SKProductsRequest *)request {
-  NSString *productIdentifier = [self.productRequests allKeysForObject:request].firstObject;
-  if (!productIdentifier) {
-    return;
+  NSArray<SKPaymentTransaction *> *transactions;
+  @synchronized (self) {
+    NSString *productIdentifier = [self.productRequests allKeysForObject:request].firstObject;
+    if (!productIdentifier) {
+      return;
+    }
+    transactions = self.processingTransactions[productIdentifier];
+    [self.productRequests removeObjectForKey:productIdentifier];
   }
-  NSArray<SKPaymentTransaction *> *transactions = self.processingTransactions[productIdentifier];
-  [self.productRequests removeObjectForKey:productIdentifier];
   if (transactions.count && [self.delegate respondsToSelector:@selector(handleTransactionsWithUnavailableProducts:)]) {
     [self.delegate handleTransactionsWithUnavailableProducts:transactions];
   }
 }
 
 - (void)processTransaction:(SKPaymentTransaction *)transaction productIdentifier:(NSString *)productIdentifier {
-  NSArray *transactionsArray = self.processingTransactions[productIdentifier] ?: @[];
-  NSMutableArray *transactions = [transactionsArray mutableCopy];
-  [transactions addObject:transaction];
-  
-  [self.processingTransactions setObject:[transactions copy] forKey:productIdentifier];
-  if (self.productRequests[productIdentifier]) {
-    return;
+  SKProductsRequest *request;
+  @synchronized (self) {
+    NSArray *transactions = self.processingTransactions[productIdentifier] ?: @[];
+    self.processingTransactions[productIdentifier] = [transactions arrayByAddingObject:transaction];
+    if (self.productRequests[productIdentifier]) {
+      return;
+    }
+    request = [[SKProductsRequest alloc] initWithProductIdentifiers:[NSSet setWithObject:productIdentifier]];
+    self.productRequests[productIdentifier] = request;
+    request.delegate = self;
   }
-  NSSet<NSString *> *productSet = [NSSet setWithObject:productIdentifier];
-  SKProductsRequest *request = [[SKProductsRequest alloc] initWithProductIdentifiers:productSet];
-  [self.productRequests setObject:request forKey:productIdentifier];
-  
-  request.delegate = self;
   [request start];
 }
 

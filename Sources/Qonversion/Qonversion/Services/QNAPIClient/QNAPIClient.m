@@ -165,14 +165,32 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
                       purchaseOptions:(nullable QONPurchaseOptions *)purchaseOptions
                        requestTrigger:(QONRequestTrigger)requestTrigger
                            completion:(QNAPIClientDictCompletionHandler)completion {
+  return [self purchaseRequestWith:product transaction:transaction receipt:receipt purchaseOptions:purchaseOptions
+                            userID:_userID requestTrigger:requestTrigger completion:completion];
+}
+
+- (NSURLRequest *)purchaseRequestWith:(SKProduct *)product
+                          transaction:(SKPaymentTransaction *)transaction
+                              receipt:(nullable NSString *)receipt
+                      purchaseOptions:(nullable QONPurchaseOptions *)purchaseOptions
+                               userID:(NSString *)userID
+                       requestTrigger:(QONRequestTrigger)requestTrigger
+                           completion:(QNAPIClientDictCompletionHandler)completion {
   NSDictionary *body = [self.requestSerializer purchaseData:product transaction:transaction receipt:receipt purchaseOptions:purchaseOptions];
-  return [self purchaseRequestWith:body requestTrigger:requestTrigger completion:completion];
+  return [self purchaseRequestWith:body userID:userID requestTrigger:requestTrigger completion:completion];
 }
 
 - (NSURLRequest *)purchaseRequestWith:(NSDictionary *)body
                        requestTrigger:(QONRequestTrigger)requestTrigger
                            completion:(QNAPIClientDictCompletionHandler)completion {
-  NSDictionary *resultData = [self enrichParameters:body];
+  return [self purchaseRequestWith:body userID:_userID requestTrigger:requestTrigger completion:completion];
+}
+
+- (NSURLRequest *)purchaseRequestWith:(NSDictionary *)body
+                               userID:(NSString *)userID
+                       requestTrigger:(QONRequestTrigger)requestTrigger
+                           completion:(QNAPIClientDictCompletionHandler)completion {
+  NSDictionary *resultData = [self enrichParameters:body userID:userID];
 
   NSURLRequest *request = [self.requestBuilder makePurchaseRequestWith:resultData requestTrigger:requestTrigger];
 
@@ -321,7 +339,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     NSURLRequest *request = unarchivedData[transactionId];
     if ([request isKindOfClass:[NSURLRequest class]]) {
       [self dataTaskWithRequest:request completion:^(id _Nullable dict, NSError * _Nullable error) {
-        if (![QNUtils shouldPurchaseRequestBeRetried:error]) {
+        if (![QNUtils shouldPurchaseRequestBeRetried:error] && ![QNUtils isConnectionError:error]) {
           [self removeStoredRequestForTransactionId:transactionId];
         }
       }];
@@ -471,13 +489,17 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 }
 
 - (NSDictionary *)enrichParameters:(NSDictionary *)parameters {
+  return [self enrichParameters:parameters userID:_userID];
+}
+
+- (NSDictionary *)enrichParameters:(NSDictionary *)parameters userID:(NSString *)userID {
   NSDictionary *_parameters = parameters ?: @{};
 
   NSMutableDictionary *baseDict = [[NSMutableDictionary alloc] initWithDictionary:_parameters];
   baseDict[@"access_token"] = _apiKey;
 
-  baseDict[@"q_uid"] = _userID;
-  baseDict[@"client_uid"] = _userID;
+  baseDict[@"q_uid"] = userID;
+  baseDict[@"client_uid"] = userID;
   baseDict[@"version"] = self.version;
   baseDict[@"debug_mode"] = @(self.debug);
 
@@ -634,12 +656,13 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 }
 
 - (void)removeStoredRequestForTransactionId:(NSString *)transactionId {
-  NSMutableDictionary *storedRequests = [[self storedPurchasesRequests] mutableCopy];
-  if (transactionId.length > 0) {
-    storedRequests[transactionId] = nil;
+  @synchronized (self) {
+    NSMutableDictionary *storedRequests = [[self storedPurchasesRequests] mutableCopy];
+    if (transactionId.length > 0) {
+      storedRequests[transactionId] = nil;
+    }
+    [self storePurchaseRequests:storedRequests];
   }
-  
-  [self storePurchaseRequests:storedRequests];
 }
 
 - (void)storePurchaseRequests:(NSDictionary *)requests {
@@ -658,10 +681,11 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 }
 
 - (void)storeRequestForRetry:(NSURLRequest *)request transactionId:(NSString *)transactionId {
-  NSMutableDictionary *storedRequests = [[self storedPurchasesRequests] mutableCopy];
-  storedRequests[transactionId] = request;
-  
-  [self storePurchaseRequests:storedRequests];
+  @synchronized (self) {
+    NSMutableDictionary *storedRequests = [[self storedPurchasesRequests] mutableCopy];
+    storedRequests[transactionId] = request;
+    [self storePurchaseRequests:storedRequests];
+  }
 }
 
 - (void)storeRequestIfNeeded:(NSURLRequest *)request {

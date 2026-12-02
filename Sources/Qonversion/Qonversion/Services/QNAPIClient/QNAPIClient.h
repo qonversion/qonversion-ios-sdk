@@ -37,6 +37,13 @@ NS_ASSUME_NONNULL_BEGIN
                       purchaseOptions:(nullable QONPurchaseOptions *)purchaseOptions
                        requestTrigger:(QONRequestTrigger)requestTrigger
                            completion:(QNAPIClientDictCompletionHandler)completion;
+- (NSURLRequest *)purchaseRequestWith:(SKProduct *)product
+                          transaction:(SKPaymentTransaction *)transaction
+                              receipt:(nullable NSString *)receipt
+                      purchaseOptions:(nullable QONPurchaseOptions *)purchaseOptions
+                               userID:(NSString *)userID
+                       requestTrigger:(QONRequestTrigger)requestTrigger
+                           completion:(QNAPIClientDictCompletionHandler)completion;
 #pragma clang diagnostic pop
 - (NSURLRequest *)purchaseRequestWith:(NSDictionary *) body
                        requestTrigger:(QONRequestTrigger)requestTrigger
