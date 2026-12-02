@@ -18,7 +18,7 @@ typedef void(^QNStoreKitServiceReceiptFetchWithReceiptCompletionHandler)(NSStrin
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 - (void)loadProducts:(NSSet <NSString *> *)products;
 - (SKProduct *)purchase:(NSString *)productID options:(QONPurchaseOptions * _Nullable)options identityId:(NSString *)identityId;
-- (void)purchaseProduct:(SKProduct *)product options:(QONPurchaseOptions * _Nullable)options identityId:(NSString * _Nullable)identityId;
+- (void)enqueuePayment:(SKPayment *)payment forProduct:(SKProduct *)product queue:(SKPaymentQueue *)queue;
 - (void)presentCodeRedemptionSheet;
 - (void)restore;
 - (nullable SKProduct *)productAt:(NSString *)productID;

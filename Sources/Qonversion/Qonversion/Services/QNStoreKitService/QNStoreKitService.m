@@ -23,10 +23,9 @@
 
 - (void)loadProducts:(NSSet <NSString *> *)products {
   SKProductsRequest *request = [SKProductsRequest.alloc initWithProductIdentifiers:products];
-  [request setDelegate:self];
+  request.delegate = self;
+  self.productsRequest = request;
   [request start];
-  
-  [self setProductsRequest:request];
 }
 
 - (instancetype)init {
@@ -62,11 +61,6 @@
 }
 
 - (void)purchaseProduct:(SKProduct *)product options:(QONPurchaseOptions * _Nullable)options identityId:(NSString *)identityId {
-  @synchronized (self) {
-    self->_purchasingCurrently = product.productIdentifier;
-  }
-  [self cacheProductAndProcessWaitingTransactions:product];
-
   SKMutablePayment *payment = [SKMutablePayment paymentWithProduct:product];
   
   if (options.quantity > 1) {
@@ -80,7 +74,15 @@
   }
   
   payment.applicationUsername = identityId;
-  [[SKPaymentQueue defaultQueue] addPayment:[payment copy]];
+  [self enqueuePayment:payment forProduct:product queue:[SKPaymentQueue defaultQueue]];
+}
+
+- (void)enqueuePayment:(SKPayment *)payment forProduct:(SKProduct *)product queue:(SKPaymentQueue *)queue {
+  @synchronized (self) {
+    self->_purchasingCurrently = product.productIdentifier;
+  }
+  [self cacheProductAndProcessWaitingTransactions:product];
+  [queue addPayment:[payment copy]];
 }
 
 - (void)presentCodeRedemptionSheet {
@@ -331,7 +333,7 @@
 - (void)request:(SKRequest *)request didFailWithError:(NSError *)error {
   if ([request isKindOfClass:SKProductsRequest.class]) {
     [self notifyTransactionsWithoutProductForRequest:(SKProductsRequest *)request];
-    if ([self.delegate respondsToSelector:@selector(handleProductsRequestFailed:)]) {
+    if (request == self.productsRequest && [self.delegate respondsToSelector:@selector(handleProductsRequestFailed:)]) {
       [self.delegate handleProductsRequestFailed:error];
     }
     return;
