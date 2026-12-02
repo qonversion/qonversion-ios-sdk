@@ -647,7 +647,8 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
                 completion:(QNAPIClientDictCompletionHandler)completion {
   NSString *owner = [self purchaseOwnerFromRequest:request];
   BOOL accepted = !error && ((!owner && !completion) || [self purchaseResponse:response acknowledgesOwner:owner]);
-  BOOL terminal = error && ![QNUtils shouldPurchaseRequestBeRetried:error];
+  BOOL terminal = error && ![QNUtils shouldPurchaseRequestBeRetried:error] &&
+    ![error.userInfo[kPurchaseRetryRetainedErrorKey] boolValue];
   BOOL keptAnotherReceipt = NO;
   NSURLRequest *followUp;
   NSURLRequest *rateLimited;
@@ -989,9 +990,15 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
 - (void)dataTaskWithRequest:(NSURLRequest *)request
               parseResponse:(BOOL)parseResponse
                  completion:(QNAPIClientCommonCompletionHandler)completion {
-  if (self.criticalError) {
+  NSError *criticalError = self.criticalError;
+  if (criticalError) {
     if (completion) {
-      completion(nil, self.criticalError);
+      if ([self isPurchaseRequest:request]) {
+        NSMutableDictionary *userInfo = [criticalError.userInfo mutableCopy];
+        userInfo[kPurchaseRetryRetainedErrorKey] = @YES;
+        criticalError = [NSError errorWithDomain:criticalError.domain code:criticalError.code userInfo:userInfo];
+      }
+      completion(nil, criticalError);
     }
     return;
   }

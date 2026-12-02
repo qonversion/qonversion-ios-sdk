@@ -191,6 +191,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, assign) BOOL needsEntitlementRefresh;
 @property (nonatomic, assign) NSUInteger entitlementRefreshAfterSequence;
 @property (nonatomic, assign) BOOL settlementAccessRefreshPending;
+@property (nonatomic, assign) BOOL settlementAccessRetryInProgress;
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QONUserInfoCompletionHandler> *> *pendingIdentityBlocks;
 
@@ -2655,12 +2656,6 @@ identityGeneration:(NSUInteger)generation
       finishAfterVerification = YES;
       finishWithPurchaseReply = NO;
     }
-    if (pendingScope == scope && !finishAfterVerification) {
-      [self.pendingPurchaseScopes removeObjectForKey:storeID];
-    }
-    if (transactionID && !finishWithPurchaseReply && !finishAfterVerification) {
-      [self.settlingPurchaseIDs removeObject:transactionID];
-    }
     if (!current) {
       purchaseResult = [QONPurchaseResult errorWithError:[self identityCancellationError]];
     } else if (purchaseError) {
@@ -2703,11 +2698,19 @@ identityGeneration:(NSUInteger)generation
         refreshAccess = overlappedPurchase || self.hasLocallyCalculatedEntitlements ||
           !QNEntitlementAccessAgrees(entitlements, launchResult.entitlements);
         if (refreshAccess) {
+          finishAfterVerification = finishesInSDK;
+          finishWithPurchaseReply = NO;
           self.purchaseAccessReadBoundary = self.launchSequence;
           [self markSettlementAccessRefreshNeeded];
         }
       }
       purchaseResult = [QONPurchaseResult successWithEntitlements:entitlements transaction:transaction];
+    }
+    if (pendingScope == scope && !finishAfterVerification) {
+      [self.pendingPurchaseScopes removeObjectForKey:storeID];
+    }
+    if (transactionID && !finishWithPurchaseReply && !finishAfterVerification) {
+      [self.settlingPurchaseIDs removeObject:transactionID];
     }
   }
 
@@ -2811,20 +2814,41 @@ identityGeneration:(NSUInteger)generation
   purchase.sequence = sequence;
   purchase.notifyDeferred = notifyDeferred;
   self.purchasesAwaitingAccess[transactionID] = purchase;
+  [self retryAccessForRetainedPurchase:purchase transactionID:transactionID afterDelay:5];
+}
 
+- (void)retryAccessForRetainedPurchase:(QNStoreKitPurchaseAwaitingAccess *)purchase transactionID:(NSString *)transactionID
+                          afterDelay:(NSTimeInterval)delay {
   __weak QNProductCenterManager *weakSelf = self;
   [self scheduleSettlementAccessRetry:^{
     QNProductCenterManager *manager = weakSelf;
     @synchronized (manager) {
-      if (manager.purchasesAwaitingAccess[transactionID] == purchase && [manager isUserStable]) {
-        [manager refreshEntitlementsForActiveOwner:purchase.scope.uid];
+      if (manager.purchasesAwaitingAccess[transactionID] != purchase ||
+          ![purchase.scope.uid isEqualToString:[manager.userInfoService obtainUserID]]) {
+        return;
       }
+      if (![manager isUserStable] || manager.settlementAccessRetryInProgress) {
+        [manager retryAccessForRetainedPurchase:purchase transactionID:transactionID afterDelay:delay];
+        return;
+      }
+      manager.settlementAccessRetryInProgress = YES;
+      [manager markSettlementAccessRefreshNeeded];
+      manager.settlementAccessRefreshPending = NO;
+      [manager actualizeEntitlements:^(NSDictionary *entitlements, NSError *error) {
+        QNProductCenterManager *currentManager = weakSelf;
+        @synchronized (currentManager) {
+          currentManager.settlementAccessRetryInProgress = NO;
+          if (currentManager.purchasesAwaitingAccess[transactionID] == purchase && ![QNUtils isAuthorizationError:error]) {
+            [currentManager retryAccessForRetainedPurchase:purchase transactionID:transactionID afterDelay:MIN(delay * 2, 60)];
+          }
+        }
+      }];
     }
-  }];
+  } afterDelay:delay];
 }
 
-- (void)scheduleSettlementAccessRetry:(dispatch_block_t)retry {
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), retry);
+- (void)scheduleSettlementAccessRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay {
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), retry);
 }
 
 - (void)finishPurchasesAwaitingAccessAfterSequence:(NSUInteger)sequence owner:(NSString *)uid {
@@ -2955,8 +2979,19 @@ identityGeneration:(NSUInteger)generation
   if (owner) {
     return owner;
   }
-  NSString *originalID = transaction.originalTransaction.transactionIdentifier;
-  return [originalID isEqualToString:transactionID] ? nil : [self recordedPurchaseOwnerForTransactionID:originalID];
+  SKPaymentTransaction *original = transaction.originalTransaction;
+  NSString *originalID = original.transactionIdentifier;
+  if (![originalID isEqualToString:transactionID]) {
+    owner = [self recordedPurchaseOwnerForTransactionID:originalID];
+  }
+  return owner ?: [self recordedPaymentOwnerForTransaction:transaction] ?: [self recordedPaymentOwnerForTransaction:original];
+}
+
+- (NSString *)recordedPaymentOwnerForTransaction:(SKPaymentTransaction *)transaction {
+  NSString *key = [self paymentOwnerKeyForTransaction:transaction storeID:transaction.payment.productIdentifier];
+  id record = key ? self.paymentOwners[key] : nil;
+  id uid = [record isKindOfClass:NSDictionary.class] ? record[@"uid"] : nil;
+  return [uid isKindOfClass:NSString.class] && [uid length] > 0 ? uid : nil;
 }
 
 - (void)syncRestoredTransaction:(SKPaymentTransaction *)transaction product:(SKProduct *)product {

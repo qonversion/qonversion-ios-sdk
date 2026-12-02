@@ -447,7 +447,25 @@
 }
 
 - (void)testFailedReissueAfterAnAcceptedAttachReturnsTheError {
+  [self assertAfterAcceptedAttachAnObsoleteLoadRetriesWithBundledFallback:NO];
+}
+
+- (void)testObsoleteLoadAfterAnAcceptedAttachRetriesBeforeUsingTheBundle {
+  [self assertAfterAcceptedAttachAnObsoleteLoadRetriesWithBundledFallback:YES];
+}
+
+- (void)assertAfterAcceptedAttachAnObsoleteLoadRetriesWithBundledFallback:(BOOL)hasFallback {
   [self stubUserStableAndImmediatePropertiesFlush];
+  QONRemoteConfig *bundle = nil;
+  if (hasFallback) {
+    bundle = OCMClassMock([QONRemoteConfig class]);
+    QONRemoteConfigurationSource *source = OCMClassMock([QONRemoteConfigurationSource class]);
+    OCMStub([source contextKey]).andReturn(@"ctx");
+    OCMStub([bundle source]).andReturn(source);
+    QONFallbackObject *fallback = [QONFallbackObject new];
+    fallback.remoteConfigList = [[QONRemoteConfigList alloc] initWithRemoteConfigs:@[bundle]];
+    OCMStub([self.mockFallbackService obtainFallbackData]).andReturn(fallback);
+  }
   __block QONRemoteConfigCompletionHandler serviceCompletion;
   __block NSUInteger sends = 0;
   OCMStub([self.mockService loadRemoteConfig:@"ctx" completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
@@ -459,10 +477,13 @@
   OCMStub(([self.mockService attachUserToRemoteConfiguration:@"config"
     completion:[OCMArg invokeBlockWithArgs:@YES, [NSNull null], nil]]));
   NSError *offline = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil];
-  XCTestExpectation *completed = [[XCTestExpectation alloc] initWithDescription:@"The replacement load returns its error"];
+  XCTestExpectation *completed = [[XCTestExpectation alloc] initWithDescription:@"The replacement load completes"];
+  __block NSUInteger callbacks = 0;
+  NSError *expectedError = hasFallback ? nil : offline;
   [self.manager obtainRemoteConfigWithContextKey:@"ctx" completion:^(QONRemoteConfig *config, NSError *error) {
-    XCTAssertNil(config);
-    XCTAssertEqualObjects(error, offline);
+    XCTAssertEqual(config, bundle);
+    XCTAssertEqualObjects(error, expectedError);
+    callbacks++;
     [completed fulfill];
   }];
   XCTestExpectation *attached = [[XCTestExpectation alloc] initWithDescription:@"The attach was accepted"];
@@ -472,16 +493,24 @@
     [attached fulfill];
   }];
   XCTAssertEqual([XCTWaiter waitForExpectations:@[attached] timeout:1], XCTWaiterResultCompleted);
+  XCTestExpectation *joined = [[XCTestExpectation alloc] initWithDescription:@"The post-mutation caller receives the replacement outcome"];
+  [self.manager obtainRemoteConfigWithContextKey:@"ctx" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertEqual(config, bundle);
+    XCTAssertEqualObjects(error, expectedError);
+    callbacks++;
+    [joined fulfill];
+  }];
   QONRemoteConfigCompletionHandler initial = serviceCompletion;
   XCTAssertNotNil(initial);
   if (initial) {
-    initial([QONRemoteConfig new], nil);
+    initial(hasFallback ? nil : [QONRemoteConfig new], hasFallback ? offline : nil);
   }
   XCTAssertEqual(sends, 2u);
+  XCTAssertEqual(callbacks, 0u);
   if (sends == 2) {
     serviceCompletion(nil, offline);
   }
-  XCTAssertEqual([XCTWaiter waitForExpectations:@[completed] timeout:1], XCTWaiterResultCompleted);
+  XCTAssertEqual(([XCTWaiter waitForExpectations:@[completed, joined] timeout:1]), XCTWaiterResultCompleted);
   XCTAssertNil(self.manager.loadingStates[@"ctx"].loadedConfig);
 }
 

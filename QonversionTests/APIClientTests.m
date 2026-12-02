@@ -187,6 +187,10 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
     XCTAssertTrue([outcome.userInfo[kPurchaseRetryRetainedErrorKey] boolValue]);
     NSURLRequest *promoted = [QNKeyedArchiver unarchiveObjectWithData:keyed][@"transaction"];
     XCTAssertEqualObjects(promoted.HTTPBody, first.HTTPBody);
+    [_client processStoredRequests];
+    OCMVerify(times(1), [_mockSession dataTaskWithRequest:OCMOCK_ANY completionHandler:OCMOCK_ANY]);
+    NSURLRequest *stillPending = [QNKeyedArchiver unarchiveObjectWithData:keyed][@"transaction"];
+    XCTAssertEqualObjects(stillPending.HTTPBody, first.HTTPBody);
     return;
   }
   [_client removeStoredPurchaseRequest:second transactionId:@"transaction"];

@@ -411,7 +411,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
       baseline = supersededTargeting ? nil : loadingState.retryBaseline;
       loadingState.retryBaseline = nil;
       loadingState.isInProgress = NO;
-      if (current && !error && !isFallback) {
+      if (current && ((!error && !isFallback) || supersededTargeting)) {
         NSUInteger currentGeneration = self.cacheGeneration;
         if (generation == currentGeneration) {
           loadingState.loadedConfig = remoteConfig;
@@ -431,6 +431,24 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   }
   if (!current) {
     completion(nil, [self targetingCancellationError]);
+    return;
+  }
+  if (reservedRetry) {
+    [self fetchRemoteConfigWithContextKey:contextKey loadingState:loadingState generation:retryGeneration completion:completion];
+    return;
+  }
+  if (reissue) {
+    [self obtainRemoteConfigWithContextKey:contextKey expectedState:loadingState
+                                completion:^(QONRemoteConfig *freshConfig, NSError *retryError) {
+      [self completeRemoteConfigWaiters:waiters remoteConfig:freshConfig error:retryError];
+      completion(freshConfig, retryError);
+    }];
+    return;
+  }
+  if (supersededTargeting) {
+    NSError *cancellation = [self targetingCancellationError];
+    [self completeRemoteConfigWaiters:waiters remoteConfig:nil error:cancellation];
+    completion(nil, cancellation);
     return;
   }
   if (error) {
@@ -461,24 +479,6 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     return;
   }
 
-  if (reservedRetry) {
-    [self fetchRemoteConfigWithContextKey:contextKey loadingState:loadingState generation:retryGeneration completion:completion];
-    return;
-  }
-  if (reissue) {
-    [self obtainRemoteConfigWithContextKey:contextKey expectedState:loadingState
-                                completion:^(QONRemoteConfig *freshConfig, NSError *retryError) {
-      [self completeRemoteConfigWaiters:waiters remoteConfig:freshConfig error:retryError];
-      completion(freshConfig, retryError);
-    }];
-    return;
-  }
-  if (supersededTargeting) {
-    NSError *cancellation = [self targetingCancellationError];
-    [self completeRemoteConfigWaiters:waiters remoteConfig:nil error:cancellation];
-    completion(nil, cancellation);
-    return;
-  }
   [self completeRemoteConfigWaiters:waiters remoteConfig:remoteConfig error:nil];
   completion(remoteConfig, nil);
 }

@@ -17,7 +17,9 @@ NS_ASSUME_NONNULL_BEGIN
  * Represents the status of a purchase operation result.
  * - Success: The purchase was completed successfully (either through the API or fallback system)
  * - UserCanceled: The user canceled the purchase
- * - Pending: The purchase is pending (awaiting completion)
+ * - Pending: A StoreKit payment for the product is awaiting approval, processing, or settlement.
+ *   If another payment for the same product is already pending, the SDK does not submit a second payment.
+ *   The app may try again once StoreKit resolves the pending payment.
  * - Error: The purchase failed due to an error (and fallback system could not handle it)
  */
 typedef NS_ENUM(NSInteger, QONPurchaseResultStatus) {

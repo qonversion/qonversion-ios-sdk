@@ -28,9 +28,8 @@ public class StoreKit2Service: StoreKit2ServiceInterface {
   let mapper = PurchasesMapper()
   
   func syncTransactions() async throws {
-      let filteredTransactions = await fetchAllFilteredTransactions()
-      let productIds: [String] = filteredTransactions.map { $0.productID }
-      try await handleTransactions(filteredTransactions, for: productIds)
+    let filteredTransactions = await fetchAllFilteredTransactions()
+    try await handleTransactions(filteredTransactions)
   }
   
   func handleTransaction(_ transaction: Transaction) async throws {
@@ -38,17 +37,19 @@ public class StoreKit2Service: StoreKit2ServiceInterface {
   }
   
   func handleTransactions(_ transactions: [Transaction]) async throws {
-    let orderedTransactions = transactions.sorted {
-      if $0.purchaseDate == $1.purchaseDate {
-        return $0.id == $0.originalID && $1.id != $1.originalID
-      }
-      return $0.purchaseDate < $1.purchaseDate
-    }
+    let orderedTransactions = transactions.sorted(by: Self.transactionPrecedes)
     let productIds = orderedTransactions.map { $0.productID }
     try await handleTransactions(orderedTransactions, for: productIds)
   }
   
   // MARK: - Private
+
+  private static func transactionPrecedes(_ first: Transaction, _ second: Transaction) -> Bool {
+    if first.purchaseDate == second.purchaseDate {
+      return first.id == first.originalID && second.id != second.originalID
+    }
+    return first.purchaseDate < second.purchaseDate
+  }
   
   private func handleTransactions(_ transactions: [Transaction], for productIds: [String]) async throws {
     let products: [Product] = try await Product.products(for: Set(productIds))
@@ -92,7 +93,7 @@ public class StoreKit2Service: StoreKit2ServiceInterface {
   
   @available(iOS 15.0, macOS 12.0, watchOS 8.0, tvOS 15.0, *)
   private func filter(transactions: [Transaction]) -> [Transaction] {
-    let sortedTransactions = transactions.sorted(by: { $0.purchaseDate.compare($1.purchaseDate) == .orderedAscending })
+    let sortedTransactions = transactions.sorted(by: Self.transactionPrecedes)
     let groupedTransactions: [UInt64: [Transaction]] = group(transactions: sortedTransactions)
     let filteredTransactions = filterGroupedTransactions(groupedTransactions)
     
