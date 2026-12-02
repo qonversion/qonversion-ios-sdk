@@ -196,25 +196,12 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 - (void)obtainRemoteConfigWithContextKey:(NSString *)contextKey
                           expectedState:(QONRemoteConfigLoadingState *)expectedState
                              completion:(QONRemoteConfigCompletionHandler)callback {
-  QONRemoteConfigLoadingState *loadingState;
   NSUUID *requestID = [NSUUID UUID];
-  BOOL registered;
+  NSDictionary<NSString *, QONRemoteConfigLoadingState *> *states;
   NSUInteger identityFailureGeneration;
   @synchronized (self) {
+    states = self.loadingStates;
     identityFailureGeneration = self.identityFailureGeneration;
-    loadingState = [self loadingStateForContextKey:contextKey];
-    registered = !expectedState || loadingState == expectedState;
-    if (registered) {
-      if (!loadingState) {
-        loadingState = [QONRemoteConfigLoadingState new];
-        self.loadingStates[contextKey ?: kEmptyContextKey] = loadingState;
-      }
-      self.activeRequests[requestID] = [^(NSError *error) { callback(nil, error); } copy];
-    }
-  }
-  if (!registered) {
-    run_block_on_main(callback, nil, [self targetingCancellationError]);
-    return;
   }
 
   __weak QONRemoteConfigManager *weakSelf = self;
@@ -226,11 +213,11 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     };
     run_block_on_main(deliver);
   };
-  BOOL current;
+  QONRemoteConfigLoadingState *loadingState;
+  BOOL registered = NO;
   BOOL queued = NO;
   BOOL recheckStability = NO;
   NSError *identityError;
-  QONRemoteConfigCancellationHandler identityFailure;
   QONRemoteConfig *cachedConfig;
   NSArray<QONRemoteConfigCompletionHandler> *cachedWaiters;
   NSUInteger generationAtStart;
@@ -239,13 +226,19 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   @synchronized (productCenter) {
     BOOL isUserStable = [productCenter isUserStable];
     @synchronized (self) {
-      generationAtStart = self.cacheGeneration;
-      current = [self loadingStateForContextKey:contextKey] == loadingState;
       if (self.identityFailureGeneration != identityFailureGeneration) {
         identityError = self.latestIdentityFailure;
-        identityFailure = [self takeActiveRequest:requestID];
+      } else {
+        loadingState = [self loadingStateForContextKey:contextKey];
+        registered = self.loadingStates == states && (!expectedState || loadingState == expectedState);
       }
-      if (current && !identityError) {
+      if (registered) {
+        if (!loadingState) {
+          loadingState = [QONRemoteConfigLoadingState new];
+          self.loadingStates[contextKey ?: kEmptyContextKey] = loadingState;
+        }
+        self.activeRequests[requestID] = [^(NSError *error) { callback(nil, error); } copy];
+        generationAtStart = self.cacheGeneration;
         queued = !isUserStable || loadingState.isInProgress;
         if (!isUserStable) {
           recheckStability = YES;
@@ -255,34 +248,30 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
           [loadingState.completions addObjectsFromArray:loadingState.completionsAwaitingStableUser];
           [loadingState.completionsAwaitingStableUser removeAllObjects];
           [loadingState.requestIDsAwaitingStableUser removeAllObjects];
-        }
-        if (isUserStable && queued) {
-          [loadingState.completions addObject:completion];
-        } else if (!queued) {
-          cachedConfig = loadingState.loadedConfig;
-          if (cachedConfig) {
-            cachedWaiters = [loadingState.completions copy];
-            [loadingState.completions removeAllObjects];
-            loadingState.retryBaseline = nil;
+          if (queued) {
+            [loadingState.completions addObject:completion];
           } else {
-            loadingState.isInProgress = YES;
+            cachedConfig = loadingState.loadedConfig;
+            if (cachedConfig) {
+              cachedWaiters = [loadingState.completions copy];
+              [loadingState.completions removeAllObjects];
+              loadingState.retryBaseline = nil;
+            } else {
+              loadingState.isInProgress = YES;
+            }
           }
         }
       }
     }
   }
-  if (identityError) {
-    run_block_on_main(identityFailure, identityError);
+  if (!registered) {
+    run_block_on_main(callback, nil, identityError ?: [self targetingCancellationError]);
     return;
   }
   if (queued) {
-    if (recheckStability && [self.productCenterManager isUserStable]) {
+    if (recheckStability && [productCenter isUserStable]) {
       [self handlePendingRequests];
     }
-    return;
-  }
-  if (!current) {
-    completion(nil, [self targetingCancellationError]);
     return;
   }
 

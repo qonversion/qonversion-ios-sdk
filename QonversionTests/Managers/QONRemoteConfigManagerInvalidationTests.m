@@ -710,22 +710,32 @@
 }
 
 - (void)testSingleConfigGetsAnIdentityErrorReportedDuringItsStabilityCheck {
-  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:NO becomesStable:NO];
+  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:NO becomesStable:NO resetsTargeting:NO];
 }
 
 - (void)testConfigListGetsAnIdentityErrorReportedDuringItsStabilityCheck {
-  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:YES becomesStable:NO];
+  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:YES becomesStable:NO resetsTargeting:NO];
 }
 
 - (void)testSingleConfigGetsAnIdentityErrorIfItBecomesStableBeforeRegistration {
-  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:NO becomesStable:YES];
+  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:NO becomesStable:YES resetsTargeting:NO];
 }
 
 - (void)testConfigListGetsAnIdentityErrorIfItBecomesStableBeforeRegistration {
-  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:YES becomesStable:YES];
+  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:YES becomesStable:YES resetsTargeting:NO];
 }
 
-- (void)assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:(BOOL)list becomesStable:(BOOL)becomesStable {
+- (void)testSingleConfigGetsTheIdentityErrorWhenLogoutAlsoRunsBeforeRegistration {
+  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:NO becomesStable:YES resetsTargeting:YES];
+}
+
+- (void)testConfigListGetsTheIdentityErrorWhenLogoutAlsoRunsBeforeRegistration {
+  [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:YES becomesStable:YES resetsTargeting:YES];
+}
+
+- (void)assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:(BOOL)list
+                                                               becomesStable:(BOOL)becomesStable
+                                                             resetsTargeting:(BOOL)resetsTargeting {
   NSError *identityError = [NSError errorWithDomain:@"test-identity" code:46 userInfo:nil];
   __block BOOL firstCheck = YES;
   OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
@@ -733,6 +743,9 @@
     if (firstCheck) {
       firstCheck = NO;
       [self.manager userChangingRequestFailedWithError:identityError];
+      if (resetsTargeting) {
+        [self.manager userHasBeenChanged];
+      }
     }
     [invocation setReturnValue:&stable];
   });
