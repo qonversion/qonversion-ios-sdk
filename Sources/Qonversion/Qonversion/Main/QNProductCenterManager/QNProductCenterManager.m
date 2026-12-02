@@ -1375,6 +1375,9 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (BOOL)canApplyRestoreResult:(QONLaunchResult *)result sequence:(NSUInteger)sequence {
+  if ([self restoreReadOverlappedPurchaseForUID:result.uid sequence:sequence]) {
+    return YES;
+  }
   if (sequence < MAX(self.publishedRestoreSequence, self.publishedPurchaseSequence)) {
     return NO;
   }
@@ -1383,10 +1386,14 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   return !restoresCurrentAccount || sequence >= [self latestAccessPublicationSequence];
 }
 
+- (BOOL)restoreReadOverlappedPurchaseForUID:(id)uid sequence:(NSUInteger)sequence {
+  return sequence > 0 && sequence >= self.publishedRestoreSequence &&
+    sequence <= self.purchaseAccessReadBoundary && [[self.userInfoService obtainUserID] isEqual:uid];
+}
+
 - (BOOL)deferRestoreCompletionsOverlappingPurchase:(NSArray<QNRestoreCompletionHandler> *)completions
                                            result:(QONLaunchResult *)result sequence:(NSUInteger)sequence {
-  if (sequence <= self.publishedAccessSequence || sequence > self.purchaseAccessReadBoundary ||
-      ![result.uid isEqualToString:[self.userInfoService obtainUserID]]) {
+  if (![self restoreReadOverlappedPurchaseForUID:result.uid sequence:sequence]) {
     return NO;
   }
   NSUInteger boundary = self.purchaseAccessReadBoundary;
@@ -1403,9 +1410,11 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     };
     [self.entitlementsBlocks addObject:[verifyAccess copy]];
   }
-  self.needsEntitlementRefresh = YES;
-  self.entitlementRefreshAfterSequence = MAX(self.entitlementRefreshAfterSequence, boundary);
-  self.settlementAccessRefreshPending = YES;
+  if (self.publishedAccessSequence <= boundary || self.hasLocallyCalculatedEntitlements) {
+    self.needsEntitlementRefresh = YES;
+    self.entitlementRefreshAfterSequence = MAX(self.entitlementRefreshAfterSequence, boundary);
+    self.settlementAccessRefreshPending = YES;
+  }
   return YES;
 }
 
@@ -1779,7 +1788,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 
 - (void)checkTrialIntroEligibilityForProductIds:(NSArray<NSString *> *)productIds completion:(QONEligibilityCompletionHandler)completion {
   NSArray *uniqueProductIdentifiers = [NSSet setWithArray:productIds].allObjects;
-  
+
   __block __weak QNProductCenterManager *weakSelf = self;
   [self products:^(NSDictionary<NSString *,QONProduct *> * _Nonnull result, NSError * _Nullable error) {
     if (error) {
@@ -1931,12 +1940,15 @@ identityGeneration:(NSUInteger)generation
     dispatch_block_t deliver = ^{
       QNProductCenterManager *manager = weakSelf;
       BOOL obsolete;
-      id catalogData = QNLaunchCanSupplyCatalog(requestTrigger) && [dict isKindOfClass:NSDictionary.class] ? dict[@"data"] : nil;
+      id responseData = [dict isKindOfClass:NSDictionary.class] ? dict[@"data"] : nil;
+      id catalogData = QNLaunchCanSupplyCatalog(requestTrigger) ? responseData : nil;
       @synchronized (manager) {
         NSUInteger publishedSequence = restoreLaunch ? MAX(manager.publishedRestoreSequence, manager.publishedPurchaseSequence) :
           (permissionsRefresh ? [manager latestAccessPublicationSequence] : manager.publishedLaunchSequence);
         BOOL suppliesCatalog = !error && [manager canApplyCatalogData:catalogData sequence:sequence];
-        obsolete = generation != manager.identityGeneration || (sequence < publishedSequence && !suppliesCatalog);
+        BOOL deferRestore = restoreLaunch && !error && [responseData isKindOfClass:NSDictionary.class] &&
+          [manager restoreReadOverlappedPurchaseForUID:responseData[@"uid"] sequence:sequence];
+        obsolete = generation != manager.identityGeneration || (sequence < publishedSequence && !suppliesCatalog && !deferRestore);
       }
       if (obsolete) {
         if (completion) {
@@ -1995,7 +2007,8 @@ identityGeneration:(NSUInteger)generation
         NSUInteger publishedSequence = restoreLaunch ? MAX(manager.publishedRestoreSequence, manager.publishedPurchaseSequence) :
           (permissionsRefresh ? [manager latestAccessPublicationSequence] : manager.publishedLaunchSequence);
         BOOL suppliesCatalog = [manager canApplyCatalogData:catalogData sequence:sequence];
-        obsolete = generation != manager.identityGeneration || (sequence < publishedSequence && !suppliesCatalog);
+        BOOL deferRestore = restoreLaunch && [manager restoreReadOverlappedPurchaseForUID:result.data[@"uid"] sequence:sequence];
+        obsolete = generation != manager.identityGeneration || (sequence < publishedSequence && !suppliesCatalog && !deferRestore);
         if (!obsolete && !restoreLaunch && sequence >= publishedSequence) {
           [manager publishLaunchMetadata:result.data sequence:sequence];
         }
@@ -2457,6 +2470,9 @@ identityGeneration:(NSUInteger)generation
       } else {
         entitlements = [self getActualEntitlementsForDefaultState:NO] ?: @{};
         refreshAccess = self.hasLocallyCalculatedEntitlements || !QNEntitlementAccessAgrees(entitlements, launchResult.entitlements);
+        if (refreshAccess) {
+          self.purchaseAccessReadBoundary = self.launchSequence;
+        }
       }
       purchaseResult = [QONPurchaseResult successWithEntitlements:entitlements transaction:transaction];
     }
@@ -2475,7 +2491,7 @@ identityGeneration:(NSUInteger)generation
     BOOL current = generation == self.identityGeneration && ownerIsActive;
     BOOL awaitsAccess = current && !purchaseError && refreshAccess;
     BOOL waitsToFinish = finishAfterVerification && ownerIsActive;
-    if (waitsToFinish && !current) {
+    if (ownerIsActive && !current && !purchaseError) {
       self.purchaseAccessReadBoundary = self.launchSequence;
     }
     if (waitsToFinish || (awaitsAccess && (ownsBuyer || (!buyer && self.deferredPurchasesListener)))) {

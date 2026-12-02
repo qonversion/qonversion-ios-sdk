@@ -62,6 +62,7 @@
 @interface QNAPIClient (SettlementTestPrivate)
 - (void)processDictRequest:(NSURLRequest *)request completion:(QNAPIClientDictCompletionHandler)completion;
 - (void)schedulePurchaseRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay;
+- (NSDate *)purchaseRetryDate;
 - (void)processStorePurchasesRequests;
 - (void)storeRequestIfNeeded:(NSURLRequest *)request;
 - (void)dataTaskWithRequest:(NSURLRequest *)request completion:(QNAPIClientCommonCompletionHandler)completion;
@@ -2449,18 +2450,38 @@
 }
 
 - (void)testSameAccountReceiptRestoreWaitsForAccessAfterPurchase {
-  [self assertOverlappingRestoreWaitsForAccessAfterPurchaseWithTrigger:QONRequestTriggerRestore includesPermissions:YES];
+  [self assertOverlappingRestoreWaitsForAccessAfterPurchaseWithTrigger:QONRequestTriggerRestore
+                                                  includesPermissions:YES restoreFirst:NO newerAccess:NO];
 }
 
 - (void)testSameAccountNativeRestoreWaitsForAccessAfterPurchase {
-  [self assertOverlappingRestoreWaitsForAccessAfterPurchaseWithTrigger:QONRequestTriggerSyncHistoricalData includesPermissions:YES];
+  [self assertOverlappingRestoreWaitsForAccessAfterPurchaseWithTrigger:QONRequestTriggerSyncHistoricalData
+                                                  includesPermissions:YES restoreFirst:NO newerAccess:NO];
 }
 
 - (void)testRestoreWaitsForAccessWhenPurchaseReplyOmitsPermissions {
-  [self assertOverlappingRestoreWaitsForAccessAfterPurchaseWithTrigger:QONRequestTriggerRestore includesPermissions:NO];
+  [self assertOverlappingRestoreWaitsForAccessAfterPurchaseWithTrigger:QONRequestTriggerRestore
+                                                  includesPermissions:NO restoreFirst:NO newerAccess:NO];
 }
 
-- (void)assertOverlappingRestoreWaitsForAccessAfterPurchaseWithTrigger:(QONRequestTrigger)restoreTrigger includesPermissions:(BOOL)includesPermissions {
+- (void)testEarlierReceiptRestoreWaitsForAccessAfterPurchase {
+  [self assertOverlappingRestoreWaitsForAccessAfterPurchaseWithTrigger:QONRequestTriggerRestore
+                                                  includesPermissions:YES restoreFirst:YES newerAccess:NO];
+}
+
+- (void)testEarlierNativeRestoreWaitsForAccessAfterPurchase {
+  [self assertOverlappingRestoreWaitsForAccessAfterPurchaseWithTrigger:QONRequestTriggerSyncHistoricalData
+                                                  includesPermissions:YES restoreFirst:YES newerAccess:NO];
+}
+
+- (void)testRestoreWaitsWhenAnOlderPurchaseDisagreesWithPublishedAccess {
+  [self assertOverlappingRestoreWaitsForAccessAfterPurchaseWithTrigger:QONRequestTriggerRestore
+                                                  includesPermissions:YES restoreFirst:NO newerAccess:YES];
+}
+
+- (void)assertOverlappingRestoreWaitsForAccessAfterPurchaseWithTrigger:(QONRequestTrigger)restoreTrigger
+                                                  includesPermissions:(BOOL)includesPermissions
+                                                          restoreFirst:(BOOL)restoreFirst newerAccess:(BOOL)newerAccess {
   _manager.launchingFinished = YES;
   [_manager setValue:@(QONLaunchModeSubscriptionManagement) forKey:@"launchMode"];
   [_manager setApiClient:_mockClient];
@@ -2492,8 +2513,23 @@
     [invocation getArgument:&block atIndex:3];
     refreshReply = [block copy];
   });
-  [_manager handlePurchasedTransaction:transaction forProduct:product];
-  [self waitForIdentityCallbacks];
+  if (!restoreFirst) {
+    [_manager handlePurchasedTransaction:transaction forProduct:product];
+    [self waitForIdentityCallbacks];
+  }
+  if (newerAccess) {
+    [_manager actualizeEntitlements:^(NSDictionary *entitlements, NSError *error) {
+      XCTAssertNil(error);
+      XCTAssertEqual(entitlements.count, 0u);
+    }];
+    XCTAssertNotNil(refreshReply);
+    if (refreshReply) {
+      refreshReply(@{@"success": @YES, @"data": @{
+        @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[]
+      }}, nil);
+      refreshReply = nil;
+    }
+  }
   __block BOOL restoreCompleted = NO;
   XCTestExpectation *restored = [[XCTestExpectation alloc] initWithDescription:@"Restore returns confirmed current access"];
   QNRestoreCompletionHandler completion = ^(NSDictionary *entitlements, NSError *error) {
@@ -2510,6 +2546,11 @@
     [_manager handleRestoreCompletedTransactionsFinished];
   }
   [self waitForIdentityCallbacks];
+  if (restoreFirst) {
+    XCTAssertNotNil(restoreReply);
+    [_manager handlePurchasedTransaction:transaction forProduct:product];
+    [self waitForIdentityCallbacks];
+  }
   XCTAssertNotNil(purchaseReply);
   XCTAssertNotNil(restoreReply);
   if (purchaseReply && restoreReply) {
@@ -2526,7 +2567,7 @@
   [self waitForIdentityCallbacks];
   if (includesPermissions) {
     OCMVerify([store finishTransaction:transaction]);
-    XCTAssertTrue(_manager.launchResult.entitlements[@"purchased"].isActive);
+    XCTAssertEqual(_manager.launchResult.entitlements[@"purchased"].isActive, !newerAccess);
   } else {
     OCMVerify(never(), [store finishTransaction:transaction]);
   }
@@ -3841,9 +3882,14 @@
     });
 
   __block NSUInteger callbacks = 0;
+  OCMStub(([_mockClient launchRequest:QONRequestTriggerActualizePermissions
+                           completion:[OCMArg invokeBlockWithArgs:purchase, [NSNull null], nil]]));
+  XCTestExpectation *restored = [[XCTestExpectation alloc] initWithDescription:@"Restore returns verified access"];
   [_manager restoreReceipt:^(NSDictionary *entitlements, NSError *error) {
-    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    XCTAssertNil(error);
+    XCTAssertTrue([entitlements[@"purchased"] isActive]);
     callbacks++;
+    [restored fulfill];
   }];
   [self waitForIdentityCallbacks];
   XCTestExpectation *purchased = [[XCTestExpectation alloc] initWithDescription:@"Purchase published"];
@@ -3859,7 +3905,7 @@
   if (restoreReply) {
     restoreReply(@{@"success": @YES, @"data": @{@"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[]}}, nil);
   }
-  [self waitForIdentityCallbacks];
+  XCTAssertEqual([XCTWaiter waitForExpectations:@[restored] timeout:1], XCTWaiterResultCompleted);
   XCTAssertEqual(callbacks, 1u);
   XCTAssertNotNil(_manager.launchResult.entitlements[@"purchased"]);
   [store stopMocking];
@@ -4194,11 +4240,29 @@
     archive = value;
   });
   id transport = OCMPartialMock(client);
+  NSString *retryDeadlineKey = @"com.qonversion.keys.purchaseRetryDeadlines";
+  __block NSDictionary *retryDeadlines;
+  OCMStub([_mockLocalStorage loadObjectForKey:retryDeadlineKey]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSDictionary *value = retryDeadlines;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([_mockLocalStorage storeObject:OCMOCK_ANY forKey:retryDeadlineKey]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSDictionary *value;
+    [invocation getArgument:&value atIndex:2];
+    retryDeadlines = value;
+  });
+  __block NSDate *clock = [NSDate dateWithTimeIntervalSince1970:1000];
+  OCMStub([transport purchaseRetryDate]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSDate *value = clock;
+    [invocation setReturnValue:&value];
+  });
   __block dispatch_block_t scheduledRetry;
-  OCMStub([transport schedulePurchaseRetry:OCMOCK_ANY afterDelay:5]).andDo(^(NSInvocation *invocation) {
+  __block NSTimeInterval scheduledDelay;
+  OCMStub([transport schedulePurchaseRetry:OCMOCK_ANY afterDelay:0]).ignoringNonObjectArgs().andDo(^(NSInvocation *invocation) {
     __unsafe_unretained dispatch_block_t retry;
     [invocation getArgument:&retry atIndex:2];
     scheduledRetry = [retry copy];
+    [invocation getArgument:&scheduledDelay atIndex:3];
   });
   __block NSUInteger sends = 0;
   __block NSURL *purchaseURL;
@@ -4246,22 +4310,26 @@
   OCMVerify(never(), [store finishTransaction:transaction]);
   XCTAssertEqual(callbacks, retriesAutomatically ? 0u : 1u);
   XCTAssertEqual(sends, 1u);
-  XCTAssertEqual(scheduledRetry != nil, retriesAutomatically);
+  XCTAssertNotNil(retryDeadlines[@"paid"]);
+  XCTAssertNotNil(scheduledRetry);
+  XCTAssertEqual(scheduledDelay, retriesAutomatically ? 5 : 24 * 60 * 60);
+  NSData *accepted = [NSJSONSerialization dataWithJSONObject:@{@"success": @YES, @"data": @{
+    @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[]
+  }} options:0 error:nil];
+  NSHTTPURLResponse *ok = [[NSHTTPURLResponse alloc] initWithURL:purchaseURL statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil];
   if (retriesAutomatically && scheduledRetry) {
     dispatch_block_t retry = scheduledRetry;
     scheduledRetry = nil;
+    clock = [clock dateByAddingTimeInterval:5];
     retry();
     XCTAssertEqual(sends, 2u);
     if (retryIsThrottled) {
       networkReply(nil, throttled, nil);
       [client processStorePurchasesRequests];
-      XCTAssertNil(scheduledRetry);
+      XCTAssertNotNil(scheduledRetry);
+      XCTAssertEqual(scheduledDelay, 5);
       XCTAssertEqual(sends, 2u);
     } else {
-      NSData *accepted = [NSJSONSerialization dataWithJSONObject:@{@"success": @YES, @"data": @{
-        @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[]
-      }} options:0 error:nil];
-      NSHTTPURLResponse *ok = [[NSHTTPURLResponse alloc] initWithURL:purchaseURL statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil];
       networkReply(accepted, ok, nil);
     }
   }
@@ -4277,6 +4345,15 @@
     [self waitForIdentityCallbacks];
     [self waitForIdentityCallbacks];
     XCTAssertEqual(sends, retriesAutomatically ? 2u : 1u);
+    if (retryIsThrottled && scheduledRetry) {
+      clock = [clock dateByAddingTimeInterval:5];
+      scheduledRetry();
+      XCTAssertEqual(sends, 3u);
+      networkReply(accepted, ok, nil);
+      XCTAssertNil([client storedPurchaseOwnerForTransactionId:@"paid"]);
+      XCTAssertNil(retryDeadlines[@"paid"]);
+      XCTAssertEqual(callbacks, 1u);
+    }
   }
   [transport stopMocking];
   [session stopMocking];

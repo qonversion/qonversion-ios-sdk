@@ -17,6 +17,7 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
 - (NSDictionary *)enrichParameters:(NSDictionary *)parameters;
 - (void)storeRequestIfNeeded:(NSURLRequest *)request;
 - (void)schedulePurchaseRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay;
+- (NSDate *)purchaseRetryDate;
 
 - (void)dataTaskWithRequest:(NSURLRequest *)request
                  completion:(void (^)(NSDictionary * _Nullable dict, NSError * _Nullable error))completion;
@@ -235,6 +236,52 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
 
 - (void)testPurchaseReplayWaitsForRetryAfterAndResendsInTheSameSession {
   [self assertPurchaseReplayWithStatus:429 retainsRequest:YES includesBody:YES];
+}
+
+- (void)testStartupReplayWaitsForThePersistedPurchaseDeadline {
+  NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://example.test/v1/user/purchase"]];
+  request.HTTPMethod = @"POST";
+  request.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
+    @"q_uid": @"original_uid", @"purchase": @{@"transaction_id": @"transaction"}
+  } options:0 error:nil];
+  id storage = OCMProtocolMock(@protocol(QNLocalStorage));
+  _client.localStorage = storage;
+  NSData *archive = [QNKeyedArchiver archivedDataWithObject:@{@"transaction": request}];
+  OCMStub([storage loadObjectForKey:kKeyQUserDefaultsStoredPurchasesRequests]).andReturn(archive);
+  NSString *retryDeadlineKey = @"com.qonversion.keys.purchaseRetryDeadlines";
+  __block NSDate *clock = [NSDate dateWithTimeIntervalSince1970:1000];
+  NSDate *retryDate = [clock dateByAddingTimeInterval:120];
+  OCMStub([storage loadObjectForKey:retryDeadlineKey]).andReturn(@{@"transaction": retryDate});
+  OCMExpect([storage storeObject:nil forKey:retryDeadlineKey]);
+  id client = OCMPartialMock(_client);
+  OCMStub([client purchaseRetryDate]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSDate *value = clock;
+    [invocation setReturnValue:&value];
+  });
+  __block dispatch_block_t scheduledReplay;
+  __block NSUInteger schedules = 0;
+  OCMStub([client schedulePurchaseRetry:OCMOCK_ANY afterDelay:0]).ignoringNonObjectArgs().andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained dispatch_block_t retry;
+    [invocation getArgument:&retry atIndex:2];
+    scheduledReplay = [retry copy];
+    NSTimeInterval delay;
+    [invocation getArgument:&delay atIndex:3];
+    XCTAssertEqual(delay, 120);
+    schedules++;
+  });
+  OCMStub([_mockRequestSerializer addTryCountToHeader:OCMOCK_ANY request:request]).andReturn(request);
+  [_client processStoredRequests];
+  [_client processStoredRequests];
+  OCMVerify(never(), [_mockSession dataTaskWithRequest:OCMOCK_ANY completionHandler:OCMOCK_ANY]);
+  XCTAssertEqual(schedules, 1u);
+  XCTAssertNotNil(scheduledReplay);
+  clock = retryDate;
+  if (scheduledReplay) {
+    scheduledReplay();
+  }
+  OCMVerify(times(1), [_mockSession dataTaskWithRequest:request completionHandler:OCMOCK_ANY]);
+  OCMVerifyAll(storage);
+  [client stopMocking];
 }
 
 - (void)testLivePurchaseUsesItsSavedReceiptWhenTheCurrentReceiptIsEmpty {
