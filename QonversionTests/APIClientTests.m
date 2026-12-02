@@ -131,7 +131,10 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   NSMutableURLRequest *usable = [empty mutableCopy];
   usable.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"q_uid": @"first_uid", @"purchase": purchase,
     @"receipt": @"first-owner-receipt"} options:0 error:nil];
-  __block NSData *legacy = [QNKeyedArchiver archivedDataWithObject:@[empty, other, usable]];
+  NSMutableURLRequest *newer = [empty mutableCopy];
+  newer.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{@"q_uid": @"first_uid", @"purchase": purchase,
+    @"receipt": @"newer-unconfirmed-receipt"} options:0 error:nil];
+  __block NSData *legacy = [QNKeyedArchiver archivedDataWithObject:firstReceipt ? @[empty, other, usable, newer] : @[empty, other, usable]];
   __block NSData *keyed = [QNKeyedArchiver archivedDataWithObject:@{@"transaction": empty}];
   id storage = OCMProtocolMock(@protocol(QNLocalStorage));
   _client.localStorage = storage;
@@ -169,12 +172,19 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   XCTAssertEqualObjects(sent.firstObject.HTTPBody, firstReceipt ? empty.HTTPBody : usable.HTTPBody);
   if (firstReceipt) {
     NSArray<NSURLRequest *> *fallbacks = [QNKeyedArchiver unarchiveObjectWithData:legacy];
-    XCTAssertEqual(fallbacks.count, 1u);
+    XCTAssertEqual(fallbacks.count, 2u);
     XCTAssertEqualObjects(fallbacks.firstObject.HTTPBody, usable.HTTPBody);
+    XCTAssertEqualObjects(fallbacks.lastObject.HTTPBody, newer.HTTPBody);
+    NSError *unconfirmed = [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
     if (replies.count > 0) {
-      replies[0](nil, [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]);
+      replies[0](nil, unconfirmed);
     }
     XCTAssertEqual(sent.count, 2u);
+    XCTAssertEqualObjects(sent.lastObject.HTTPBody, newer.HTTPBody);
+    if (replies.count > 1) {
+      replies[1](nil, unconfirmed);
+    }
+    XCTAssertEqual(sent.count, 3u);
     XCTAssertEqualObjects(sent.lastObject.HTTPBody, usable.HTTPBody);
   } else {
     XCTAssertNil(legacy);
@@ -292,9 +302,15 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   XCTAssertNotNil(reply);
   if (statusCode == 0) {
     NSError *offline = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotConnectToHost userInfo:nil];
-    for (NSUInteger attempt = 0; attempt < 4 && reply; attempt++) {
+    for (NSUInteger attempt = 0; attempt < 4; attempt++) {
       void (^attemptReply)(NSData *, NSURLResponse *, NSError *) = reply;
+      XCTAssertNotNil(attemptReply);
+      if (!attemptReply) {
+        break;
+      }
+      reply = nil;
       attemptReply(nil, nil, offline);
+      XCTAssertEqual(sends, MIN(attempt + 2, 4));
     }
     XCTAssertEqual(sends, 4u);
   } else if (reply) {

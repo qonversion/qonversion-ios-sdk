@@ -206,7 +206,7 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
     [self updatePurchaseRetry:request transactionID:transactionID replacing:archivedAtAdmission];
     [self processDictRequest:request completion:^(NSDictionary *response, NSError *error) {
       [self finishSentPurchase:request transactionID:transactionID response:response error:error
-            allowsFreshReceipt:YES completion:completion];
+            attemptedReceipts:nil completion:completion];
     }];
   }];
   return [request copy];
@@ -266,7 +266,12 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
 
     [self updatePurchaseRetry:request transactionID:transactionID replacing:archivedAtAdmission];
     [self processDictRequest:request completion:^(NSDictionary *response, NSError *error) {
-      [self completePurchaseRequestForTransactionID:transactionID response:response error:error completion:completion];
+      if (error.userInfo[kPurchaseRetryDelay]) {
+        [self finishSentPurchase:request transactionID:transactionID response:response error:error
+              attemptedReceipts:nil completion:completion];
+      } else {
+        [self completePurchaseRequestForTransactionID:transactionID response:response error:error completion:completion];
+      }
     }];
   }];
 
@@ -413,11 +418,8 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
         if (!keyed || needsLegacy) {
           purchases[transactionID] = legacy;
         }
-        NSURLRequest *fallback = [self alternatePurchaseReceiptInRequests:legacyCandidates[transactionID]
-                                                            forRequest:purchases[transactionID]];
-        if (fallback) {
-          [remaining addObject:fallback];
-        }
+        [remaining addObjectsFromArray:[self alternatePurchaseReceiptsInRequests:legacyCandidates[transactionID]
+                                                                     forRequest:purchases[transactionID]]];
       }
       [self storePurchaseRequests:purchases];
       for (NSURLRequest *request in genericRequests) {
@@ -455,19 +457,25 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
     ![[self requestBody:candidate][@"receipt"] isEqual:[self requestBody:request][@"receipt"]];
 }
 
-- (NSURLRequest *)alternatePurchaseReceiptInRequests:(NSArray *)requests forRequest:(NSURLRequest *)request {
+- (NSArray<NSURLRequest *> *)alternatePurchaseReceiptsInRequests:(NSArray *)requests forRequest:(NSURLRequest *)request {
   if (![request isKindOfClass:NSURLRequest.class]) {
-    return nil;
+    return @[];
   }
   NSString *transactionID = [self purchaseTransactionIDFromRequest:request];
-  for (NSURLRequest *candidate in requests.reverseObjectEnumerator) {
+  NSMutableArray<NSURLRequest *> *alternates = [NSMutableArray new];
+  NSMutableSet<NSString *> *seenReceipts = [NSMutableSet new];
+  for (NSURLRequest *candidate in requests) {
     if ([candidate isKindOfClass:NSURLRequest.class] &&
         [transactionID isEqualToString:[self purchaseTransactionIDFromRequest:candidate]] &&
         [self purchaseRequest:candidate suppliesDifferentReceiptFrom:request]) {
-      return candidate;
+      NSString *receipt = [self requestBody:candidate][@"receipt"];
+      if (![seenReceipts containsObject:receipt]) {
+        [alternates addObject:candidate];
+        [seenReceipts addObject:receipt];
+      }
     }
   }
-  return nil;
+  return alternates;
 }
 
 - (BOOL)beginLivePurchaseForTransactionID:(NSString *)transactionID request:(NSURLRequest *)request
@@ -517,21 +525,21 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
     }
   }
   for (NSString *transactionID in requestsToReplay) {
-    [self sendStoredPurchase:requestsToReplay[transactionID] transactionID:transactionID allowsFreshReceipt:YES completion:nil];
+    [self sendStoredPurchase:requestsToReplay[transactionID] transactionID:transactionID attemptedReceipts:nil completion:nil];
   }
 }
 
 - (void)sendStoredPurchase:(NSURLRequest *)request transactionID:(NSString *)transactionID
-        allowsFreshReceipt:(BOOL)allowsFreshReceipt completion:(QNAPIClientDictCompletionHandler)completion {
+         attemptedReceipts:(NSMutableSet<NSString *> *)attemptedReceipts completion:(QNAPIClientDictCompletionHandler)completion {
   [self dataTaskWithRequest:request completion:^(id response, NSError *error) {
     NSDictionary *result = [response isKindOfClass:NSDictionary.class] ? response : nil;
     [self finishSentPurchase:request transactionID:transactionID response:result error:error
-          allowsFreshReceipt:allowsFreshReceipt completion:completion];
+          attemptedReceipts:attemptedReceipts completion:completion];
   }];
 }
 
 - (void)finishSentPurchase:(NSURLRequest *)request transactionID:(NSString *)transactionID
-                  response:(NSDictionary *)response error:(NSError *)error allowsFreshReceipt:(BOOL)allowsFreshReceipt
+                  response:(NSDictionary *)response error:(NSError *)error attemptedReceipts:(NSMutableSet<NSString *> *)attemptedReceipts
                 completion:(QNAPIClientDictCompletionHandler)completion {
   NSString *owner = [self purchaseOwnerFromRequest:request];
   BOOL accepted = !error && ((!owner && !completion) || [self purchaseResponse:response acknowledgesOwner:owner]);
@@ -539,20 +547,11 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
   NSURLRequest *rateLimited;
   NSArray<QNAPIClientDictCompletionHandler> *waiters;
   @synchronized (self) {
-    if (!accepted && allowsFreshReceipt && transactionID.length > 0 && error.code != QONErrorCodeApiRateLimitExceeded) {
-      NSURLRequest *pending = [self storedPurchasesRequests][transactionID];
-      if ([self purchaseRequest:pending suppliesDifferentReceiptFrom:request]) {
-        followUp = pending;
-      } else {
-        NSData *data = [self.localStorage loadObjectForKey:kStoredRequestsKey];
-        id legacy = data.length ? [QNKeyedArchiver unarchiveObjectWithData:data] : nil;
-        if ([legacy isKindOfClass:NSArray.class]) {
-          followUp = [self alternatePurchaseReceiptInRequests:legacy forRequest:request];
-          if (followUp) {
-            [self storeRequestForRetry:followUp transactionId:transactionID];
-          }
-        }
-      }
+    if (!accepted && transactionID.length > 0 && error.code != QONErrorCodeApiRateLimitExceeded &&
+        ![QNUtils isAuthorizationError:error]) {
+      attemptedReceipts = attemptedReceipts ?: [NSMutableSet new];
+      followUp = [self nextPurchaseReceiptAfterRequest:request transactionID:transactionID attemptedReceipts:attemptedReceipts
+                                     allowLegacyReceipt:![QNUtils isConnectionError:error]];
     }
     if (followUp) {
       self.replayingStoredPurchases[transactionID] = followUp;
@@ -560,30 +559,25 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
       if (accepted || (error && ![QNUtils shouldPurchaseRequestBeRetried:error])) {
         [self removeStoredPurchaseRequest:request transactionId:transactionID];
       }
-      waiters = [self takePurchaseWaitersForTransactionID:transactionID];
       if (transactionID.length > 0 && error.userInfo[kPurchaseRetryDelay]) {
         rateLimited = [self storedPurchasesRequests][transactionID];
         if ([rateLimited isKindOfClass:NSURLRequest.class]) {
           // Keep this transaction reserved so redeliveries cannot bypass Retry-After.
-          self.purchaseRequestWaiters[transactionID] = [NSMutableArray new];
           self.replayingStoredPurchases[transactionID] = rateLimited;
         } else {
           rateLimited = nil;
         }
       }
+      if (!rateLimited) {
+        waiters = [self takePurchaseWaitersForTransactionID:transactionID];
+      }
     }
   }
   if (followUp) {
-    [self sendStoredPurchase:followUp transactionID:transactionID allowsFreshReceipt:NO completion:completion];
+    [self sendStoredPurchase:followUp transactionID:transactionID attemptedReceipts:attemptedReceipts completion:completion];
     return;
   }
   NSError *resultError = accepted || error ? error : [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
-  if (completion) {
-    completion(response, resultError);
-  }
-  for (QNAPIClientDictCompletionHandler waiter in waiters) {
-    waiter(response, resultError);
-  }
   if (rateLimited) {
     __weak QNAPIClient *weakSelf = self;
     [self schedulePurchaseRetry:^{
@@ -596,12 +590,53 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
         }
       }
       if ([pending isKindOfClass:NSURLRequest.class]) {
-        [client sendStoredPurchase:pending transactionID:transactionID allowsFreshReceipt:YES completion:nil];
+        [client sendStoredPurchase:pending transactionID:transactionID attemptedReceipts:attemptedReceipts completion:completion];
       } else {
-        [client completePurchaseRequestForTransactionID:transactionID response:nil error:resultError completion:nil];
+        [client completePurchaseRequestForTransactionID:transactionID response:nil error:resultError completion:completion];
       }
     } afterDelay:[error.userInfo[kPurchaseRetryDelay] doubleValue]];
+    return;
   }
+  if (completion) {
+    completion(response, resultError);
+  }
+  for (QNAPIClientDictCompletionHandler waiter in waiters) {
+    waiter(response, resultError);
+  }
+}
+
+- (NSURLRequest *)nextPurchaseReceiptAfterRequest:(NSURLRequest *)request transactionID:(NSString *)transactionID
+                               attemptedReceipts:(NSMutableSet<NSString *> *)attemptedReceipts allowLegacyReceipt:(BOOL)allowLegacyReceipt {
+  if ([self purchaseRequestHasReceipt:request]) {
+    [attemptedReceipts addObject:[self requestBody:request][@"receipt"]];
+  }
+  NSURLRequest *pending = [self storedPurchasesRequests][transactionID];
+  if ([self purchaseRequest:pending suppliesDifferentReceiptFrom:request] &&
+      ![attemptedReceipts containsObject:[self requestBody:pending][@"receipt"]]) {
+    return pending;
+  }
+  if (!allowLegacyReceipt) {
+    return nil;
+  }
+  NSData *data = [self.localStorage loadObjectForKey:kStoredRequestsKey];
+  id legacy = data.length ? [QNKeyedArchiver unarchiveObjectWithData:data] : nil;
+  if (![legacy isKindOfClass:NSArray.class]) {
+    return nil;
+  }
+  for (NSURLRequest *candidate in [self alternatePurchaseReceiptsInRequests:legacy forRequest:request].reverseObjectEnumerator) {
+    if (![attemptedReceipts containsObject:[self requestBody:candidate][@"receipt"]]) {
+      if ([self purchaseRequest:pending suppliesDifferentReceiptFrom:candidate] &&
+          [legacy indexOfObjectPassingTest:^BOOL(id existing, NSUInteger index, BOOL *stop) {
+            return [self purchaseRequest:existing matches:pending];
+          }] == NSNotFound) {
+        NSArray *retained = [legacy arrayByAddingObject:pending];
+        [self.localStorage storeObject:[QNKeyedArchiver archivedDataWithObject:retained] forKey:kStoredRequestsKey];
+      }
+      [self storeRequestForRetry:candidate transactionId:transactionID];
+      return candidate;
+    }
+  }
+  return nil;
 }
 
 - (void)schedulePurchaseRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay {

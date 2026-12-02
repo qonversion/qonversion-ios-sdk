@@ -119,6 +119,7 @@
 - (void)testVerifiedBindingForPreviousUidIsRejected {
   OCMStub([self.mockLocalStorage loadStringForKey:[self originalUserIDKey]]).andReturn(@"installation_uid");
   OCMStub([self.mockLocalStorage loadStringForKey:[self storedUserIDKey]]).andReturn(@"restored_uid");
+  OCMStub([self.mockLocalStorage loadStringForKey:@"com.qonversion.keys.identityUserID"]).andReturn(@"login");
   NSDictionary *binding = @{@"uid": @"linked_uid", @"externalID": @"login"};
   OCMStub([self.mockLocalStorage loadObjectForKey:@"com.qonversion.keys.verifiedIdentityBinding"]).andReturn(binding);
 

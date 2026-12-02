@@ -49,6 +49,26 @@ static BOOL QNLaunchPublishesAccess(QONRequestTrigger trigger) {
     trigger == QONRequestTriggerActualizePermissions || trigger == QONRequestTriggerLogout;
 }
 
+static BOOL QNLaunchCanSupplyCatalog(QONRequestTrigger trigger) {
+  return trigger == QONRequestTriggerInit || trigger == QONRequestTriggerProducts;
+}
+
+static BOOL QNEntitlementAccessAgrees(NSDictionary<NSString *, QONEntitlement *> *current,
+                                     NSDictionary<NSString *, QONEntitlement *> *purchase) {
+  if (current.count != purchase.count) {
+    return NO;
+  }
+  for (NSString *identifier in current) {
+    QONEntitlement *previous = current[identifier];
+    QONEntitlement *received = purchase[identifier];
+    if (!received || previous.isActive != received.isActive ||
+        (previous.expirationDate != received.expirationDate && ![previous.expirationDate isEqual:received.expirationDate])) {
+      return NO;
+    }
+  }
+  return YES;
+}
+
 typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSError *error, NSUInteger sequence, NSDictionary *data);
 
 @interface QNStoreKitPurchaseScope : NSObject
@@ -414,7 +434,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       BOOL readOverlappedPurchase = permissionsRefresh && sequence > manager.publishedAccessSequence &&
         sequence <= manager.purchaseAccessReadBoundary;
       BOOL olderAccess = permissionsRefresh && (sequence < publishedSequence || readOverlappedPurchase);
-      BOOL suppliesCatalog = requestTrigger == QONRequestTriggerInit && !error &&
+      BOOL suppliesCatalog = QNLaunchCanSupplyCatalog(requestTrigger) && !error &&
         [manager canApplyCatalogData:data sequence:sequence];
       BOOL currentGeneration = generation == manager.identityGeneration;
       obsolete = !currentGeneration || ((sequence < publishedSequence || readOverlappedPurchase) && !suppliesCatalog);
@@ -1603,7 +1623,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   NSError *resultError = error;
   NSUInteger generation;
   @synchronized (self) {
-    if (self.productsBlocks.count == 0 || ![self isUserStable]) {
+    if (self.productsBlocks.count == 0 || self.productsRetryInProgress || ![self isUserStable]) {
       return;
     }
     blocks = [self.productsBlocks copy];
@@ -1911,11 +1931,11 @@ identityGeneration:(NSUInteger)generation
     dispatch_block_t deliver = ^{
       QNProductCenterManager *manager = weakSelf;
       BOOL obsolete;
-      id initialCatalog = requestTrigger == QONRequestTriggerInit && [dict isKindOfClass:NSDictionary.class] ? dict[@"data"] : nil;
+      id catalogData = QNLaunchCanSupplyCatalog(requestTrigger) && [dict isKindOfClass:NSDictionary.class] ? dict[@"data"] : nil;
       @synchronized (manager) {
         NSUInteger publishedSequence = restoreLaunch ? MAX(manager.publishedRestoreSequence, manager.publishedPurchaseSequence) :
           (permissionsRefresh ? [manager latestAccessPublicationSequence] : manager.publishedLaunchSequence);
-        BOOL suppliesCatalog = !error && [manager canApplyCatalogData:initialCatalog sequence:sequence];
+        BOOL suppliesCatalog = !error && [manager canApplyCatalogData:catalogData sequence:sequence];
         obsolete = generation != manager.identityGeneration || (sequence < publishedSequence && !suppliesCatalog);
       }
       if (obsolete) {
@@ -1974,7 +1994,7 @@ identityGeneration:(NSUInteger)generation
       @synchronized (manager) {
         NSUInteger publishedSequence = restoreLaunch ? MAX(manager.publishedRestoreSequence, manager.publishedPurchaseSequence) :
           (permissionsRefresh ? [manager latestAccessPublicationSequence] : manager.publishedLaunchSequence);
-        BOOL suppliesCatalog = [manager canApplyCatalogData:initialCatalog sequence:sequence];
+        BOOL suppliesCatalog = [manager canApplyCatalogData:catalogData sequence:sequence];
         obsolete = generation != manager.identityGeneration || (sequence < publishedSequence && !suppliesCatalog);
         if (!obsolete && !restoreLaunch && sequence >= publishedSequence) {
           [manager publishLaunchMetadata:result.data sequence:sequence];
@@ -2377,9 +2397,9 @@ identityGeneration:(NSUInteger)generation
   NSString *transactionID = transaction.transactionIdentifier;
   [self updateSettlementRetryForTransactionID:transactionID request:request error:purchaseError];
 
-  if (!purchaseError && self.launchMode == QONLaunchModeSubscriptionManagement) {
-    [self.storeKitService finishTransaction:transaction];
-  }
+  BOOL finishesInSDK = self.launchMode == QONLaunchModeSubscriptionManagement;
+  BOOL finishAfterVerification = !purchaseError && !verifiedAccess && finishesInSDK;
+  BOOL finishWithPurchaseReply = !purchaseError && verifiedAccess && finishesInSDK;
 
   QONPurchaseResult *purchaseResult;
   BOOL ownsBuyer;
@@ -2391,13 +2411,13 @@ identityGeneration:(NSUInteger)generation
     if (ownsBuyer) {
       [self.purchasingBlocks removeObjectForKey:storeID];
     }
-    if (pendingScope == scope) {
+    BOOL current = generation == self.identityGeneration && [uid isEqualToString:[self.userInfoService obtainUserID]];
+    if (pendingScope == scope && !finishAfterVerification) {
       [self.pendingPurchaseScopes removeObjectForKey:storeID];
     }
-    if (transactionID) {
+    if (transactionID && !finishWithPurchaseReply && !(finishAfterVerification && current)) {
       [self.settlingPurchaseIDs removeObject:transactionID];
     }
-    BOOL current = generation == self.identityGeneration && [uid isEqualToString:[self.userInfoService obtainUserID]];
     if (!current) {
       purchaseResult = [QONPurchaseResult errorWithError:[self identityCancellationError]];
     } else if (purchaseError) {
@@ -2412,6 +2432,7 @@ identityGeneration:(NSUInteger)generation
     } else if (!verifiedAccess) {
       // The purchase was accepted. Refresh its access separately.
       self.publishedPurchaseSequence = MAX(self.publishedPurchaseSequence, sequence);
+      self.purchaseAccessReadBoundary = self.launchSequence;
       refreshAccess = YES;
     } else {
       self.publishedPurchaseSequence = MAX(self.publishedPurchaseSequence, sequence);
@@ -2434,20 +2455,30 @@ identityGeneration:(NSUInteger)generation
         }
       } else {
         entitlements = [self getActualEntitlementsForDefaultState:NO] ?: @{};
-        refreshAccess = ![entitlements isEqualToDictionary:launchResult.entitlements];
+        refreshAccess = self.hasLocallyCalculatedEntitlements || !QNEntitlementAccessAgrees(entitlements, launchResult.entitlements);
       }
       purchaseResult = [QONPurchaseResult successWithEntitlements:entitlements transaction:transaction];
     }
   }
 
+  if (finishWithPurchaseReply) {
+    [self.storeKitService finishTransaction:transaction];
+  }
+
   dispatch_block_t deliver = nil;
   @synchronized (self) {
+    if (transactionID && finishWithPurchaseReply) {
+      [self.settlingPurchaseIDs removeObject:transactionID];
+    }
     BOOL ownerIsActive = [uid isEqualToString:[self.userInfoService obtainUserID]];
     BOOL current = generation == self.identityGeneration && ownerIsActive;
     BOOL awaitsAccess = current && !purchaseError && refreshAccess;
-    if (awaitsAccess && (ownsBuyer || (!buyer && self.deferredPurchasesListener))) {
+    if (awaitsAccess && (finishAfterVerification || ownsBuyer || (!buyer && self.deferredPurchasesListener))) {
       [self waitForVerifiedAccessAfterSequence:self.launchSequence transaction:transaction scope:scope
+                                       storeID:product.productIdentifier finishTransaction:finishAfterVerification
                                          buyer:ownsBuyer ? buyer : nil];
+    } else if (!current && finishAfterVerification && transactionID) {
+      [self.settlingPurchaseIDs removeObject:transactionID];
     }
     if (ownerIsActive && (refreshAccess || (!current && !purchaseError))) {
       [self refreshEntitlementsForActiveOwner:uid];
@@ -2471,7 +2502,8 @@ identityGeneration:(NSUInteger)generation
 }
 
 - (void)waitForVerifiedAccessAfterSequence:(NSUInteger)sequence transaction:(SKPaymentTransaction *)transaction
-                                    scope:(QNStoreKitPurchaseScope *)scope buyer:(QONPurchaseResultCompletionHandler)buyer {
+                                    scope:(QNStoreKitPurchaseScope *)scope storeID:(NSString *)storeID
+                        finishTransaction:(BOOL)finishTransaction buyer:(QONPurchaseResultCompletionHandler)buyer {
   __weak QNProductCenterManager *weakSelf = self;
   QONEntitlementsCompletionHandler completion = ^(NSDictionary *entitlements, NSError *error) {
     QNProductCenterManager *manager = weakSelf;
@@ -2486,6 +2518,17 @@ identityGeneration:(NSUInteger)generation
       } else {
         result = [QONPurchaseResult errorWithError:error ?: [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]];
       }
+      if (finishTransaction) {
+        if (transaction.transactionIdentifier) {
+          [manager.settlingPurchaseIDs removeObject:transaction.transactionIdentifier];
+        }
+        if (result.isSuccessful && manager.pendingPurchaseScopes[storeID] == scope) {
+          [manager.pendingPurchaseScopes removeObjectForKey:storeID];
+        }
+      }
+    }
+    if (finishTransaction && result.isSuccessful) {
+      [manager.storeKitService finishTransaction:transaction];
     }
     if (buyer) {
       buyer(result);
