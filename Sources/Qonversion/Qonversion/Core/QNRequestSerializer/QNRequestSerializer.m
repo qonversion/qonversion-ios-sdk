@@ -136,15 +136,22 @@ NS_ASSUME_NONNULL_BEGIN
   purchaseDict[@"period_unit"] = purchaseModel.subscriptionPeriodUnit;
   purchaseDict[@"period_number_of_units"] = purchaseModel.subscriptionPeriodNumberOfUnits;
     
-  NSMutableDictionary *introOffer = [[NSMutableDictionary alloc] init];
-  
-  introOffer[@"value"] = purchaseModel.introductoryPrice;
-  introOffer[@"number_of_periods"] = purchaseModel.introductoryNumberOfPeriods;
-  introOffer[@"period_number_of_units"] = purchaseModel.introductoryPeriodNumberOfUnits;
-  introOffer[@"period_unit"] = purchaseModel.introductoryPeriodUnit;
-  introOffer[@"payment_mode"] = purchaseModel.introductoryPaymentMode;
-  
-  result[@"introductory_offer"] = introOffer.count > 0 ? introOffer : nil;
+  NSString *introductoryPrice = purchaseModel.introductoryPrice;
+  NSString *introductoryNumberOfPeriods = purchaseModel.introductoryNumberOfPeriods;
+  NSString *introductoryPeriodNumberOfUnits = purchaseModel.introductoryPeriodNumberOfUnits;
+  NSString *introductoryPeriodUnit = purchaseModel.introductoryPeriodUnit;
+  NSString *introductoryPaymentMode = purchaseModel.introductoryPaymentMode;
+  if (introductoryPrice.length > 0 && introductoryNumberOfPeriods.length > 0 &&
+      introductoryPeriodNumberOfUnits.length > 0 && introductoryPeriodUnit.length > 0 &&
+      introductoryPaymentMode.length > 0) {
+    result[@"introductory_offer"] = @{
+      @"value": introductoryPrice,
+      @"number_of_periods": introductoryNumberOfPeriods,
+      @"period_number_of_units": introductoryPeriodNumberOfUnits,
+      @"period_unit": introductoryPeriodUnit,
+      @"payment_mode": introductoryPaymentMode
+    };
+  }
   
   NSMutableDictionary *promoOffer = [[NSMutableDictionary alloc] init];
   promoOffer[@"id"] = purchaseModel.promoOfferId;

@@ -64,6 +64,31 @@
     XCTAssertNil(data[@"introductory_offer"]);
 }
 
+- (void)testStoreKit2OfferMetadataWithoutAPriceOmitsTheOffer {
+    QONStoreKit2PurchaseModel *model = [self storeKit2Subscription];
+    model.introductoryNumberOfPeriods = @"1";
+    model.introductoryPeriodNumberOfUnits = @"1";
+    model.introductoryPeriodUnit = @"2";
+    model.introductoryPaymentMode = @"1";
+
+    NSDictionary *data = [self.serializer purchaseInfo:model receipt:nil];
+
+    XCTAssertEqualObjects(data[@"purchase"][@"value"], @"49.99");
+    XCTAssertNil(data[@"introductory_offer"]);
+}
+
+- (void)testStoreKit2OfferWithoutTheRequiredPeriodOmitsTheOffer {
+    QONStoreKit2PurchaseModel *model = [self storeKit2Subscription];
+    model.introductoryPrice = @"2.99";
+    model.introductoryNumberOfPeriods = @"1";
+    model.introductoryPeriodNumberOfUnits = @"1";
+    model.introductoryPaymentMode = @"1";
+
+    NSDictionary *data = [self.serializer purchaseInfo:model receipt:nil];
+
+    XCTAssertNil(data[@"introductory_offer"]);
+}
+
 - (QONStoreKit2PurchaseModel *)storeKit2Subscription {
     QONStoreKit2PurchaseModel *model = [QONStoreKit2PurchaseModel new];
     model.productId = @"com.example.subscription";
