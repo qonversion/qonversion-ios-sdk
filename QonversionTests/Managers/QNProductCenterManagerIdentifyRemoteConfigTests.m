@@ -15,6 +15,8 @@
 #import "QNLocalStorage.h"
 #import "QONFallbackService.h"
 #import "QONRemoteConfigManager.h"
+#import "QONRemoteConfigLoadingState.h"
+#import "QONRemoteConfig.h"
 #import "QNMapper.h"
 #import "QNStoreKitService.h"
 #import "QONEntitlement.h"
@@ -648,6 +650,42 @@
     }];
   });
   [self waitForExpectationsWithTimeout:2 handler:nil];
+}
+
+- (void)testRemoteConfigCallbackCanWaitForAWorkerQueuingIdentityChanges {
+  _manager.launchingFinished = YES;
+  [_manager setApiClient:_mockClient];
+  QONRemoteConfigManager *remoteConfig = [QONRemoteConfigManager new];
+  remoteConfig.productCenterManager = _manager;
+  _manager.remoteConfigManager = remoteConfig;
+  QONRemoteConfig *cached = [QONRemoteConfig new];
+  QONRemoteConfigLoadingState *state = [QONRemoteConfigLoadingState new];
+  state.loadedConfig = cached;
+  NSMutableDictionary *states = [remoteConfig valueForKey:@"loadingStates"];
+  states[@"paywall"] = state;
+  XCTestExpectation *changed = [self expectationWithDescription:@"The queued identity change is applied"];
+  dispatch_semaphore_t workerReturned = dispatch_semaphore_create(0);
+  [remoteConfig obtainRemoteConfigWithContextKey:@"paywall" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertEqual(config, cached);
+    XCTAssertNil(error);
+    [self.manager setValue:@"pending_login" forKey:@"pendingIdentityUserID"];
+    NSNumber *generation = [self.manager valueForKey:@"identityGeneration"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+      [remoteConfig invalidateRemoteConfigsCache];
+      [self.manager logout];
+      dispatch_semaphore_signal(workerReturned);
+      dispatch_async(dispatch_get_main_queue(), ^{
+        XCTAssertNotEqualObjects([self.manager valueForKey:@"identityGeneration"], generation);
+        XCTAssertNil(state.loadedConfig);
+        [changed fulfill];
+      });
+    });
+    XCTAssertEqual(dispatch_semaphore_wait(workerReturned, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)), 0);
+    XCTAssertEqualObjects([self.manager valueForKey:@"identityGeneration"], generation);
+    XCTAssertEqual(state.loadedConfig, cached);
+  }];
+  [self waitForExpectationsWithTimeout:2 handler:nil];
+  _manager.remoteConfigManager = _mockRemoteConfigManager;
 }
 
 - (void)testWarmOfferingsWaitForANativeRestoreOnTheSameAccount {

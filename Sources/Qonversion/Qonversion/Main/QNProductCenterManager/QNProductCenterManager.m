@@ -127,6 +127,8 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, strong) NSMapTable<SKPaymentTransaction *, QNStoreKitRestoreContext *> *restoredTransactionContexts;
 @property (nonatomic, assign) BOOL identityInProgress;
 @property (nonatomic, assign) NSUInteger identityGeneration;
+@property (nonatomic, assign) NSUInteger remoteConfigDeliveryDepth;
+@property (nonatomic, assign) NSUInteger deferredIdentityMutations;
 @property (nonatomic, assign) NSUInteger launchSequence;
 @property (nonatomic, assign) NSUInteger activeOrdinaryLaunchSequence;
 @property (nonatomic, assign) NSUInteger publishedLaunchSequence;
@@ -313,8 +315,50 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 - (BOOL)isUserStable {
   @synchronized (self) {
     return self.launchingFinished && ![self isRestoringForIdentity] &&
-      !self.identityInProgress && self.pendingIdentityUserID.length == 0 && !self.unhandledLogoutAvailable;
+      !self.identityInProgress && self.deferredIdentityMutations == 0 &&
+      self.pendingIdentityUserID.length == 0 && !self.unhandledLogoutAvailable;
   }
+}
+
+- (void)beginRemoteConfigDelivery {
+  @synchronized (self) {
+    self.remoteConfigDeliveryDepth++;
+  }
+}
+
+- (void)endRemoteConfigDelivery {
+  @synchronized (self) {
+    self.remoteConfigDeliveryDepth--;
+  }
+}
+
+- (BOOL)deferRemoteConfigMutationDuringDelivery:(dispatch_block_t)mutation {
+  @synchronized (self) {
+    if (self.remoteConfigDeliveryDepth > 0 && ![NSThread isMainThread]) {
+      // The app callback may be waiting for this worker to return.
+      dispatch_async(dispatch_get_main_queue(), mutation);
+      return YES;
+    }
+    return NO;
+  }
+}
+
+- (BOOL)deferIdentityMutationDuringRemoteConfigDelivery:(dispatch_block_t)mutation {
+  if ([self deferRemoteConfigMutationDuringDelivery:^{
+    @try {
+      mutation();
+    } @finally {
+      @synchronized (self) {
+        self.deferredIdentityMutations--;
+      }
+    }
+    [self handlePendingRequests:nil];
+    [self resumeProductsAfterInterruptedLaunch];
+  }]) {
+    self.deferredIdentityMutations++;
+    return YES;
+  }
+  return NO;
 }
 
 - (BOOL)isRestoringForIdentity {
@@ -469,6 +513,9 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   QONUser *cachedUser = nil;
   NSError *cachedError = nil;
   @synchronized (self) {
+    if ([self deferIdentityMutationDuringRemoteConfigDelivery:^{ [self identify:identityId completion:completion]; }]) {
+      return;
+    }
     self.unhandledLogoutAvailable = NO;
     NSString *pendingID = self.pendingIdentityUserID;
     if (pendingID && ![pendingID isEqualToString:self.activeIdentityUserID] && ![pendingID isEqualToString:identityId]) {
@@ -635,6 +682,9 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   BOOL interruptedIdentity;
   BOOL refreshAfterLogout;
   @synchronized (self) {
+    if ([self deferIdentityMutationDuringRemoteConfigDelivery:^{ [self logout]; }]) {
+      return;
+    }
     BOOL hadIdentity = [self.userInfoService obtainCustomIdentityUserID].length > 0;
     BOOL changedUID = [self.identityManager logoutIfNeeded];
     if (!hadIdentity && !changedUID && !self.identityInProgress && !self.pendingIdentityUserID) {
@@ -1003,7 +1053,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       [self updatePurchaseOptions:nil purchaseKey:product.storeID];
     }
   }
-  
+
   QONVERSION_LOG(@"❌ Store product with id: %@ not found", product.storeID);
   NSError *error = [QONErrors errorWithQONErrorCode:QONErrorCodeProductNotFound];
   [self handlePurchaseError:error completion:completion];
@@ -1525,6 +1575,10 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (BOOL)deferRequestUntilIdentifyCompletes:(void (^)(NSError *error))resume {
+  if (self.deferredIdentityMutations > 0) {
+    dispatch_async(dispatch_get_main_queue(), ^{ resume(nil); });
+    return YES;
+  }
   NSString *identityId = self.pendingIdentityUserID ?: self.activeIdentityUserID;
   if (identityId.length == 0) {
     return NO;
@@ -3054,7 +3108,7 @@ identityGeneration:(NSUInteger)generation
 - (void)handlePendingRequests:(NSError *)lastError {
   BOOL shouldHandleLogout;
   @synchronized (self) {
-    if (!self.launchingFinished || [self isRestoringForIdentity] || self.identityInProgress) {
+    if (!self.launchingFinished || [self isRestoringForIdentity] || self.identityInProgress || self.deferredIdentityMutations > 0) {
       return;
     }
     NSString *pendingID = self.pendingIdentityUserID;

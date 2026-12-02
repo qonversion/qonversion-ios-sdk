@@ -37,8 +37,8 @@ NS_ASSUME_NONNULL_BEGIN
  targeting evaluation. Non-destructive: loading states and pending completions
  survive; the cache generation bump keeps in-flight loads from re-caching a
  superseded response and re-issues an awaited in-flight load once
- (DEV-1236 B4). Runs synchronously on the caller thread — see the
- implementation note about ordering with handlePendingRequests.
+ (DEV-1236 B4). A background invalidation that overlaps delivery is queued
+ on the main thread after the callback returns.
  */
 - (void)invalidateRemoteConfigsCache;
 - (void)bindFirstExternalIdentity;

@@ -189,8 +189,8 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   }
 }
 
-- (BOOL)claimActiveRequest:(NSUUID *)requestID error:(NSError **)error {
-  QNProductCenterManager *productCenter = self.productCenterManager;
+- (BOOL)beginDeliveryOfActiveRequest:(NSUUID *)requestID error:(NSError **)error
+                       productCenter:(QNProductCenterManager *)productCenter {
   @synchronized (productCenter) {
     if (![self takeActiveRequest:requestID]) {
       return NO;
@@ -198,13 +198,23 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     if (!*error && ![productCenter isUserStable]) {
       *error = [self targetingCancellationError];
     }
+    [productCenter beginRemoteConfigDelivery];
     return YES;
   }
 }
 
+- (void)completeClaimedDelivery:(dispatch_block_t)delivery productCenter:(QNProductCenterManager *)productCenter {
+  @try {
+    delivery();
+  } @finally {
+    [productCenter endRemoteConfigDelivery];
+  }
+}
+
 - (void)deliverActiveRequest:(NSUUID *)requestID error:(NSError *)error using:(void (^)(NSError *))deliver {
-  if ([self claimActiveRequest:requestID error:&error]) {
-    deliver(error);
+  QNProductCenterManager *productCenter = self.productCenterManager;
+  if ([self beginDeliveryOfActiveRequest:requestID error:&error productCenter:productCenter]) {
+    [self completeClaimedDelivery:^{ deliver(error); } productCenter:productCenter];
   }
 }
 
@@ -304,7 +314,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
         refetch = canUseCache && ![self flushPropertiesForCacheGeneration:generationAtStart];
         error = canUseCache ? nil : [self targetingCancellationError];
         if (!refetch) {
-          claimed = [self claimActiveRequest:requestID error:&error];
+          claimed = [self beginDeliveryOfActiveRequest:requestID error:&error productCenter:productCenter];
         }
       }
       if (refetch) {
@@ -316,9 +326,16 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
         return;
       }
       QONRemoteConfig *result = error ? nil : cachedConfig;
-      [self completeRemoteConfigWaiters:cachedWaiters remoteConfig:result error:error];
       if (claimed) {
-        callback(result, error);
+        [self completeClaimedDelivery:^{ callback(result, error); } productCenter:productCenter];
+      }
+      for (QONRemoteConfigCompletionHandler waiter in cachedWaiters) {
+        NSError *waiterError;
+        @synchronized (productCenter) {
+          waiterError = error ?: (self.cacheGeneration == generationAtStart ? nil : [self targetingCancellationError]);
+          [productCenter beginRemoteConfigDelivery];
+        }
+        [self completeClaimedDelivery:^{ waiter(waiterError ? nil : cachedConfig, waiterError); } productCenter:productCenter];
       }
     };
     run_block_on_main(deliverCached);
@@ -553,7 +570,8 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
           } else if (![self flushPropertiesForCacheGeneration:generation]) {
             refetch = YES;
           }
-          claimed = refetch ? [self takeActiveRequest:requestID] != nil : [self claimActiveRequest:requestID error:&error];
+          claimed = refetch ? [self takeActiveRequest:requestID] != nil :
+            [self beginDeliveryOfActiveRequest:requestID error:&error productCenter:productCenter];
         }
         if (!claimed) {
           return;
@@ -562,7 +580,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
           [self loadRemoteConfigList:request states:requestStates identityFailureGeneration:registeredFailureGeneration];
         } else {
           QONRemoteConfigList *result = error ? nil : [[QONRemoteConfigList alloc] initWithRemoteConfigs:configs];
-          request.completion(result, error);
+          [self completeClaimedDelivery:^{ request.completion(result, error); } productCenter:productCenter];
         }
       };
       run_block_on_main(deliverCached);
@@ -600,23 +618,38 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 }
 
 - (void)attachUserToExperiment:(NSString *)experimentId groupId:(NSString *)groupId completion:(QONExperimentAttachCompletionHandler)completion {
-  [self invalidateLoadedConfigs];
-  [self.remoteConfigService attachUserToExperiment:experimentId groupId:groupId completion:completion];
+  [self performTargetingMutation:^{
+    [self.remoteConfigService attachUserToExperiment:experimentId groupId:groupId completion:completion];
+  }];
 }
 
 - (void)detachUserFromExperiment:(NSString *)experimentId completion:(QONExperimentAttachCompletionHandler)completion {
-  [self invalidateLoadedConfigs];
-  [self.remoteConfigService detachUserFromExperiment:experimentId completion:completion];
+  [self performTargetingMutation:^{
+    [self.remoteConfigService detachUserFromExperiment:experimentId completion:completion];
+  }];
 }
 
 - (void)attachUserToRemoteConfiguration:(NSString *)remoteConfigurationId completion:(QONRemoteConfigurationAttachCompletionHandler)completion {
-  [self invalidateLoadedConfigs];
-  [self.remoteConfigService attachUserToRemoteConfiguration:remoteConfigurationId completion:completion];
+  [self performTargetingMutation:^{
+    [self.remoteConfigService attachUserToRemoteConfiguration:remoteConfigurationId completion:completion];
+  }];
 }
 
 - (void)detachUserFromRemoteConfiguration:(NSString *)remoteConfigurationId completion:(QONRemoteConfigurationAttachCompletionHandler)completion {
-  [self invalidateLoadedConfigs];
-  [self.remoteConfigService detachUserFromRemoteConfiguration:remoteConfigurationId completion:completion];
+  [self performTargetingMutation:^{
+    [self.remoteConfigService detachUserFromRemoteConfiguration:remoteConfigurationId completion:completion];
+  }];
+}
+
+- (void)performTargetingMutation:(dispatch_block_t)mutation {
+  QNProductCenterManager *productCenter = self.productCenterManager;
+  @synchronized (productCenter) {
+    if ([productCenter deferRemoteConfigMutationDuringDelivery:^{ [self performTargetingMutation:mutation]; }]) {
+      return;
+    }
+    [self invalidateLoadedConfigs];
+  }
+  mutation();
 }
 
 // An attach/detach is addressed by experiment/configuration id, and the SDK
@@ -629,6 +662,9 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   QNProductCenterManager *productCenter = self.productCenterManager;
   // Use the same lock as cached delivery. Always take it before the state lock.
   @synchronized (productCenter) {
+    if ([productCenter deferRemoteConfigMutationDuringDelivery:^{ [self invalidateLoadedConfigs]; }]) {
+      return;
+    }
     @synchronized (self) {
       self.cacheGeneration++;
       for (QONRemoteConfigLoadingState *loadingState in self.loadingStates.allValues) {
