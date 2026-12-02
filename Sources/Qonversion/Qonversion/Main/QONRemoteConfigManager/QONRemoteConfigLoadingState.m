@@ -16,6 +16,7 @@
   if (self) {
     _completions = [NSMutableArray new];
     _completionsAwaitingStableUser = [NSMutableArray new];
+    _requestIDsAwaitingStableUser = [NSMutableSet new];
   }
   return self;
 }

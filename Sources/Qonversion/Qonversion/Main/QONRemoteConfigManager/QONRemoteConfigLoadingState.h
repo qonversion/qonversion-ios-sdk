@@ -14,6 +14,7 @@
 @property (nonatomic, strong, nullable) QONRemoteConfig *loadedConfig;
 @property (nonatomic, strong, nonnull) NSMutableArray<QONRemoteConfigCompletionHandler> *completions;
 @property (nonatomic, strong, nonnull) NSMutableArray<QONRemoteConfigCompletionHandler> *completionsAwaitingStableUser;
+@property (nonatomic, strong, nonnull) NSMutableSet<NSUUID *> *requestIDsAwaitingStableUser;
 @property (nonatomic, assign) BOOL isInProgress;
 
 // Last cache generation a superseded in-flight load was re-issued for.

@@ -697,8 +697,43 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
   return unarchivedData;
 }
 
+- (NSString *)storedPurchaseOwnerForTransactionId:(NSString *)transactionId {
+  if (!transactionId.length) {
+    return nil;
+  }
+  @synchronized (self) {
+    NSString *owner = [self purchaseOwnerFromRequest:[self storedPurchasesRequests][transactionId]];
+    if (owner) {
+      return owner;
+    }
+    NSData *data = [self.localStorage loadObjectForKey:kStoredRequestsKey];
+    id requests = [QNKeyedArchiver unarchiveObjectWithData:data];
+    if ([requests isKindOfClass:NSArray.class]) {
+      for (NSURLRequest *request in requests) {
+        if ([request isKindOfClass:NSURLRequest.class] &&
+            [[self purchaseTransactionIDFromRequest:request] isEqualToString:transactionId]) {
+          owner = [self purchaseOwnerFromRequest:request];
+          if (owner) {
+            return owner;
+          }
+        }
+      }
+    }
+    return nil;
+  }
+}
+
+- (NSString *)purchaseOwnerFromRequest:(NSURLRequest *)request {
+  id owner = [request isKindOfClass:NSURLRequest.class] ? [self requestBody:request][@"q_uid"] : nil;
+  return [owner isKindOfClass:NSString.class] && [owner length] > 0 ? owner : nil;
+}
+
 - (void)storeRequestForRetry:(NSURLRequest *)request transactionId:(NSString *)transactionId {
   @synchronized (self) {
+    NSString *existingOwner = [self storedPurchaseOwnerForTransactionId:transactionId];
+    if (existingOwner && ![existingOwner isEqualToString:[self purchaseOwnerFromRequest:request]]) {
+      return;
+    }
     NSMutableDictionary *storedRequests = [[self storedPurchasesRequests] mutableCopy];
     storedRequests[transactionId] = request;
     [self storePurchaseRequests:storedRequests];

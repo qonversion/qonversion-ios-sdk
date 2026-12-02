@@ -65,13 +65,10 @@
   }
 }
 
-- (void)purchaseProduct:(SKProduct *)product {
-  [self purchaseProduct:product options:nil identityId:nil];
-}
-
 - (void)purchaseProduct:(SKProduct *)product options:(QONPurchaseOptions * _Nullable)options identityId:(NSString *)identityId {
   @synchronized (self) {
     self->_purchasingCurrently = product.productIdentifier;
+    self.products[product.productIdentifier] = product;
   }
   
   SKMutablePayment *payment = [SKMutablePayment paymentWithProduct:product];
@@ -83,10 +80,10 @@
   if (@available(iOS 12.2, macOS 10.14.4, watchOS 6.2, visionOS 1.0, tvOS 12.2, *)) {
     if (options.promoOffer) {
       payment.paymentDiscount = options.promoOffer.paymentDiscount;
-      payment.applicationUsername = identityId;
     }
   }
   
+  payment.applicationUsername = identityId;
   [[SKPaymentQueue defaultQueue] addPayment:[payment copy]];
 }
 
@@ -384,17 +381,30 @@
 
 - (void)handlePurchasedTransaction:(SKPaymentTransaction *)transaction {
   NSString *productIdentifier = transaction.payment.productIdentifier;
-  SKProduct *skProduct = [self productAt:productIdentifier];
-  
-  if (skProduct) {
-    if ([self.delegate respondsToSelector:@selector(handlePurchasedTransaction:forProduct:)]) {
-      [self.delegate handlePurchasedTransaction:transaction forProduct:skProduct];
+  SKProductsRequest *request;
+  SKProduct *product;
+  @synchronized (self) {
+    product = self.products[productIdentifier];
+    if (!product) {
+      NSArray<SKPaymentTransaction *> *transactions = self.processingTransactions[productIdentifier] ?: @[];
+      NSString *transactionID = transaction.transactionIdentifier;
+      NSUInteger index = [transactions indexOfObjectPassingTest:^BOOL(SKPaymentTransaction *pending, NSUInteger idx, BOOL *stop) {
+        return pending == transaction || (transactionID.length > 0 && [transactionID isEqualToString:pending.transactionIdentifier]);
+      }];
+      if (index == NSNotFound) {
+        self.processingTransactions[productIdentifier] = [transactions arrayByAddingObject:transaction];
+      }
+      if (!self.productRequests[productIdentifier]) {
+        request = [[SKProductsRequest alloc] initWithProductIdentifiers:[NSSet setWithObject:productIdentifier]];
+        self.productRequests[productIdentifier] = request;
+        request.delegate = self;
+      }
     }
-    
-    return;
   }
-  
-  [self processTransaction:transaction productIdentifier:productIdentifier];
+  if (product && [self.delegate respondsToSelector:@selector(handlePurchasedTransaction:forProduct:)]) {
+    [self.delegate handlePurchasedTransaction:transaction forProduct:product];
+  }
+  [request start];
 }
 
 - (void)request:(SKRequest *)request didFailWithError:(NSError *)error {
@@ -430,21 +440,6 @@
   if (transactions.count && [self.delegate respondsToSelector:@selector(handleTransactionsWithUnavailableProducts:)]) {
     [self.delegate handleTransactionsWithUnavailableProducts:transactions];
   }
-}
-
-- (void)processTransaction:(SKPaymentTransaction *)transaction productIdentifier:(NSString *)productIdentifier {
-  SKProductsRequest *request;
-  @synchronized (self) {
-    NSArray *transactions = self.processingTransactions[productIdentifier] ?: @[];
-    self.processingTransactions[productIdentifier] = [transactions arrayByAddingObject:transaction];
-    if (self.productRequests[productIdentifier]) {
-      return;
-    }
-    request = [[SKProductsRequest alloc] initWithProductIdentifiers:[NSSet setWithObject:productIdentifier]];
-    self.productRequests[productIdentifier] = request;
-    request.delegate = self;
-  }
-  [request start];
 }
 
 - (void)finishTransaction:(SKPaymentTransaction *)transaction {

@@ -90,6 +90,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
       [completions addObjectsFromArray:state.completionsAwaitingStableUser];
       [state.completions removeAllObjects];
       [state.completionsAwaitingStableUser removeAllObjects];
+      [state.requestIDsAwaitingStableUser removeAllObjects];
     }
   }
   if (completions.count > 0) {
@@ -101,31 +102,51 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   }
 }
 
-// Public cache invalidation seam (DEV-1236 B4). Deliberately synchronous on
-// the caller thread: handlePendingRequests is synchronous too, and the
-// same-uid identify path relies on the invalidate-then-replay order — hopping
-// only this call to the main queue would let the replay hit a still-warm
-// cache and orphan queued completions. The generation bump is taken under the
-// lock; the loadingStates sweep shares the manager's pre-existing
-// unsynchronized access pattern (same as handlePendingRequests).
 - (void)invalidateRemoteConfigsCache {
   [self invalidateLoadedConfigs];
 }
 
 - (void)userHasBeenChanged {
+  [self resetTargetingPreservingWaitingRequests:NO];
+}
+
+- (void)bindFirstExternalIdentity {
+  // Requests already waiting for identify have not evaluated the anonymous user's targeting.
+  [self resetTargetingPreservingWaitingRequests:YES];
+}
+
+- (void)resetTargetingPreservingWaitingRequests:(BOOL)preserveWaiters {
   NSArray<QONRemoteConfigCancellationHandler> *cancelled;
-  NSArray<QONRemoteConfigListRequestData *> *cancelledLists = nil;
+  NSArray<QONRemoteConfigListRequestData *> *cancelledLists;
   @synchronized (self) {
     self.cacheGeneration++;
-    cancelled = self.activeRequests.allValues;
-    [self.activeRequests removeAllObjects];
-    for (QONRemoteConfigLoadingState *state in self.loadingStates.allValues) {
+    NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *nextStates = [NSMutableDictionary new];
+    NSMutableDictionary<NSUUID *, QONRemoteConfigCancellationHandler> *nextActive = [NSMutableDictionary new];
+    [self.loadingStates enumerateKeysAndObjectsUsingBlock:^(NSString *key, QONRemoteConfigLoadingState *state, BOOL *stop) {
+      if (preserveWaiters && state.completionsAwaitingStableUser.count > 0) {
+        QONRemoteConfigLoadingState *next = [QONRemoteConfigLoadingState new];
+        [next.completionsAwaitingStableUser addObjectsFromArray:state.completionsAwaitingStableUser];
+        [next.requestIDsAwaitingStableUser unionSet:state.requestIDsAwaitingStableUser];
+        for (NSUUID *requestID in next.requestIDsAwaitingStableUser) {
+          QONRemoteConfigCancellationHandler handler = self.activeRequests[requestID];
+          if (handler) {
+            nextActive[requestID] = handler;
+            [self.activeRequests removeObjectForKey:requestID];
+          }
+        }
+        nextStates[key] = next;
+      }
       [state.completions removeAllObjects];
       [state.completionsAwaitingStableUser removeAllObjects];
+      [state.requestIDsAwaitingStableUser removeAllObjects];
+    }];
+    cancelled = self.activeRequests.allValues;
+    self.activeRequests = nextActive;
+    self.loadingStates = nextStates;
+    if (!preserveWaiters) {
+      cancelledLists = [self.listRequests copy];
+      [self.listRequests removeAllObjects];
     }
-    self.loadingStates = [NSMutableDictionary new];
-    cancelledLists = [self.listRequests copy];
-    [self.listRequests removeAllObjects];
   }
   if (cancelled.count > 0 || cancelledLists.count > 0) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -202,9 +223,11 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
       if (!isUserStable) {
         recheckStability = YES;
         [loadingState.completionsAwaitingStableUser addObject:completion];
+        [loadingState.requestIDsAwaitingStableUser addObject:requestID];
       } else {
         [loadingState.completions addObjectsFromArray:loadingState.completionsAwaitingStableUser];
         [loadingState.completionsAwaitingStableUser removeAllObjects];
+        [loadingState.requestIDsAwaitingStableUser removeAllObjects];
       }
       if (isUserStable && queued) {
         [loadingState.completions addObject:completion];
@@ -337,21 +360,11 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   }
 
   if (reissue) {
-    // The superseded response remains a fallback until the retry returns.
-    QONRemoteConfig *retryBaseline = remoteConfig;
     QONRemoteConfigCompletionHandler deliverToAll = ^(QONRemoteConfig * _Nullable freshConfig, NSError * _Nullable retryError) {
-      if ([retryError.domain isEqualToString:NSURLErrorDomain] && retryError.code == NSURLErrorCancelled) {
-        for (QONRemoteConfigCompletionHandler waiter in waiters) {
-          waiter(nil, retryError);
-        }
-        completion(nil, retryError);
-        return;
-      }
-      QONRemoteConfig *result = freshConfig ?: retryBaseline;
       for (QONRemoteConfigCompletionHandler waiter in waiters) {
-        waiter(result, nil);
+        waiter(freshConfig, retryError);
       }
-      completion(result, nil);
+      completion(freshConfig, retryError);
     };
     [self obtainRemoteConfigWithContextKey:contextKey expectedState:loadingState completion:deliverToAll];
     return;

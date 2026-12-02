@@ -64,6 +64,7 @@ NS_ASSUME_NONNULL_BEGIN
                       data:(NSDictionary *)data
                 completion:(QNAPIClientDictCompletionHandler)completion;
 - (void)processStoredRequests;
+- (nullable NSString *)storedPurchaseOwnerForTransactionId:(NSString *)transactionId;
 - (void)storeRequestForRetry:(NSURLRequest *)request transactionId:(NSString *)transactionId;
 - (void)removeStoredRequestForTransactionId:(NSString *)transactionId;
 - (void)loadRemoteConfig:(NSString * _Nullable)contextKey completion:(QNAPIClientDictCompletionHandler)completion;

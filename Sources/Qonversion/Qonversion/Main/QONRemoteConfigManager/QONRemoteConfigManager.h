@@ -41,6 +41,7 @@ NS_ASSUME_NONNULL_BEGIN
  implementation note about ordering with handlePendingRequests.
  */
 - (void)invalidateRemoteConfigsCache;
+- (void)bindFirstExternalIdentity;
 
 @end
 
