@@ -3305,6 +3305,65 @@
   [transport stopMocking];
 }
 
+- (void)testStoreKit2RenewalKeepsTheOriginalOwnerAfterTheTemporaryPaymentAliasIsCleared {
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  [_manager setValue:@(QONLaunchModeSubscriptionManagement) forKey:@"launchMode"];
+  [_manager setApiClient:_mockClient];
+  _manager.launchingFinished = YES;
+  __block NSString *activeUID = @"purchasing_uid";
+  OCMStub([_mockUserInfoService obtainUserID]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSString *value = activeUID;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  NSUUID *token = NSUUID.UUID;
+  NSString *key = [token.UUIDString stringByAppendingString:@":example"];
+  [_manager setValue:[@{key: @{ @"uid": @"purchasing_uid", @"keys": @[key] }} mutableCopy] forKey:@"paymentOwners"];
+  SKPayment *payment = OCMClassMock([SKPayment class]);
+  OCMStub([payment applicationUsername]).andReturn(token.UUIDString);
+  SKPaymentTransaction *original = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([original payment]).andReturn(payment);
+  OCMStub([original transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  OCMStub([original transactionIdentifier]).andReturn(@"original");
+  SKProduct *product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"example");
+  NSDictionary *accepted = @{@"success": @YES, @"data": @{@"uid": @"purchasing_uid", @"timestamp": @1, @"permissions": @[]}};
+  OCMExpect(([_mockClient purchaseRequestWith:product transaction:original receipt:@"synthetic-receipt" purchaseOptions:nil
+                         userID:@"purchasing_uid" requestTrigger:QONRequestTriggerPurchase
+                     completion:[OCMArg invokeBlockWithArgs:accepted, [NSNull null], nil]]));
+  OCMExpect([store finishTransaction:original]);
+  [_manager handlePurchasedTransaction:original forProduct:product];
+  [self waitForIdentityCallbacks];
+  [self waitForIdentityCallbacks];
+  NSDictionary *payments = [_manager valueForKey:@"paymentOwners"];
+  XCTAssertNil(payments[key]);
+  [_manager handleRemovedTransactions:@[original]];
+  [self logoutWithPendingIdentity];
+  activeUID = @"replacement_uid";
+
+  QONStoreKit2PurchaseModel *renewal = [QONStoreKit2PurchaseModel new];
+  renewal.transactionId = @"renewal";
+  renewal.originalTransactionId = @"original";
+  renewal.productId = @"example";
+  renewal.appAccountToken = token;
+  OCMExpect(([_mockClient handlePurchase:renewal receipt:@"synthetic-receipt" userID:@"purchasing_uid"
+                           requestTrigger:QONRequestTriggerHandleStoreKit2Transactions
+                               completion:[OCMArg invokeBlockWithArgs:accepted, [NSNull null], nil]]));
+  XCTestExpectation *completed = [self expectationWithDescription:@"Renewal confirmed for the original owner"];
+  [_manager handlePurchases:@[renewal] completion:^(BOOL success, NSError *error) {
+    XCTAssertTrue(success);
+    XCTAssertNil(error);
+    [completed fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  NSDictionary *owners = [_manager valueForKey:@"transactionOwnerUIDs"];
+  XCTAssertEqualObjects(owners[@"renewal"], @"purchasing_uid");
+  OCMVerifyAll(_mockClient);
+  OCMVerifyAll(store);
+  [store stopMocking];
+}
+
 - (void)testStoreKit2UsesTheOwnerSavedForTheOriginalStoreKitPaymentToken {
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];

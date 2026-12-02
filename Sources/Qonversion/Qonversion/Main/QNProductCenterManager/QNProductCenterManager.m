@@ -1919,6 +1919,9 @@ identityGeneration:(NSUInteger)generation
       if (!owner && [recordedOwner isKindOfClass:NSString.class]) {
         owner = recordedOwner;
       }
+      if (!owner && ![purchaseModel.originalTransactionId isEqualToString:transactionID]) {
+        owner = [self recordedPurchaseOwnerForTransactionID:purchaseModel.originalTransactionId];
+      }
       if (!owner && purchaseModel.appAccountToken) {
         NSString *key = QNStoreKitPaymentOwnerKey(purchaseModel.appAccountToken.UUIDString, purchaseModel.productId);
         id record = key ? self.paymentOwners[key] : nil;
