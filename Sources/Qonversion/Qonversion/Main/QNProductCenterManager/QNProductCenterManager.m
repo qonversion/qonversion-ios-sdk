@@ -1428,6 +1428,9 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
         return;
       }
       self.productsRetryInProgress = NO;
+      if (![self isUserStable]) {
+        return;
+      }
       if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
         [self executeProductsBlocksWithError:error];
       } else if (!self.productsLoading) {
@@ -1790,28 +1793,33 @@ identityGeneration:(NSUInteger)generation
 }
 
 - (void)handlePurchases:(NSArray<QONStoreKit2PurchaseModel *> *)purchasesInfo completion:(QONDefaultCompletionHandler)completion {
+  QNAPIClient *client = self.apiClient;
+  if (!client) {
+    return;
+  }
   NSString *uid;
+  NSMutableDictionary<NSString *, NSString *> *owners = [NSMutableDictionary new];
   @synchronized (self) {
     uid = [self.userInfoService obtainUserID];
-  }
-  __weak QNProductCenterManager *weakSelf = self;
-  [self.storeKitService receipt:^(NSString *receipt) {
-    QNProductCenterManager *manager = weakSelf;
-    QNAPIClient *client = manager.apiClient;
-    if (!client) {
-      return;
+    // Receipt callbacks can run out of order. Record ownership in submission order.
+    for (QONStoreKit2PurchaseModel *purchaseModel in purchasesInfo) {
+      NSString *transactionID = purchaseModel.transactionId;
+      if (transactionID.length == 0) {
+        continue;
+      }
+      id recordedOwner = self.transactionOwnerUIDs[transactionID];
+      NSString *retryOwner = [client storedPurchaseOwnerForTransactionId:transactionID];
+      NSString *owner = retryOwner ?: ([recordedOwner isKindOfClass:NSString.class] ? recordedOwner : uid);
+      owners[transactionID] = owner;
+      [self rememberPurchaseOwner:owner transactionID:transactionID];
     }
+  }
+  [self.storeKitService receipt:^(NSString *receipt) {
     dispatch_group_t submitted = dispatch_group_create();
     __block NSError *firstError;
     for (QONStoreKit2PurchaseModel *purchaseModel in purchasesInfo) {
       NSString *transactionID = purchaseModel.transactionId;
-      NSString *owner = uid;
-      @synchronized (manager) {
-        id recordedOwner = transactionID.length > 0 ? manager.transactionOwnerUIDs[transactionID] : nil;
-        NSString *retryOwner = [client storedPurchaseOwnerForTransactionId:transactionID];
-        owner = retryOwner ?: ([recordedOwner isKindOfClass:NSString.class] ? recordedOwner : uid);
-        [manager rememberPurchaseOwner:owner transactionID:transactionID];
-      }
+      NSString *owner = transactionID.length > 0 ? owners[transactionID] ?: uid : uid;
       dispatch_group_enter(submitted);
       [client handlePurchase:purchaseModel receipt:receipt userID:owner
                 requestTrigger:QONRequestTriggerHandleStoreKit2Transactions
@@ -2411,10 +2419,14 @@ identityGeneration:(NSUInteger)generation
 - (QNStoreKitPurchaseScope *)scopeForAppStorePayment:(SKMutablePayment *)payment product:(SKProduct *)product {
   QNStoreKitPurchaseScope *scope = [self currentPurchaseScope];
   NSString *discountKey;
+  BOOL hasSignedDiscount = NO;
   if (@available(iOS 12.2, macOS 10.14.4, watchOS 6.2, visionOS 1.0, tvOS 12.2, *)) {
-    discountKey = QNStoreKitPaymentOwnerKey(payment.paymentDiscount.nonce.UUIDString, product.productIdentifier);
+    SKPaymentDiscount *discount = payment.paymentDiscount;
+    hasSignedDiscount = discount != nil;
+    discountKey = QNStoreKitPaymentOwnerKey(discount.nonce.UUIDString, product.productIdentifier);
   }
-  if (!discountKey && !payment.applicationUsername.length) {
+  // StoreKit persists UUID usernames. A signed discount must keep its original value.
+  if (!hasSignedDiscount && !QNStoreKitPaymentOwnerKey(payment.applicationUsername, product.productIdentifier)) {
     payment.applicationUsername = NSUUID.UUID.UUIDString;
   }
   scope.paymentToken = payment.applicationUsername;

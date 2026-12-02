@@ -547,15 +547,18 @@
     [invocation getArgument:&completion atIndex:3];
     serviceCompletion = [completion copy];
   });
-  XCTestExpectation *cancelled = [self expectationWithDescription:@"Both callers were cancelled"];
-  cancelled.expectedFulfillmentCount = 2;
-  QONRemoteConfigCompletionHandler completion = ^(QONRemoteConfig *config, NSError *error) {
+  XCTestExpectation *firstCancelled = [self expectationWithDescription:@"First caller was cancelled"];
+  XCTestExpectation *secondCancelled = [self expectationWithDescription:@"Second caller was cancelled"];
+  [self.manager obtainRemoteConfigWithContextKey:@"ctx" completion:^(QONRemoteConfig *config, NSError *error) {
     XCTAssertNil(config);
     XCTAssertEqual(error.code, NSURLErrorCancelled);
-    [cancelled fulfill];
-  };
-  [self.manager obtainRemoteConfigWithContextKey:@"ctx" completion:completion];
-  [self.manager obtainRemoteConfigWithContextKey:@"ctx" completion:completion];
+    [firstCancelled fulfill];
+  }];
+  [self.manager obtainRemoteConfigWithContextKey:@"ctx" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertNil(config);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [secondCancelled fulfill];
+  }];
   XCTAssertEqual(singleCalls, 1);
 
   // when - the user switches (states map replaced), then the response lands
@@ -639,6 +642,34 @@
     replies[1](identifiedConfig, nil);
   }
   [self waitForExpectationsWithTimeout:1 handler:nil];
+}
+
+- (void)testFirstIdentityBindingWhileDrainingKeepsAnUnstartedRemoteConfigList {
+  __block BOOL stable = NO;
+  __block BOOL bindOnNextCheck = NO;
+  OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
+    if (bindOnNextCheck) {
+      bindOnNextCheck = NO;
+      [self.manager bindFirstExternalIdentity];
+    }
+    [invocation setReturnValue:&stable];
+  });
+  OCMStub(([self.mockUserPropertiesManager forceSendProperties:[OCMArg invokeBlock]]));
+  QONRemoteConfigList *identifiedList = [[QONRemoteConfigList alloc] initWithRemoteConfigs:@[]];
+  OCMExpect(([self.mockService loadRemoteConfigList:[OCMArg invokeBlockWithArgs:identifiedList, [NSNull null], nil]]));
+  XCTestExpectation *completed = [self expectationWithDescription:@"Unstarted list uses the first bound identity"];
+  [self.manager obtainRemoteConfigList:^(QONRemoteConfigList *configs, NSError *error) {
+    XCTAssertNil(error);
+    XCTAssertEqual(configs, identifiedList);
+    [completed fulfill];
+  }];
+
+  stable = YES;
+  bindOnNextCheck = YES;
+  [self.manager handlePendingRequests];
+  [self.manager handlePendingRequests];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerifyAll(self.mockService);
 }
 
 - (void)testIdentityFailureCompletesListsWaitingForAStableUser {

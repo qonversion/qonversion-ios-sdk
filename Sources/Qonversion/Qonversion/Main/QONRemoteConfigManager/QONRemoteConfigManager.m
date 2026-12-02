@@ -69,15 +69,12 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   }
 
   NSArray<QONRemoteConfigListRequestData *> *requestsToSend;
-  NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *states;
   @synchronized (self) {
     requestsToSend = [self.listRequests copy];
-    [self.listRequests removeAllObjects];
-    states = self.loadingStates;
   }
 
   for (QONRemoteConfigListRequestData *listRequest in requestsToSend) {
-    [self loadRemoteConfigList:listRequest states:states];
+    [self loadRemoteConfigList:listRequest states:nil];
   }
 }
 
@@ -415,11 +412,15 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 }
 
 - (void)loadRemoteConfigList:(QONRemoteConfigListRequestData *)request states:(NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *)states {
-  if (![self usesLoadingStates:states]) {
+  BOOL queuedRequest = states == nil;
+  if (!queuedRequest && ![self usesLoadingStates:states]) {
     run_block_on_main(request.completion, nil, [self targetingCancellationError]);
     return;
   }
   if (![self.productCenterManager isUserStable]) {
+    if (queuedRequest) {
+      return;
+    }
     BOOL queued;
     @synchronized (self) {
       queued = self.loadingStates == states;
@@ -438,8 +439,18 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   __weak QONRemoteConfigManager *weakSelf = self;
   NSUUID *requestID = [NSUUID UUID];
   BOOL registered;
+  NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *requestStates;
   @synchronized (self) {
-    registered = self.loadingStates == states;
+    if (queuedRequest) {
+      if (![self.listRequests containsObject:request]) {
+        return;
+      }
+      [self.listRequests removeObject:request];
+      requestStates = self.loadingStates;
+    } else {
+      requestStates = states;
+    }
+    registered = self.loadingStates == requestStates;
     if (registered) {
       self.activeRequests[requestID] = [^(NSError *error) { request.completion(nil, error); } copy];
     }
@@ -465,9 +476,9 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     NSUInteger generation;
     @synchronized (self) {
       generation = self.cacheGeneration;
-      if (self.loadingStates == states) {
+      if (self.loadingStates == requestStates) {
         for (NSString *key in keys) {
-          QONRemoteConfig *config = states[key].loadedConfig;
+          QONRemoteConfig *config = requestStates[key].loadedConfig;
           if (!config) {
             break;
           }
@@ -482,14 +493,14 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
         BOOL sameState;
         BOOL invalidated;
         @synchronized (self) {
-          sameState = self.loadingStates == states;
+          sameState = self.loadingStates == requestStates;
           invalidated = self.cacheGeneration != generation;
         }
         if (!stillStable || !sameState) {
           callback(nil, [self targetingCancellationError]);
         } else if (invalidated) {
           if ([self takeActiveRequest:requestID]) {
-            [self loadRemoteConfigList:request states:states];
+            [self loadRemoteConfigList:request states:requestStates];
           }
         } else {
           [self.userPropertiesManager forceSendProperties:nil];
@@ -501,9 +512,9 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     }
   }
 
-  QONRemoteConfigListCompletionHandler completion = [self remoteConfigListCompletionWrapper:callback contextKeys:request.contextKeys includeEmptyContextKey:request.includeEmptyContextKey states:states];
+  QONRemoteConfigListCompletionHandler completion = [self remoteConfigListCompletionWrapper:callback contextKeys:request.contextKeys includeEmptyContextKey:request.includeEmptyContextKey states:requestStates];
   [self.userPropertiesManager forceSendProperties:^{
-    if (![weakSelf usesLoadingStates:states]) {
+    if (![weakSelf usesLoadingStates:requestStates]) {
       callback(nil, [weakSelf targetingCancellationError]);
       return;
     }
