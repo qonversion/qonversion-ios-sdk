@@ -857,20 +857,49 @@
 }
 
 - (void)testInvalidatedSingleCacheHitReissuesBeforeDelivery {
-  [self assertCacheHitReissuesAfterInvalidationForList:NO];
+  [self assertCacheHitReissuesAfterInvalidationForList:NO duringPropertyFlush:NO];
 }
 
 - (void)testInvalidatedListCacheHitReissuesBeforeDelivery {
-  [self assertCacheHitReissuesAfterInvalidationForList:YES];
+  [self assertCacheHitReissuesAfterInvalidationForList:YES duringPropertyFlush:NO];
 }
 
-- (void)assertCacheHitReissuesAfterInvalidationForList:(BOOL)list {
+- (void)testInvalidatedSingleCacheHitReissuesAfterFlushingProperties {
+  [self assertCacheHitReissuesAfterInvalidationForList:NO duringPropertyFlush:YES];
+}
+
+- (void)testInvalidatedListCacheHitReissuesAfterFlushingProperties {
+  [self assertCacheHitReissuesAfterInvalidationForList:YES duringPropertyFlush:YES];
+}
+
+- (void)testCachedConfigCompletionCanWaitForAWorkerInvalidatingTheCache {
+  [self stubUserStableAndImmediatePropertiesFlush];
+  QONRemoteConfigLoadingState *state = [QONRemoteConfigLoadingState new];
+  state.loadedConfig = OCMClassMock([QONRemoteConfig class]);
+  self.manager.loadingStates[@"paywall"] = state;
+  XCTestExpectation *completed = [self expectationWithDescription:@"The cache callback and worker both complete"];
+  [self.manager obtainRemoteConfigWithContextKey:@"paywall" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertNotNil(config);
+    XCTAssertNil(error);
+    dispatch_semaphore_t invalidated = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+      [self.manager invalidateRemoteConfigsCache];
+      dispatch_semaphore_signal(invalidated);
+    });
+    XCTAssertEqual(dispatch_semaphore_wait(invalidated, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)), 0);
+    [completed fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:2 handler:nil];
+  XCTAssertNil(state.loadedConfig);
+}
+
+- (void)assertCacheHitReissuesAfterInvalidationForList:(BOOL)list duringPropertyFlush:(BOOL)duringPropertyFlush {
   QONRemoteConfigLoadingState *state = [QONRemoteConfigLoadingState new];
   state.loadedConfig = OCMClassMock([QONRemoteConfig class]);
   self.manager.loadingStates[@"paywall"] = state;
   __block NSUInteger stabilityChecks = 0;
   OCMStub([self.mockProductCenterManager isUserStable]).andDo(^(NSInvocation *invocation) {
-    if (++stabilityChecks == 2) {
+    if (++stabilityChecks == 2 && !duringPropertyFlush) {
       [self.manager invalidateRemoteConfigsCache];
     }
     BOOL stable = YES;
@@ -881,6 +910,8 @@
     [invocation getArgument:&callback atIndex:2];
     if (callback) {
       callback();
+    } else if (duringPropertyFlush) {
+      [self.manager invalidateRemoteConfigsCache];
     }
   });
   QONRemoteConfig *fresh = OCMClassMock([QONRemoteConfig class]);

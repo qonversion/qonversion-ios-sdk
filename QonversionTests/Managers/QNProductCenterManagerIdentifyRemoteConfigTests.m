@@ -462,40 +462,40 @@
   [self waitForExpectationsWithTimeout:1 handler:nil];
 }
 
-- (void)testProductsStartsANewLaunchAfterLogoutInterruptsInitialization {
-  [_manager setValue:@"pending_login" forKey:@"pendingIdentityUserID"];
+- (void)testLogoutCancelsQueuedIdentifyWithoutRetiringAnonymousInitialization {
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];
   [_manager setApiClient:_mockClient];
   __block QNAPIClientDictCompletionHandler initReply;
-  __block QNAPIClientDictCompletionHandler productsReply;
   OCMStub([_mockClient launchRequest:QONRequestTriggerInit completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained QNAPIClientDictCompletionHandler block;
     [invocation getArgument:&block atIndex:3];
     initReply = [block copy];
   });
-  OCMStub([_mockClient launchRequest:QONRequestTriggerProducts completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
-    __unsafe_unretained QNAPIClientDictCompletionHandler block;
-    [invocation getArgument:&block atIndex:3];
-    productsReply = [block copy];
-  });
+  OCMReject([_mockClient launchRequest:QONRequestTriggerProducts completion:OCMOCK_ANY]);
+  OCMReject([_mockIdentityManager identify:@"pending_login" completion:OCMOCK_ANY]);
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
   OCMStub([store getLoadedProducts]).andReturn(@[@"loaded"]);
   [_manager launchWithTrigger:QONRequestTriggerInit completion:nil];
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"The queued identify is cancelled"];
+  [_manager identify:@"pending_login" completion:^(QONUser *user, NSError *error) {
+    XCTAssertNil(user);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [cancelled fulfill];
+  }];
   [_manager logout];
   __block NSUInteger callbacks = 0;
   [_manager products:^(NSDictionary *products, NSError *error) {
     XCTAssertNil(error);
     callbacks++;
   }];
-  XCTAssertNotNil(productsReply);
-  if (initReply) {
-    initReply(@{@"success": @YES, @"data": @{@"uid": @"previous_uid", @"timestamp": @1, @"permissions": @[]}}, nil);
-  }
   XCTAssertEqual(callbacks, 0u);
-  if (productsReply) {
-    productsReply(@{@"success": @YES, @"data": @{@"uid": @"current_uid", @"timestamp": @1, @"permissions": @[]}}, nil);
+  XCTAssertNotNil(initReply);
+  if (initReply) {
+    initReply(@{@"success": @YES, @"data": @{@"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[]}}, nil);
   }
   XCTAssertEqual(callbacks, 1u);
+  [self waitForExpectationsWithTimeout:1 handler:nil];
   [store stopMocking];
 }
 
@@ -623,6 +623,31 @@
   XCTAssertEqual(dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)), 0);
   [self logoutWithPendingIdentity];
   [self waitForExpectationsWithTimeout:1 handler:nil];
+}
+
+- (void)testAccountTransitionWaitsForScheduledCatalogDelivery {
+  _manager.launchingFinished = YES;
+  _manager.launchResult = [QONLaunchResult new];
+  XCTestExpectation *completed = [self expectationWithDescription:@"Logout completes after catalog delivery"];
+  dispatch_queue_t requestQueue = dispatch_queue_create("io.qonversion.tests.products", DISPATCH_QUEUE_SERIAL);
+  dispatch_queue_t logoutQueue = dispatch_queue_create("io.qonversion.tests.logout", DISPATCH_QUEUE_SERIAL);
+  dispatch_semaphore_t logoutStarted = dispatch_semaphore_create(0);
+  dispatch_semaphore_t logoutReturned = dispatch_semaphore_create(0);
+  dispatch_async(requestQueue, ^{
+    [self.manager products:^(NSDictionary *products, NSError *error) {
+      XCTAssertNil(error);
+      [self.manager setValue:@"pending_login" forKey:@"pendingIdentityUserID"];
+      dispatch_async(logoutQueue, ^{
+        dispatch_semaphore_signal(logoutStarted);
+        [self.manager logout];
+        dispatch_semaphore_signal(logoutReturned);
+        [completed fulfill];
+      });
+      XCTAssertEqual(dispatch_semaphore_wait(logoutStarted, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)), 0);
+      XCTAssertNotEqual(dispatch_semaphore_wait(logoutReturned, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC)), 0);
+    }];
+  });
+  [self waitForExpectationsWithTimeout:2 handler:nil];
 }
 
 - (void)testWarmOfferingsWaitForANativeRestoreOnTheSameAccount {
@@ -3448,7 +3473,7 @@
     XCTAssertEqualObjects(error, offline);
     liveCallbacks++;
   };
-  [client handlePurchase:model receipt:@"original-receipt" userID:@"original_uid"
+  [client handlePurchase:model receipt:nil userID:@"original_uid"
           requestTrigger:QONRequestTriggerHandleStoreKit2Transactions completion:offlineCompletion];
   XCTAssertEqualObjects([client storedPurchaseOwnerForTransactionId:model.transactionId], @"original_uid");
   NSURLRequest *redelivery = [client handlePurchase:model receipt:@"updated-receipt" userID:@"replacement_uid"
@@ -3457,6 +3482,10 @@
   XCTAssertEqualObjects(payload[@"q_uid"], @"original_uid");
   XCTAssertEqualObjects(payload[@"client_uid"], @"original_uid");
   XCTAssertEqual(liveReplies.count, 1u);
+  NSURLRequest *savedLive = [QNKeyedArchiver unarchiveObjectWithData:storedRequests][model.transactionId];
+  NSDictionary *savedLiveBody = [NSJSONSerialization JSONObjectWithData:savedLive.HTTPBody ?: [NSData data]
+                                                                 options:0 error:nil];
+  XCTAssertEqualObjects(savedLiveBody[@"receipt"], @"updated-receipt");
   [client processStorePurchasesRequests];
   XCTAssertEqual(replayCount, 0u);
   XCTAssertEqual(liveCallbacks, 0u);
@@ -3466,6 +3495,9 @@
   XCTAssertEqual(liveCallbacks, 2u);
   [client processStorePurchasesRequests];
   XCTAssertEqual(replayCount, 1u);
+  NSDictionary *firstReplayBody = [NSJSONSerialization JSONObjectWithData:replayedRequest.HTTPBody ?: [NSData data]
+                                                                    options:0 error:nil];
+  XCTAssertEqualObjects(firstReplayBody[@"receipt"], @"updated-receipt");
   __block NSUInteger joined = 0;
   QNAPIClientDictCompletionHandler completion = ^(NSDictionary *response, NSError *error) {
     XCTAssertNil(error);

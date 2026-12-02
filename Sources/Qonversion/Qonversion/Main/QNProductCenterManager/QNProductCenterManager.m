@@ -414,9 +414,11 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
         if (requestTrigger != QONRequestTriggerProducts) {
           if (completion) {
             dispatch_block_t deliver = ^{
-              BOOL canUseNewerResult = generation == manager.identityGeneration && newerOrdinaryResult;
-              completion(canUseNewerResult ? newerOrdinaryResult : [QONLaunchResult new],
-                         canUseNewerResult ? newerOrdinaryError : [manager identityCancellationError]);
+              @synchronized (manager) {
+                BOOL canUseNewerResult = generation == manager.identityGeneration && newerOrdinaryResult;
+                completion(canUseNewerResult ? newerOrdinaryResult : [QONLaunchResult new],
+                           canUseNewerResult ? newerOrdinaryError : [manager identityCancellationError]);
+              }
             };
             run_block_on_main(deliver);
           }
@@ -444,10 +446,12 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     
     if (completion) {
       QONLaunchCompletionHandler deliver = ^(QONLaunchResult *value, NSError *resultError) {
-        if (generation != manager.identityGeneration) {
-          completion([QONLaunchResult new], [manager identityCancellationError]);
-        } else {
-          completion(value, resultError);
+        @synchronized (manager) {
+          if (generation != manager.identityGeneration) {
+            completion([QONLaunchResult new], [manager identityCancellationError]);
+          } else {
+            completion(value, resultError);
+          }
         }
       };
       run_block_on_main(deliver, result, validatedPartialAccess ? nil : error);
@@ -634,6 +638,15 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     BOOL hadIdentity = [self.userInfoService obtainCustomIdentityUserID].length > 0;
     BOOL changedUID = [self.identityManager logoutIfNeeded];
     if (!hadIdentity && !changedUID && !self.identityInProgress && !self.pendingIdentityUserID) {
+      return;
+    }
+    if (!hadIdentity && !changedUID && !self.identityInProgress && ![self isRestoringForIdentity] &&
+        !self.launchingFinished && !self.launchError && !self.launchResult && self.activeOrdinaryLaunchSequence) {
+      NSArray<QONUserInfoCompletionHandler> *queued = [self takeIdentityCompletions:self.pendingIdentityUserID];
+      self.pendingIdentityUserID = nil;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [self deliverIdentityCompletions:queued user:nil error:[self identityCancellationError]];
+      });
       return;
     }
     [self advanceIdentityGeneration];
@@ -1216,8 +1229,13 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   [self handlePendingRequests:current ? error : nil];
   [self resumeProductsAfterInterruptedLaunch];
   for (QNRestoreCompletionHandler completion in completions) {
-    BOOL canDeliver = current && completedGeneration == self.identityGeneration;
-    run_block_on_main(completion, canDeliver ? entitlements : @{}, canDeliver ? error : [self identityCancellationError]);
+    dispatch_block_t deliver = ^{
+      @synchronized (self) {
+        BOOL canDeliver = current && completedGeneration == self.identityGeneration;
+        completion(canDeliver ? entitlements : @{}, canDeliver ? error : [self identityCancellationError]);
+      }
+    };
+    run_block_on_main(deliver);
   }
 }
 
@@ -1324,8 +1342,10 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
                     generation:(NSUInteger)generation {
   for (QONEntitlementsCompletionHandler block in blocks) {
     QONEntitlementsCompletionHandler deliver = ^(NSDictionary *result, NSError *resultError) {
-      BOOL current = generation == self.identityGeneration;
-      block(current ? result : @{}, current ? resultError : [self identityCancellationError]);
+      @synchronized (self) {
+        BOOL current = generation == self.identityGeneration;
+        block(current ? result : @{}, current ? resultError : [self identityCancellationError]);
+      }
     };
     run_block_on_main(deliver, entitlements, error);
   }
@@ -1397,15 +1417,14 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   }
   for (QONOfferingsCompletionHandler completion in blocks) {
     dispatch_block_t deliver = ^{
-      NSError *deliveryError;
       @synchronized (self) {
         if (generation == self.identityGeneration && ![self isUserStable]) {
           [self offerings:completion];
           return;
         }
-        deliveryError = [self deliveryErrorForGeneration:generation error:resultError];
+        NSError *deliveryError = generation == self.identityGeneration ? resultError : [self identityCancellationError];
+        completion(deliveryError ? nil : offerings, deliveryError);
       }
-      completion(deliveryError ? nil : offerings, deliveryError);
     };
     run_block_on_main(deliver);
   }
@@ -1454,23 +1473,16 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   }
   for (QONProductsCompletionHandler completion in blocks) {
     dispatch_block_t deliver = ^{
-      NSError *deliveryError;
       @synchronized (self) {
         if (generation == self.identityGeneration && ![self isUserStable]) {
           [self.productsBlocks addObject:completion];
           return;
         }
-        deliveryError = [self deliveryErrorForGeneration:generation error:resultError];
+        NSError *deliveryError = generation == self.identityGeneration ? resultError : [self identityCancellationError];
+        completion(deliveryError ? @{} : result, deliveryError);
       }
-      completion(deliveryError ? @{} : result, deliveryError);
     };
     run_block_on_main(deliver);
-  }
-}
-
-- (NSError *)deliveryErrorForGeneration:(NSUInteger)generation error:(NSError *)error {
-  @synchronized (self) {
-    return generation == self.identityGeneration ? error : [self identityCancellationError];
   }
 }
 
@@ -2561,8 +2573,10 @@ identityGeneration:(NSUInteger)generation
                                        error:(NSError *)error generation:(NSUInteger)generation {
   for (QNRestoreCompletionHandler completion in completions) {
     QNRestoreCompletionHandler deliver = ^(NSDictionary *result, NSError *restoreError) {
-      BOOL current = generation == self.identityGeneration;
-      completion(current ? result : @{}, current ? restoreError : [self identityCancellationError]);
+      @synchronized (self) {
+        BOOL current = generation == self.identityGeneration;
+        completion(current ? result : @{}, current ? restoreError : [self identityCancellationError]);
+      }
     };
     run_block_on_main(deliver, entitlements, error);
   }
@@ -3080,11 +3094,10 @@ identityGeneration:(NSUInteger)generation
                         error:(NSError *)error {
   for (QONUserInfoCompletionHandler completion in completions) {
     dispatch_block_t deliver = ^{
-      BOOL current;
       @synchronized (self) {
-        current = generation == self.identityGeneration;
+        BOOL current = generation == self.identityGeneration;
+        completion(current ? user : nil, current ? error : [self identityCancellationError]);
       }
-      completion(current ? user : nil, current ? error : [self identityCancellationError]);
     };
     run_block_on_main(deliver);
   }

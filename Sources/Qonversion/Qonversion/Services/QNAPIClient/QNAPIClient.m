@@ -411,8 +411,8 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
   @synchronized (self) {
     NSMutableArray<QNAPIClientDictCompletionHandler> *waiters = self.purchaseRequestWaiters[transactionID];
     if (waiters) {
-      BOOL preservesFreshReceipt = self.replayingStoredPurchases[transactionID] != nil &&
-        [self purchaseRequestHasReceipt:request];
+      BOOL preservesFreshReceipt = [self purchaseRequestHasReceipt:request] &&
+        [owner isEqualToString:[self storedPurchaseOwnerForTransactionId:transactionID]];
       if (preservesFreshReceipt) {
         [self storeRequestForRetry:request transactionId:transactionID];
       }

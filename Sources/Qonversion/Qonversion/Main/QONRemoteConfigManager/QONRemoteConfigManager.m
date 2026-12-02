@@ -189,15 +189,21 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   }
 }
 
-- (void)deliverActiveRequest:(NSUUID *)requestID error:(NSError *)error using:(void (^)(NSError *))deliver {
+- (BOOL)claimActiveRequest:(NSUUID *)requestID error:(NSError **)error {
   QNProductCenterManager *productCenter = self.productCenterManager;
   @synchronized (productCenter) {
     if (![self takeActiveRequest:requestID]) {
-      return;
+      return NO;
     }
-    if (!error && ![productCenter isUserStable]) {
-      error = [self targetingCancellationError];
+    if (!*error && ![productCenter isUserStable]) {
+      *error = [self targetingCancellationError];
     }
+    return YES;
+  }
+}
+
+- (void)deliverActiveRequest:(NSUUID *)requestID error:(NSError *)error using:(void (^)(NSError *))deliver {
+  if ([self claimActiveRequest:requestID error:&error]) {
     deliver(error);
   }
 }
@@ -290,14 +296,18 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 
   if (cachedConfig) {
     dispatch_block_t deliverCached = ^{
-      BOOL stillStable = [self.productCenterManager isUserStable];
-      BOOL sameState;
-      BOOL invalidated;
-      @synchronized (self) {
-        sameState = [self loadingStateForContextKey:contextKey] == loadingState;
-        invalidated = self.cacheGeneration != generationAtStart;
+      NSError *error;
+      BOOL refetch;
+      BOOL claimed = NO;
+      @synchronized (productCenter) {
+        BOOL canUseCache = [productCenter isUserStable] && [self loadingStateForContextKey:contextKey] == loadingState;
+        refetch = canUseCache && ![self flushPropertiesForCacheGeneration:generationAtStart];
+        error = canUseCache ? nil : [self targetingCancellationError];
+        if (!refetch) {
+          claimed = [self claimActiveRequest:requestID error:&error];
+        }
       }
-      if (stillStable && sameState && invalidated) {
+      if (refetch) {
         [self obtainRemoteConfigWithContextKey:contextKey expectedState:loadingState
                                     completion:^(QONRemoteConfig *fresh, NSError *error) {
           [self completeRemoteConfigWaiters:cachedWaiters remoteConfig:fresh error:error];
@@ -305,15 +315,11 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
         }];
         return;
       }
-      BOOL canUseCache = stillStable && sameState;
-      NSError *error = canUseCache ? nil : [self targetingCancellationError];
-      if (canUseCache) {
-        // A cache hit still needs to send properties set before this request.
-        [self.userPropertiesManager forceSendProperties:nil];
-      }
-      QONRemoteConfig *result = canUseCache ? cachedConfig : nil;
+      QONRemoteConfig *result = error ? nil : cachedConfig;
       [self completeRemoteConfigWaiters:cachedWaiters remoteConfig:result error:error];
-      completion(result, error);
+      if (claimed) {
+        callback(result, error);
+      }
     };
     run_block_on_main(deliverCached);
     return;
@@ -538,22 +544,25 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 
     if (configs.count == keys.count) {
       dispatch_block_t deliverCached = ^{
-        BOOL stillStable = [self.productCenterManager isUserStable];
-        BOOL sameState;
-        BOOL invalidated;
-        @synchronized (self) {
-          sameState = self.loadingStates == requestStates;
-          invalidated = self.cacheGeneration != generation;
-        }
-        if (!stillStable || !sameState) {
-          callback(nil, [self targetingCancellationError]);
-        } else if (invalidated) {
-          if ([self takeActiveRequest:requestID]) {
-            [self loadRemoteConfigList:request states:requestStates identityFailureGeneration:registeredFailureGeneration];
+        NSError *error = nil;
+        BOOL refetch = NO;
+        BOOL claimed = NO;
+        @synchronized (productCenter) {
+          if (![productCenter isUserStable] || ![self usesLoadingStates:requestStates]) {
+            error = [self targetingCancellationError];
+          } else if (![self flushPropertiesForCacheGeneration:generation]) {
+            refetch = YES;
           }
+          claimed = refetch ? [self takeActiveRequest:requestID] != nil : [self claimActiveRequest:requestID error:&error];
+        }
+        if (!claimed) {
+          return;
+        }
+        if (refetch) {
+          [self loadRemoteConfigList:request states:requestStates identityFailureGeneration:registeredFailureGeneration];
         } else {
-          [self.userPropertiesManager forceSendProperties:nil];
-          callback([[QONRemoteConfigList alloc] initWithRemoteConfigs:configs], nil);
+          QONRemoteConfigList *result = error ? nil : [[QONRemoteConfigList alloc] initWithRemoteConfigs:configs];
+          request.completion(result, error);
         }
       };
       run_block_on_main(deliverCached);
@@ -579,6 +588,15 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   @synchronized (self) {
     return self.loadingStates == states;
   }
+}
+
+- (BOOL)flushPropertiesForCacheGeneration:(NSUInteger)generation {
+  if (self.cacheGeneration != generation) {
+    return NO;
+  }
+  // The flush can synchronously reenter cache invalidation before delivery.
+  [self.userPropertiesManager forceSendProperties:nil];
+  return self.cacheGeneration == generation;
 }
 
 - (void)attachUserToExperiment:(NSString *)experimentId groupId:(NSString *)groupId completion:(QONExperimentAttachCompletionHandler)completion {
@@ -608,10 +626,14 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 // pending completions survive. The generation bump also stops in-flight loads
 // from re-caching a pre-attach response.
 - (void)invalidateLoadedConfigs {
-  @synchronized (self) {
-    self.cacheGeneration++;
-    for (QONRemoteConfigLoadingState *loadingState in self.loadingStates.allValues) {
-      loadingState.loadedConfig = nil;
+  QNProductCenterManager *productCenter = self.productCenterManager;
+  // Use the same lock as cached delivery. Always take it before the state lock.
+  @synchronized (productCenter) {
+    @synchronized (self) {
+      self.cacheGeneration++;
+      for (QONRemoteConfigLoadingState *loadingState in self.loadingStates.allValues) {
+        loadingState.loadedConfig = nil;
+      }
     }
   }
 }
