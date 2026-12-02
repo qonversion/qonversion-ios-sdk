@@ -138,7 +138,7 @@ NS_ASSUME_NONNULL_BEGIN
     
   NSMutableDictionary *introOffer = [[NSMutableDictionary alloc] init];
   
-  introOffer[@"value"] = purchaseModel.price;
+  introOffer[@"value"] = purchaseModel.introductoryPrice;
   introOffer[@"number_of_periods"] = purchaseModel.introductoryNumberOfPeriods;
   introOffer[@"period_number_of_units"] = purchaseModel.introductoryPeriodNumberOfUnits;
   introOffer[@"period_unit"] = purchaseModel.introductoryPeriodUnit;
