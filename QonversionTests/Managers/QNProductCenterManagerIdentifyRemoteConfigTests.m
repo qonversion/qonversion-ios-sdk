@@ -1693,6 +1693,16 @@
 }
 
 - (void)testPurchaseResponseWithAnotherUidRemainsAvailableForRetry {
+  [self assertUnconfirmedPurchaseRemainsAvailableForRetry:@{@"success": @YES, @"data": @{
+    @"uid": @"another_uid", @"timestamp": @1, @"permissions": @[]
+  }}];
+}
+
+- (void)testSuccessEnvelopeWithoutPurchaseDataRemainsAvailableForRetry {
+  [self assertUnconfirmedPurchaseRemainsAvailableForRetry:@{@"success": @YES}];
+}
+
+- (void)assertUnconfirmedPurchaseRemainsAvailableForRetry:(NSDictionary *)payload {
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];
   [_manager setValue:@(QONLaunchModeSubscriptionManagement) forKey:@"launchMode"];
@@ -1705,9 +1715,6 @@
   SKProduct *product = OCMClassMock([SKProduct class]);
   OCMStub([product productIdentifier]).andReturn(@"example");
   NSURLRequest *request = [NSURLRequest requestWithURL:[NSURL URLWithString:@"https://example.test"]];
-  NSDictionary *payload = @{@"success": @YES, @"data": @{
-    @"uid": @"another_uid", @"timestamp": @1, @"permissions": @[]
-  }};
   __block QNAPIClientDictCompletionHandler purchaseReply;
   OCMStub([_mockClient purchaseRequestWith:product transaction:transaction receipt:@"synthetic-receipt"
                            purchaseOptions:OCMOCK_ANY userID:OCMOCK_ANY requestTrigger:QONRequestTriggerPurchase completion:OCMOCK_ANY])
@@ -2040,6 +2047,14 @@
 }
 
 - (void)testRestoredTransactionWithAnotherUidRemainsAvailableForRetry {
+  [self assertUnconfirmedRestoreRemainsAvailableForRetry:@{@"success": @YES, @"data": @{@"uid": @"another_uid"}}];
+}
+
+- (void)testSuccessEnvelopeWithoutRestoredTransactionDataRemainsAvailableForRetry {
+  [self assertUnconfirmedRestoreRemainsAvailableForRetry:@{@"success": @YES}];
+}
+
+- (void)assertUnconfirmedRestoreRemainsAvailableForRetry:(NSDictionary *)reply {
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];
   [_manager setValue:@(QONLaunchModeSubscriptionManagement) forKey:@"launchMode"];
@@ -2052,7 +2067,6 @@
   SKProduct *product = OCMClassMock([SKProduct class]);
   OCMStub([product productIdentifier]).andReturn(@"example");
   NSURLRequest *request = [NSURLRequest requestWithURL:[NSURL URLWithString:@"https://example.test"]];
-  NSDictionary *reply = @{@"success": @YES, @"data": @{@"uid": @"another_uid"}};
   OCMStub(([_mockClient purchaseRequestWith:product transaction:transaction receipt:@"synthetic-receipt"
                          purchaseOptions:nil requestTrigger:QONRequestTriggerSyncHistoricalData
                              completion:[OCMArg invokeBlockWithArgs:reply, [NSNull null], nil]])).andReturn(request);

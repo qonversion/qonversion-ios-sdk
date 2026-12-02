@@ -1936,33 +1936,44 @@ identityGeneration:(NSUInteger)generation
   }];
 }
 
+- (NSDictionary *)settlementDataFromResponse:(NSDictionary *)response userID:(NSString *)uid error:(NSError **)error {
+  if (*error) {
+    return nil;
+  }
+  id data = [response isKindOfClass:NSDictionary.class] ? response[@"data"] : nil;
+  if (![data isKindOfClass:NSDictionary.class] || ![response[@"success"] isEqual:@YES] || ![uid isEqual:data[@"uid"]]) {
+    *error = [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
+    return nil;
+  }
+  return data;
+}
+
+- (void)updateSettlementRetryForTransactionID:(NSString *)transactionID request:(NSURLRequest *)request error:(NSError *)error {
+  if (transactionID.length == 0) {
+    return;
+  }
+  if ([QNUtils shouldPurchaseRequestBeRetried:error]) {
+    if (request) {
+      [self.apiClient storeRequestForRetry:request transactionId:transactionID];
+    }
+  } else {
+    [self.apiClient removeStoredRequestForTransactionId:transactionID];
+  }
+}
+
 - (void)completePurchasedTransaction:(SKPaymentTransaction *)transaction product:(SKProduct *)product
                                buyer:(QONPurchaseResultCompletionHandler)buyer response:(NSDictionary *)response
                                error:(NSError *)error request:(NSURLRequest *)request
                                scope:(QNStoreKitPurchaseScope *)scope generation:(NSUInteger)generation sequence:(NSUInteger)sequence {
   NSString *uid = scope.uid;
-  QNMapperObject *result = [QNMapper mapperObjectFrom:response];
-  NSError *purchaseError = error ?: result.error;
-  NSDictionary *data = [result.data isKindOfClass:NSDictionary.class] ? result.data : nil;
-  BOOL wrongAccount = !purchaseError && ![uid isEqual:data[@"uid"]];
-  if (wrongAccount) {
-    purchaseError = [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
-  }
+  NSError *purchaseError = error;
+  NSDictionary *data = [self settlementDataFromResponse:response userID:uid error:&purchaseError];
   BOOL verifiedAccess = !purchaseError && [self hasValidLaunchTimestamp:data[@"timestamp"]] &&
     [self hasCompletePermissions:data[@"permissions"]];
   QONLaunchResult *launchResult = verifiedAccess ? [QNMapper fillLaunchResult:data] : nil;
 
   NSString *transactionID = transaction.transactionIdentifier;
-  if (transactionID) {
-    BOOL retryable = [QNUtils shouldPurchaseRequestBeRetried:error];
-    if (wrongAccount || retryable) {
-      if (request) {
-        [self.apiClient storeRequestForRetry:request transactionId:transactionID];
-      }
-    } else {
-      [self.apiClient removeStoredRequestForTransactionId:transactionID];
-    }
-  }
+  [self updateSettlementRetryForTransactionID:transactionID request:request error:purchaseError];
 
   if (!purchaseError && self.launchMode == QONLaunchModeSubscriptionManagement) {
     [self.storeKitService finishTransaction:transaction];
@@ -2008,7 +2019,7 @@ identityGeneration:(NSUInteger)generation
         [self preserveCatalogInResult:launchResult data:data sequence:sequence];
         self.publishedLaunchSequence = MAX(self.publishedLaunchSequence, sequence);
         self.publishedAccessSequence = sequence;
-        self.user = [QNMapper fillUser:result.data];
+        self.user = [QNMapper fillUser:data];
         self.launchResult = launchResult;
         if (sequence >= self.publishedLaunchOutcomeSequence) {
           self.publishedLaunchOutcomeSequence = sequence;
@@ -2118,21 +2129,12 @@ identityGeneration:(NSUInteger)generation
 - (void)finishRestoredTransaction:(SKPaymentTransaction *)transaction response:(NSDictionary *)response error:(NSError *)error
                          request:(NSURLRequest *)request userID:(NSString *)uid restoreContext:(QNStoreKitRestoreContext *)context
               tracksNativeRestore:(BOOL)tracksNativeRestore {
-  QNMapperObject *result = [QNMapper mapperObjectFrom:response];
-  id data = [result.data isKindOfClass:NSDictionary.class] ? result.data : nil;
-  BOOL wrongAccount = !error && !result.error && ![uid isEqual:data[@"uid"]];
+  NSError *settlementError = error;
+  [self settlementDataFromResponse:response userID:uid error:&settlementError];
   NSString *transactionID = transaction.transactionIdentifier;
-  if (transactionID) {
-    if (wrongAccount || [QNUtils shouldPurchaseRequestBeRetried:error]) {
-      if (request) {
-        [self.apiClient storeRequestForRetry:request transactionId:transactionID];
-      }
-    } else {
-      [self.apiClient removeStoredRequestForTransactionId:transactionID];
-    }
-  }
+  [self updateSettlementRetryForTransactionID:transactionID request:request error:settlementError];
 
-  BOOL accepted = !error && !result.error && !wrongAccount;
+  BOOL accepted = !settlementError;
   if (accepted && self.launchMode == QONLaunchModeSubscriptionManagement) {
     [self.storeKitService finishTransaction:transaction];
   }
