@@ -414,6 +414,29 @@
   [self waitForExpectationsWithTimeout:1 handler:nil];
 }
 
+- (void)testInlineProductsRateLimitReleasesTheLockBeforeResumingTargeting {
+  _manager.launchingFinished = YES;
+  [_manager setApiClient:_mockClient];
+  NSError *rateLimit = [QONErrors errorWithQONErrorCode:QONErrorCodeApiRateLimitExceeded];
+  _manager.launchError = rateLimit;
+  OCMStub(([_mockClient launchRequest:QONRequestTriggerProducts
+                          completion:[OCMArg invokeBlockWithArgs:[NSNull null], rateLimit, nil]]));
+  XCTestExpectation *targetingResumed = [self expectationWithDescription:@"Targeting resumes after the product request returns"];
+  __block BOOL productsReturned = NO;
+  OCMExpect([_mockRemoteConfigManager handlePendingRequests]).andDo(^(NSInvocation *invocation) {
+    XCTAssertTrue(productsReturned);
+    [targetingResumed fulfill];
+  });
+  XCTestExpectation *catalogCompleted = [self expectationWithDescription:@"The product error reaches the caller"];
+  [_manager products:^(NSDictionary *products, NSError *error) {
+    XCTAssertEqualObjects(error, rateLimit);
+    [catalogCompleted fulfill];
+  }];
+  productsReturned = YES;
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerifyAll(_mockRemoteConfigManager);
+}
+
 - (void)testAnonymousLogoutAllowsAnInFlightAccessRefreshToComplete {
   _manager.launchingFinished = YES;
   [_manager setApiClient:_mockClient];
@@ -1050,6 +1073,7 @@
     checked = YES;
   }];
   [self waitForIdentityCallbacks];
+  [self waitForIdentityCallbacks];
   XCTAssertTrue(checked);
 }
 
@@ -1154,6 +1178,7 @@
     checked = YES;
   }];
   [self waitForIdentityCallbacks];
+  [self waitForIdentityCallbacks];
   XCTAssertTrue(checked);
   OCMVerifyAll(_mockClient);
   OCMVerifyAll(_mockLocalStorage);
@@ -1176,6 +1201,7 @@
   OCMExpect(([_mockClient launchRequest:QONRequestTriggerActualizePermissions
                           completion:[OCMArg invokeBlockWithArgs:access, [NSNull null], nil]]));
   [_manager launchWithTrigger:QONRequestTriggerInit completion:nil];
+  [self waitForIdentityCallbacks];
   XCTestExpectation *catalogCompleted = [self expectationWithDescription:@"Retry delivered the products catalog"];
   [_manager products:^(NSDictionary *products, NSError *error) {
     XCTAssertNil(error);
@@ -1663,6 +1689,7 @@
     XCTAssertTrue(entitlements[@"stripe-access"].isActive);
     callbacks++;
   }];
+  [self waitForIdentityCallbacks];
   XCTAssertEqual(callbacks, 1u);
   NSDictionary<NSString *, QONEntitlement *> *cached = [_manager valueForKey:@"entitlements"];
   XCTAssertTrue(cached[@"stripe-access"].isActive);
@@ -3362,6 +3389,7 @@
     XCTAssertEqualObjects(entitlements, @{});
     called = YES;
   }];
+  [self waitForIdentityCallbacks];
   XCTAssertTrue(called);
   XCTAssertNil(_manager.launchResult.entitlements[@"cached"]);
   XCTAssertEqual(_manager.launchResult.products[@"product"], catalogProduct);

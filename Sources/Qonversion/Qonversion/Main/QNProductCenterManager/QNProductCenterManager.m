@@ -1856,6 +1856,8 @@ identityGeneration:(NSUInteger)generation
     }
   }
   __weak QNProductCenterManager *weakSelf = self;
+  NSThread *requestThread = NSThread.currentThread;
+  __block BOOL requestReturned = NO;
   [self.apiClient launchRequest:requestTrigger completion:^(NSDictionary *dict, NSError *error) {
     dispatch_block_t deliver = ^{
       QNProductCenterManager *manager = weakSelf;
@@ -1942,12 +1944,15 @@ identityGeneration:(NSUInteger)generation
         [weakSelf.apiClient processStoredRequests];
       });
     };
-    if (identityLaunch || requestTrigger == QONRequestTriggerSyncHistoricalData) {
+    // Local failures can arrive inline while the caller still owns the manager lock.
+    BOOL inlineFailure = error && NSThread.currentThread == requestThread && !requestReturned;
+    if (inlineFailure || identityLaunch || requestTrigger == QONRequestTriggerSyncHistoricalData) {
       dispatch_async(dispatch_get_main_queue(), deliver);
     } else {
       deliver();
     }
   }];
+  requestReturned = YES;
 }
 
 - (BOOL)markOrdinaryLaunchFinished:(NSUInteger)sequence {

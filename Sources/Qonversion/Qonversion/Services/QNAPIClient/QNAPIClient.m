@@ -354,26 +354,27 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     id storedRequests = [QNKeyedArchiver unarchiveObjectWithData:storedRequestsData];
     if ([storedRequests isKindOfClass:NSArray.class]) {
       NSMutableDictionary *purchases = [[self storedPurchasesRequests] mutableCopy];
-      NSMutableSet<NSString *> *recoveredTransactions = [NSMutableSet new];
+      NSMutableDictionary<NSString *, NSURLRequest *> *legacyPurchases = [NSMutableDictionary new];
       for (NSURLRequest *request in storedRequests) {
         if (![request isKindOfClass:NSURLRequest.class]) {
           continue;
         }
         NSString *transactionID = [self purchaseTransactionIDFromRequest:request];
         if (transactionID) {
-          NSString *legacyOwner = [self purchaseOwnerFromRequest:request];
-          if (legacyOwner && ![recoveredTransactions containsObject:transactionID]) {
-            // The original transport stored the legacy request before it reported the failure.
-            NSString *keyedOwner = [self purchaseOwnerFromRequest:purchases[transactionID]];
-            if (![legacyOwner isEqualToString:keyedOwner]) {
-              purchases[transactionID] = request;
-            }
-            [recoveredTransactions addObject:transactionID];
-          } else if (!purchases[transactionID]) {
-            purchases[transactionID] = request;
-          }
+          legacyPurchases[transactionID] = [self legacyPurchaseRequest:legacyPurchases[transactionID] adding:request];
         } else {
           [genericRequests addObject:request];
+        }
+      }
+      for (NSString *transactionID in legacyPurchases) {
+        NSURLRequest *legacy = legacyPurchases[transactionID];
+        NSURLRequest *keyed = purchases[transactionID];
+        NSString *legacyOwner = [self purchaseOwnerFromRequest:legacy];
+        NSString *keyedOwner = [self purchaseOwnerFromRequest:keyed];
+        BOOL needsLegacy = legacyOwner && (![legacyOwner isEqualToString:keyedOwner] ||
+          (![self purchaseRequestHasReceipt:keyed] && [self purchaseRequestHasReceipt:legacy]));
+        if (!keyed || needsLegacy) {
+          purchases[transactionID] = legacy;
         }
       }
       [self storePurchaseRequests:purchases];
@@ -917,16 +918,29 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 - (NSURLRequest *)legacyPurchaseRequestForTransactionId:(NSString *)transactionId {
   NSData *data = [self.localStorage loadObjectForKey:kStoredRequestsKey];
   id requests = data.length ? [QNKeyedArchiver unarchiveObjectWithData:data] : nil;
+  NSURLRequest *selected;
   if ([requests isKindOfClass:NSArray.class]) {
     for (NSURLRequest *request in requests) {
       if ([request isKindOfClass:NSURLRequest.class] &&
           [[self purchaseTransactionIDFromRequest:request] isEqualToString:transactionId] &&
           [self purchaseOwnerFromRequest:request]) {
-        return request;
+        selected = [self legacyPurchaseRequest:selected adding:request];
+        if ([self purchaseRequestHasReceipt:selected]) {
+          break;
+        }
       }
     }
   }
-  return nil;
+  return selected;
+}
+
+- (NSURLRequest *)legacyPurchaseRequest:(NSURLRequest *)selected adding:(NSURLRequest *)candidate {
+  NSString *owner = [self purchaseOwnerFromRequest:selected];
+  NSString *candidateOwner = [self purchaseOwnerFromRequest:candidate];
+  // Keep the first known owner. An earlier row can have no receipt.
+  BOOL suppliesMissingReceipt = [owner isEqualToString:candidateOwner] &&
+    ![self purchaseRequestHasReceipt:selected] && [self purchaseRequestHasReceipt:candidate];
+  return !selected || (candidateOwner && !owner) || suppliesMissingReceipt ? candidate : selected;
 }
 
 - (BOOL)purchaseRequestHasReceipt:(NSURLRequest *)request {
