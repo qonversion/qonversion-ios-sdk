@@ -186,6 +186,12 @@
   }
 }
 
+- (void)paymentQueue:(SKPaymentQueue *)queue removedTransactions:(NSArray<SKPaymentTransaction *> *)transactions {
+  if ([self.delegate respondsToSelector:@selector(handleRemovedTransactions:)]) {
+    [self.delegate handleRemovedTransactions:transactions];
+  }
+}
+
 - (void)paymentQueue:(nonnull SKPaymentQueue *)queue
  updatedTransactions:(nonnull NSArray<SKPaymentTransaction *> *)transactions {
   NSPredicate *predicate = [NSPredicate predicateWithBlock:^BOOL(id  _Nullable evaluatedObject, NSDictionary<NSString *,id> * _Nullable bindings) {

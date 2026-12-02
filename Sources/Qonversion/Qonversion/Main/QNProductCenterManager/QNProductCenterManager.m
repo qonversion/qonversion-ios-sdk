@@ -309,8 +309,8 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       NSUInteger publishedSequence = permissionsRefresh ? manager.publishedAccessSequence : manager.publishedLaunchSequence;
       obsolete = generation != manager.identityGeneration || sequence < publishedSequence;
       if (!obsolete) {
-        validatedPartialAccess = requestTrigger == QONRequestTriggerActualizePermissions &&
-          result.timestamp > 0 && result.entitlements.count > 0 &&
+        validatedPartialAccess = error && requestTrigger == QONRequestTriggerActualizePermissions &&
+          [manager hasValidLaunchTimestamp:data[@"timestamp"]] && [manager hasCompletePermissions:data[@"permissions"]] &&
           [result.uid isEqualToString:[manager.userInfoService obtainUserID]] &&
           !([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled);
         BOOL verifiedAccess = permissionsRefresh && (validatedPartialAccess ||
@@ -389,7 +389,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           completion(value, resultError);
         }
       };
-      run_block_on_main(deliver, result, error);
+      run_block_on_main(deliver, result, validatedPartialAccess ? nil : error);
     }
 
     if (error) {
@@ -1436,6 +1436,7 @@ identityGeneration:(NSUInteger)generation
         // This handles cases like Stripe users on iOS where the backend returns
         // valid entitlements (200 OK) but StoreKit throws an error due to empty Apple receipt.
         QONLaunchResult *launchResult = [[QONLaunchResult alloc] init];
+        NSDictionary *launchData = nil;
         if (dict) {
           QNMapperObject *mappedResult = [QNMapper mapperObjectFrom:dict];
           if (!mappedResult.error && [mappedResult.data isKindOfClass:NSDictionary.class]) {
@@ -1444,10 +1445,11 @@ identityGeneration:(NSUInteger)generation
                  [manager hasCompletePermissions:mappedResult.data[@"permissions"]] &&
                  [manager hasValidLaunchTimestamp:mappedResult.data[@"timestamp"]])) {
               launchResult = [QNMapper fillLaunchResult:mappedResult.data];
+              launchData = mappedResult.data;
             }
           }
         }
-        completion(launchResult, error, sequence, nil);
+        completion(launchResult, error, sequence, launchData);
         return;
       }
 
@@ -1663,7 +1665,7 @@ identityGeneration:(NSUInteger)generation
     if (transactionID) {
       self.transactionPurchaseScopes[transactionID] = scope;
       [self.settlingPurchaseIDs addObject:transactionID];
-      if (self.launchMode == QONLaunchModeSubscriptionManagement && scope.uid.length > 0 && ![scope.uid isEqual:savedOwner]) {
+      if (scope.uid.length > 0 && ![scope.uid isEqual:savedOwner]) {
         self.transactionOwnerUIDs[transactionID] = scope.uid;
         [self.persistentStorage storeObject:[self.transactionOwnerUIDs copy] forKey:kStoreKitTransactionOwners];
       }
@@ -1743,9 +1745,7 @@ identityGeneration:(NSUInteger)generation
     if (transactionID) {
       [self.settlingPurchaseIDs removeObject:transactionID];
       if (!purchaseError && self.launchMode == QONLaunchModeSubscriptionManagement) {
-        [self.transactionPurchaseScopes removeObjectForKey:transactionID];
-        [self.transactionOwnerUIDs removeObjectForKey:transactionID];
-        [self.persistentStorage storeObject:[self.transactionOwnerUIDs copy] forKey:kStoreKitTransactionOwners];
+        [self forgetPurchaseOwnerForTransactionID:transactionID];
       }
     }
     BOOL current = generation == self.identityGeneration && [uid isEqualToString:[self.userInfoService obtainUserID]];
@@ -1806,6 +1806,24 @@ identityGeneration:(NSUInteger)generation
   }
 }
 
+- (void)handleRemovedTransactions:(NSArray<SKPaymentTransaction *> *)transactions {
+  @synchronized (self) {
+    for (SKPaymentTransaction *transaction in transactions) {
+      if (transaction.transactionIdentifier.length > 0) {
+        [self forgetPurchaseOwnerForTransactionID:transaction.transactionIdentifier];
+      }
+    }
+  }
+}
+
+- (void)forgetPurchaseOwnerForTransactionID:(NSString *)transactionID {
+  [self.transactionPurchaseScopes removeObjectForKey:transactionID];
+  if (self.transactionOwnerUIDs[transactionID]) {
+    [self.transactionOwnerUIDs removeObjectForKey:transactionID];
+    [self.persistentStorage storeObject:[self.transactionOwnerUIDs copy] forKey:kStoreKitTransactionOwners];
+  }
+}
+
 - (BOOL)shouldCalculateEntitlementsForError:(NSError *)error {
   return (error.code >= kInternalServerErrorFirstCode && error.code <= kInternalServerErrorLastCode) || [QNUtils isConnectionError:error];
 }
@@ -1833,14 +1851,16 @@ identityGeneration:(NSUInteger)generation
         if (context.generation != manager.identityGeneration) {
           return;
         }
+        NSString *uid = [manager.userInfoService obtainUserID];
         __block NSURLRequest *request = [manager.apiClient purchaseRequestWith:product
                                                                    transaction:transaction
                                                                        receipt:receipt
                                                                purchaseOptions:nil
+                                                                        userID:uid
                                                                 requestTrigger:QONRequestTriggerSyncHistoricalData
                                                                     completion:^(NSDictionary *response, NSError *error) {
           dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf finishRestoredTransaction:transaction response:response error:error request:request
+            [weakSelf finishRestoredTransaction:transaction response:response error:error request:request userID:uid
                                       restoreContext:tracksNativeRestore ? context : nil];
           });
         }];
@@ -1850,18 +1870,22 @@ identityGeneration:(NSUInteger)generation
 }
 
 - (void)finishRestoredTransaction:(SKPaymentTransaction *)transaction response:(NSDictionary *)response error:(NSError *)error
-                         request:(NSURLRequest *)request restoreContext:(QNStoreKitRestoreContext *)context {
+                         request:(NSURLRequest *)request userID:(NSString *)uid restoreContext:(QNStoreKitRestoreContext *)context {
+  QNMapperObject *result = [QNMapper mapperObjectFrom:response];
+  id data = [result.data isKindOfClass:NSDictionary.class] ? result.data : nil;
+  BOOL wrongAccount = !error && !result.error && ![uid isEqual:data[@"uid"]];
   NSString *transactionID = transaction.transactionIdentifier;
   if (transactionID) {
-    if (error && [QNUtils shouldPurchaseRequestBeRetried:error]) {
-      [self.apiClient storeRequestForRetry:request transactionId:transactionID];
+    if (wrongAccount || [QNUtils shouldPurchaseRequestBeRetried:error]) {
+      if (request) {
+        [self.apiClient storeRequestForRetry:request transactionId:transactionID];
+      }
     } else {
       [self.apiClient removeStoredRequestForTransactionId:transactionID];
     }
   }
 
-  QNMapperObject *result = [QNMapper mapperObjectFrom:response];
-  if (!error && !result.error && self.launchMode == QONLaunchModeSubscriptionManagement) {
+  if (!error && !result.error && !wrongAccount && self.launchMode == QONLaunchModeSubscriptionManagement) {
     [self.storeKitService finishTransaction:transaction];
   }
   @synchronized (self) {
@@ -2207,6 +2231,9 @@ identityGeneration:(NSUInteger)generation
 
 - (BOOL)canCalculateRestoredEntitlements:(NSArray<SKPaymentTransaction *> *)transactions
                                 products:(NSArray<SKProduct *> *)products {
+  if (transactions.count == 0) {
+    return NO;
+  }
   NSMutableSet<NSString *> *storeProductIDs = [NSMutableSet new];
   for (SKProduct *product in products) {
     if (product.productIdentifier.length) {
