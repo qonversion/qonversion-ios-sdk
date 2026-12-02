@@ -2,6 +2,7 @@
 
 #import "QNUtils.h"
 #import "QONErrors.h"
+#import "Qonversion.h"
 #import "QNInternalConstants.h"
 
 @implementation QNUtils
@@ -124,7 +125,9 @@
     return NO;
   }
   
-  return [self isConnectionError:error] ||
+  BOOL unconfirmedResponse = [error.domain isEqualToString:QonversionErrorDomain] &&
+    (error.code == QONErrorCodeInternalError || error.code == QONErrorCodeResponseParsingFailed);
+  return unconfirmedResponse || [self isConnectionError:error] ||
     (error.code >= kInternalServerErrorFirstCode && error.code <= kInternalServerErrorLastCode);
 }
 

@@ -142,10 +142,15 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
         requestTrigger:(QONRequestTrigger)requestTrigger
             completion:(QNAPIClientDictCompletionHandler)completion {
   NSString *transactionID = purchaseInfo.transactionId;
-  NSString *owner = [self storedPurchaseOwnerForTransactionId:transactionID] ?: userID;
   NSDictionary *body = [self.requestSerializer purchaseInfo:purchaseInfo receipt:receipt];
-  NSDictionary *resultData = [self enrichParameters:body userID:owner];
-  NSURLRequest *request = [self.requestBuilder makePurchaseRequestWith:resultData requestTrigger:requestTrigger];
+  NSString *owner;
+  NSURLRequest *request;
+  @synchronized (self) {
+    owner = [self storedPurchaseOwnerForTransactionId:transactionID] ?: userID;
+    NSDictionary *resultData = [self enrichParameters:body userID:owner];
+    request = [self.requestBuilder makePurchaseRequestWith:resultData requestTrigger:requestTrigger];
+    [self storeRequestForRetry:request transactionId:transactionID];
+  }
 
   NSMutableDictionary *rateLimitParameters = [body mutableCopy];
   rateLimitParameters[@"q_uid"] = owner;
@@ -160,10 +165,8 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       id data = [response isKindOfClass:NSDictionary.class] ? response[@"data"] : nil;
       BOOL accepted = !error && [data isKindOfClass:NSDictionary.class] &&
         [response[@"success"] isEqual:@YES] && [owner isEqual:data[@"uid"]];
-      if (accepted) {
-        [self removeStoredRequestForTransactionId:transactionID];
-      } else if (!error || [QNUtils shouldPurchaseRequestBeRetried:error]) {
-        [self storeRequestForRetry:request transactionId:transactionID];
+      if (accepted || (error && ![QNUtils shouldPurchaseRequestBeRetried:error])) {
+        [self removeStoredPurchaseRequest:request transactionId:transactionID];
       }
       completion(response, accepted || error ? error : [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]);
     }];
@@ -379,13 +382,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
             return;
           }
         }
-        @synchronized (self) {
-          NSURLRequest *stored = [self storedPurchasesRequests][transactionId];
-          if ([stored isKindOfClass:NSURLRequest.class] && [stored isEqual:request] &&
-              [stored.HTTPBody isEqual:request.HTTPBody] && [stored.allHTTPHeaderFields isEqual:request.allHTTPHeaderFields]) {
-            [self removeStoredRequestForTransactionId:transactionId];
-          }
-        }
+        [self removeStoredPurchaseRequest:request transactionId:transactionId];
       }];
     }
   }
@@ -697,6 +694,19 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
   }
   
   return nil;
+}
+
+- (void)removeStoredPurchaseRequest:(NSURLRequest *)request transactionId:(NSString *)transactionId {
+  if (transactionId.length == 0) {
+    return;
+  }
+  @synchronized (self) {
+    NSURLRequest *stored = [self storedPurchasesRequests][transactionId];
+    if ([stored isKindOfClass:NSURLRequest.class] && [stored isEqual:request] &&
+        [stored.HTTPBody isEqual:request.HTTPBody] && [stored.allHTTPHeaderFields isEqual:request.allHTTPHeaderFields]) {
+      [self removeStoredRequestForTransactionId:transactionId];
+    }
+  }
 }
 
 - (void)removeStoredRequestForTransactionId:(NSString *)transactionId {

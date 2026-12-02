@@ -126,7 +126,6 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, assign) NSUInteger identityGeneration;
 @property (nonatomic, assign) NSUInteger launchSequence;
 @property (nonatomic, assign) NSUInteger activeOrdinaryLaunchSequence;
-@property (nonatomic, assign) QONRequestTrigger activeOrdinaryLaunchTrigger;
 @property (nonatomic, assign) NSUInteger publishedLaunchSequence;
 @property (nonatomic, assign) NSUInteger publishedProductsSequence;
 @property (nonatomic, assign) NSUInteger publishedOfferingsSequence;
@@ -141,6 +140,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, copy) NSString *activeIdentityUserID;
 @property (nonatomic, assign) BOOL unhandledLogoutAvailable;
 @property (nonatomic, assign) BOOL needsEntitlementRefresh;
+@property (nonatomic, assign) NSUInteger entitlementRefreshAfterSequence;
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QONUserInfoCompletionHandler> *> *pendingIdentityBlocks;
 
@@ -342,13 +342,17 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           if (verifiedAccess) {
             manager.publishedAccessSequence = MAX(manager.publishedAccessSequence, sequence);
           } else {
-            result.entitlements = [manager getActualEntitlementsForDefaultState:NO] ?: @{};
+            NSDictionary *cachedEntitlements = [manager getActualEntitlementsForDefaultState:NO];
+            result.entitlements = cachedEntitlements ?: @{};
+            if (requestTrigger == QONRequestTriggerInit && !cachedEntitlements) {
+              manager.needsEntitlementRefresh = YES;
+            }
           }
           [manager preserveCatalogInResult:result data:data sequence:sequence];
           [manager publishProductEntitlementRelation:data sequence:sequence];
           [manager storeLaunchResultIfNeeded:result storeAccess:verifiedAccess];
-          if (verifiedAccess && requestTrigger != QONRequestTriggerIdentify &&
-              !manager.identityInProgress && !manager.pendingIdentityUserID) {
+          if (verifiedAccess && sequence > manager.entitlementRefreshAfterSequence &&
+              (requestTrigger == QONRequestTriggerIdentify || (!manager.identityInProgress && !manager.pendingIdentityUserID))) {
             manager.needsEntitlementRefresh = NO;
           }
           manager.launchResult = result;
@@ -533,11 +537,6 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
             manager.needsEntitlementRefresh = YES;
             [manager launchWithTrigger:QONRequestTriggerIdentify completion:^(QONLaunchResult *result, NSError *error) {
               QNProductCenterManager *currentManager = weakSelf;
-              @synchronized (currentManager) {
-                if (!error && acceptedGeneration == currentManager.identityGeneration) {
-                  currentManager.needsEntitlementRefresh = NO;
-                }
-              }
               [currentManager finishIdentity:identityId generation:acceptedGeneration error:error];
             }];
             return;
@@ -591,10 +590,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   @synchronized (self) {
     BOOL hadIdentity = [self.userInfoService obtainCustomIdentityUserID].length > 0;
     BOOL changedUID = [self.identityManager logoutIfNeeded];
-    BOOL anonymousInitialization = !self.launchingFinished && self.activeOrdinaryLaunchSequence > 0 &&
-      self.activeOrdinaryLaunchTrigger == QONRequestTriggerInit && ![self isRestoringForIdentity] &&
-      !self.launchResult && !self.identityInProgress && !self.pendingIdentityUserID;
-    if (!hadIdentity && !changedUID && anonymousInitialization) {
+    if (!hadIdentity && !changedUID && !self.identityInProgress && !self.pendingIdentityUserID) {
       return;
     }
     [self advanceIdentityGeneration];
@@ -655,6 +651,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   self.productsRetryInProgress = NO;
   self.publishedAccessSequence = 0;
   self.publishedPurchaseSequence = 0;
+  self.entitlementRefreshAfterSequence = 0;
   NSMutableArray<QNRestoreCompletionHandler> *cancelled = [self.receiptRestoreBlocks mutableCopy];
   [cancelled addObjectsFromArray:[self takeHistoricalRestoreCompletions]];
   [self.receiptRestoreBlocks removeAllObjects];
@@ -840,7 +837,9 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
                            options:(QONPurchaseOptions *)options 
                         completion:(nonnull QONPurchaseResultCompletionHandler)completion {
   [self prepareDelayedPurchase:product options:options completion:completion];
-  [self loadProducts];
+  if (![self loadProducts] && self.launchingFinished) {
+    [self executeProductsBlocks];
+  }
 }
 
 - (void)handleDirectPurchaseForProduct:(QONProduct *)product 
@@ -1088,7 +1087,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
         self.publishedAccessSequence = sequence;
         self.publishedLaunchOutcomeSequence = MAX(self.publishedLaunchOutcomeSequence, sequence);
         self.entitlements = result.entitlements ?: @{};
-        if (!self.identityInProgress && !self.pendingIdentityUserID) {
+        if (sequence > self.entitlementRefreshAfterSequence && !self.identityInProgress && !self.pendingIdentityUserID) {
           self.needsEntitlementRefresh = NO;
         }
       }
@@ -1560,7 +1559,6 @@ identityGeneration:(NSUInteger)generation
     sequence = ++self.launchSequence;
     if (!identityLaunch) {
       self.activeOrdinaryLaunchSequence = sequence;
-      self.activeOrdinaryLaunchTrigger = requestTrigger;
       self.launchingFinished = NO;
     }
   }
@@ -1973,11 +1971,12 @@ identityGeneration:(NSUInteger)generation
   BOOL refreshAccess = NO;
   @synchronized (self) {
     NSString *storeID = product.productIdentifier;
-    ownsBuyer = buyer && self.purchasingBlocks[storeID] == buyer;
+    QNStoreKitPurchaseScope *pendingScope = self.pendingPurchaseScopes[storeID];
+    ownsBuyer = buyer && self.purchasingBlocks[storeID] == buyer && (!pendingScope || pendingScope == scope);
     if (ownsBuyer) {
       [self.purchasingBlocks removeObjectForKey:storeID];
     }
-    if (self.pendingPurchaseScopes[storeID] == scope) {
+    if (pendingScope == scope) {
       [self.pendingPurchaseScopes removeObjectForKey:storeID];
     }
     if (transactionID) {
@@ -2026,12 +2025,8 @@ identityGeneration:(NSUInteger)generation
   @synchronized (self) {
     BOOL ownerIsActive = [uid isEqualToString:[self.userInfoService obtainUserID]];
     current = generation == self.identityGeneration && ownerIsActive;
-    if (ownerIsActive && !current && !purchaseError) {
-      self.needsEntitlementRefresh = YES;
-      refreshAccess = [self isUserStable];
-    }
-    if (ownerIsActive && refreshAccess) {
-      [self actualizeEntitlements:^(NSDictionary *entitlements, NSError *refreshError) {}];
+    if (ownerIsActive && (refreshAccess || (!current && !purchaseError))) {
+      [self refreshEntitlementsForActiveOwner:uid];
       current = generation == self.identityGeneration && [uid isEqualToString:[self.userInfoService obtainUserID]];
     }
   }
@@ -2163,6 +2158,7 @@ identityGeneration:(NSUInteger)generation
 - (void)refreshEntitlementsForActiveOwner:(NSString *)uid {
   if ([uid isEqualToString:[self.userInfoService obtainUserID]]) {
     self.needsEntitlementRefresh = YES;
+    self.entitlementRefreshAfterSequence = self.launchSequence;
     if ([self isUserStable]) {
       [self actualizeEntitlements:^(NSDictionary *entitlements, NSError *error) {}];
     }
@@ -2250,7 +2246,7 @@ identityGeneration:(NSUInteger)generation
       self.publishedLaunchSequence = MAX(self.publishedLaunchSequence, sequence);
       self.publishedAccessSequence = sequence;
       self.publishedLaunchOutcomeSequence = MAX(self.publishedLaunchOutcomeSequence, sequence);
-      if (!self.identityInProgress && !self.pendingIdentityUserID) {
+      if (sequence > self.entitlementRefreshAfterSequence && !self.identityInProgress && !self.pendingIdentityUserID) {
         self.needsEntitlementRefresh = NO;
       }
       entitlements = result.entitlements ?: @{};
@@ -2432,9 +2428,11 @@ identityGeneration:(NSUInteger)generation
   @synchronized (self) {
     [self persistPaymentScope:[self scopeForAppStorePayment:acceptedPayment product:product]];
   }
-  dispatch_async(dispatch_get_main_queue(), ^{
-    [weakSelf.storeKitService enqueuePayment:acceptedPayment forProduct:product queue:queue];
-  });
+  if (self.storeKitService) {
+    [self.storeKitService enqueuePayment:acceptedPayment forProduct:product queue:queue];
+  } else {
+    [queue addPayment:[acceptedPayment copy]];
+  }
   return NO;
 }
 
