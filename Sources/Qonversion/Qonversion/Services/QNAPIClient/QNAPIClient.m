@@ -338,9 +338,22 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
   for (NSString *transactionId in unarchivedData.allKeys) {
     NSURLRequest *request = unarchivedData[transactionId];
     if ([request isKindOfClass:[NSURLRequest class]]) {
+      NSDictionary *body = request.HTTPBody ? [NSJSONSerialization JSONObjectWithData:request.HTTPBody options:0 error:nil] : nil;
+      id owner = [body isKindOfClass:NSDictionary.class] ? body[@"q_uid"] : nil;
       [self dataTaskWithRequest:request completion:^(id _Nullable dict, NSError * _Nullable error) {
-        if (![QNUtils shouldPurchaseRequestBeRetried:error] && ![QNUtils isConnectionError:error]) {
-          [self removeStoredRequestForTransactionId:transactionId];
+        if ([QNUtils shouldPurchaseRequestBeRetried:error] || [QNUtils isConnectionError:error]) {
+          return;
+        }
+        if (!error && [owner isKindOfClass:NSString.class] && [owner length] > 0) {
+          id data = [dict isKindOfClass:NSDictionary.class] ? dict[@"data"] : nil;
+          if (![data isKindOfClass:NSDictionary.class] || ![dict[@"success"] isEqual:@YES] || ![owner isEqual:data[@"uid"]]) {
+            return;
+          }
+        }
+        @synchronized (self) {
+          if ([[self storedPurchasesRequests][transactionId] isEqual:request]) {
+            [self removeStoredRequestForTransactionId:transactionId];
+          }
         }
       }];
     }

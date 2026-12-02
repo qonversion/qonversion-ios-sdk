@@ -1708,7 +1708,9 @@ identityGeneration:(NSUInteger)generation
   if (wrongAccount) {
     purchaseError = [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed];
   }
-  QONLaunchResult *launchResult = purchaseError ? nil : [QNMapper fillLaunchResult:data];
+  BOOL verifiedAccess = !purchaseError && [self hasValidLaunchTimestamp:data[@"timestamp"]] &&
+    [self hasCompletePermissions:data[@"permissions"]];
+  QONLaunchResult *launchResult = verifiedAccess ? [QNMapper fillLaunchResult:data] : nil;
 
   NSString *transactionID = transaction.transactionIdentifier;
   if (transactionID) {
@@ -1759,6 +1761,10 @@ identityGeneration:(NSUInteger)generation
       } else {
         purchaseResult = [QONPurchaseResult errorWithError:purchaseError];
       }
+    } else if (!verifiedAccess) {
+      // The purchase was accepted. Refresh its access separately.
+      refreshAccess = YES;
+      purchaseResult = [QONPurchaseResult errorWithError:[QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]];
     } else {
       self.publishedPurchaseSequence = MAX(self.publishedPurchaseSequence, sequence);
       if (sequence >= self.publishedAccessSequence) {
@@ -1929,17 +1935,7 @@ identityGeneration:(NSUInteger)generation
     BOOL cancelled = [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled;
     if (error && !cancelled && [self shouldCalculateEntitlementsForError:error]) {
       NSArray<SKProduct *> *products = [self.storeKitService getLoadedProducts] ?: @[];
-      NSMutableSet<NSString *> *requiredProductIDs = [NSMutableSet new];
-      for (SKPaymentTransaction *transaction in transactions) {
-        NSString *productIdentifier = transaction.payment.productIdentifier;
-        if (productIdentifier.length) {
-          [requiredProductIDs addObject:productIdentifier];
-        }
-      }
-      for (SKProduct *product in products) {
-        [requiredProductIDs removeObject:product.productIdentifier];
-      }
-      if (requiredProductIDs.count == 0) {
+      if ([self canCalculateRestoredEntitlements:transactions products:products]) {
         entitlements = [self calculateEntitlementsForRestoredTransactions:transactions products:products];
         error = nil;
       }
@@ -2208,6 +2204,43 @@ identityGeneration:(NSUInteger)generation
   return [self calculateEntitlementsForTransactions:resultTransactionsDict.allValues products:products];
 }
 
+- (BOOL)canCalculateRestoredEntitlements:(NSArray<SKPaymentTransaction *> *)transactions
+                                products:(NSArray<SKProduct *> *)products {
+  NSMutableSet<NSString *> *storeProductIDs = [NSMutableSet new];
+  for (SKProduct *product in products) {
+    if (product.productIdentifier.length) {
+      [storeProductIDs addObject:product.productIdentifier];
+    }
+  }
+  if (self.productsEntitlementsRelation.count == 0) {
+    [self actualizeFallbackData];
+    self.productsEntitlementsRelation = self.fallbackData.productsEntitlementsRelation;
+  }
+  NSDictionary<NSString *, QONProduct *> *catalog = [self catalogProductsByStoreID];
+  for (SKPaymentTransaction *transaction in transactions) {
+    NSString *storeID = transaction.payment.productIdentifier;
+    if (storeID.length == 0 || ![storeProductIDs containsObject:storeID]) {
+      return NO;
+    }
+    NSString *productID = catalog[storeID].qonversionID;
+    if (productID.length == 0 || ![self.productsEntitlementsRelation[productID] isKindOfClass:NSArray.class]) {
+      return NO;
+    }
+  }
+  return YES;
+}
+
+- (NSDictionary<NSString *, QONProduct *> *)catalogProductsByStoreID {
+  NSDictionary<NSString *, QONProduct *> *catalog = self.launchError ? [self getActualProducts] : self.launchResult.products;
+  NSMutableDictionary<NSString *, QONProduct *> *products = [NSMutableDictionary new];
+  for (QONProduct *product in catalog.allValues) {
+    if (product.storeID.length > 0) {
+      products[product.storeID] = product;
+    }
+  }
+  return products;
+}
+
 - (NSDictionary<NSString *, QONEntitlement *> *)calculateEntitlementsForTransactions:(NSArray<SKPaymentTransaction *> *)transactions
                                                                             products:(NSArray<SKProduct *> *)products {
   NSMutableDictionary<NSString *, QONEntitlement *> *resultEntitlements = [NSMutableDictionary new];
@@ -2217,13 +2250,7 @@ identityGeneration:(NSUInteger)generation
     productsMap[product.productIdentifier] = product;
   }
 
-  NSMutableDictionary<NSString *, QONProduct *> *qonversionProductsMap = [NSMutableDictionary new];
-  NSDictionary<NSString *, QONProduct *> *qonversionProducts = self.launchError ? [self getActualProducts] : self.launchResult.products;
-  for (QONProduct *value in qonversionProducts.allValues) {
-    if (value.storeID.length > 0) {
-      qonversionProductsMap[value.storeID] = value;
-    }
-  }
+  NSDictionary<NSString *, QONProduct *> *qonversionProductsMap = [self catalogProductsByStoreID];
 
   if (@available(iOS 11.2, macOS 10.13.2, watchOS 6.2, tvOS 11.2, *)) {
     for (SKPaymentTransaction *transaction in transactions) {
