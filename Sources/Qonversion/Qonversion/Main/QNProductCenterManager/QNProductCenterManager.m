@@ -2177,6 +2177,10 @@ identityGeneration:(NSUInteger)generation
           self.launchError = nil;
         }
         [self storeLaunchResultIfNeeded:launchResult];
+        if (sequence > self.entitlementRefreshAfterSequence && !self.identityInProgress && !self.pendingIdentityUserID) {
+          self.needsEntitlementRefresh = NO;
+          self.settlementAccessRefreshPending = NO;
+        }
       } else {
         entitlements = [self getActualEntitlementsForDefaultState:NO] ?: @{};
         refreshAccess = ![entitlements isEqualToDictionary:launchResult.entitlements];

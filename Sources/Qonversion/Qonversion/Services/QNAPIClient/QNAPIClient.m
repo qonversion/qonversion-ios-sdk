@@ -705,6 +705,11 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       return;
     }
     
+    if ([response isKindOfClass:NSHTTPURLResponse.class] &&
+        ((NSHTTPURLResponse *)response).statusCode == 429 && [weakSelf isPurchaseRequest:request]) {
+      completion(nil, [QONErrors errorWithQONErrorCode:QONErrorCodeApiRateLimitExceeded]);
+      return;
+    }
     NSError *responseError = [weakSelf internalErrorFromResponse:response];
     if (responseError) {
       completion(nil, responseError);
@@ -901,8 +906,12 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
   }
 }
 
+- (BOOL)isPurchaseRequest:(NSURLRequest *)request {
+  return [request.URL.path hasSuffix:[@"/" stringByAppendingString:kPurchaseEndpoint]];
+}
+
 - (NSString *)purchaseTransactionIDFromRequest:(NSURLRequest *)request {
-  if (![request.URL.path hasSuffix:[@"/" stringByAppendingString:kPurchaseEndpoint]]) {
+  if (![self isPurchaseRequest:request]) {
     return nil;
   }
   id purchase = [self requestBody:request][@"purchase"];

@@ -2837,6 +2837,22 @@
   [self waitForIdentityCallbacks];
   XCTAssertEqual(callbacks, 1u);
   XCTAssertNotNil(_manager.launchResult.entitlements[@"verified"]);
+  XCTAssertTrue([[_manager valueForKey:@"needsEntitlementRefresh"] boolValue]);
+
+  SKPaymentTransaction *nextPurchase = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([nextPurchase transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  NSDictionary *verified = @{@"success": @YES, @"data": @{
+    @"uid": @"installation_uid", @"timestamp": @3, @"permissions": @[@{@"id": @"new-access", @"active": @YES}]
+  }};
+  OCMExpect(([_mockClient purchaseRequestWith:product transaction:nextPurchase receipt:@"synthetic-receipt"
+                         purchaseOptions:nil userID:@"installation_uid" requestTrigger:QONRequestTriggerPurchase
+                             completion:[OCMArg invokeBlockWithArgs:verified, [NSNull null], nil]]));
+  OCMExpect([store finishTransaction:nextPurchase]);
+  [_manager handlePurchasedTransaction:nextPurchase forProduct:product];
+  [self waitForIdentityCallbacks];
+  [self waitForIdentityCallbacks];
+  XCTAssertTrue(_manager.launchResult.entitlements[@"new-access"].isActive);
+  XCTAssertFalse([[_manager valueForKey:@"needsEntitlementRefresh"] boolValue]);
   OCMVerifyAll(_mockClient);
   OCMVerifyAll(store);
   [store stopMocking];

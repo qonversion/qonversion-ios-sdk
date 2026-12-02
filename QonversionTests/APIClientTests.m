@@ -3,6 +3,7 @@
 #import "QNTestConstants.h"
 #import "QNAPIClient.h"
 #import "QNAPIConstants.h"
+#import "QNInternalConstants.h"
 #import "QNKeyedArchiver.h"
 #import "QNLocalStorage.h"
 #import "QNRequestSerializer.h"
@@ -95,6 +96,54 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   OCMVerifyAll(transport);
   XCTAssertEqualObjects([QNKeyedArchiver unarchiveObjectWithData:archive], (@[next]));
   [transport stopMocking];
+}
+
+- (void)testPurchaseReplayKeepsTheRequestOnHttpRateLimiting {
+  [self assertPurchaseReplayWithStatus:429 retainsRequest:YES];
+}
+
+- (void)testPurchaseReplayRemovesTheRequestOnForbiddenResponse {
+  [self assertPurchaseReplayWithStatus:403 retainsRequest:NO];
+}
+
+- (void)assertPurchaseReplayWithStatus:(NSInteger)statusCode retainsRequest:(BOOL)retainsRequest {
+  NSURL *url = [NSURL URLWithString:@"https://example.test/v1/user/purchase"];
+  NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+  request.HTTPMethod = @"POST";
+  request.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
+    @"q_uid": @"original_uid", @"purchase": @{@"transaction_id": @"transaction"}
+  } options:0 error:nil];
+  __block NSData *archive = [QNKeyedArchiver archivedDataWithObject:@{@"transaction": request}];
+  id storage = OCMProtocolMock(@protocol(QNLocalStorage));
+  _client.localStorage = storage;
+  OCMStub([storage loadObjectForKey:kKeyQUserDefaultsStoredPurchasesRequests]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value = archive;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([storage storeObject:OCMOCK_ANY forKey:kKeyQUserDefaultsStoredPurchasesRequests]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value;
+    [invocation getArgument:&value atIndex:2];
+    archive = value;
+  });
+  NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:statusCode HTTPVersion:@"HTTP/1.1" headerFields:@{}];
+  NSData *body = [NSJSONSerialization dataWithJSONObject:@{
+    @"error": @{@"message": @"Request did not complete", @"code": @"test"},
+    @"success": @NO
+  } options:0 error:nil];
+  OCMStub([_mockRequestSerializer addTryCountToHeader:OCMOCK_ANY request:request]).andReturn(request);
+  OCMExpect(([_mockSession dataTaskWithRequest:request
+                            completionHandler:[OCMArg invokeBlockWithArgs:body, response, [NSNull null], nil]]));
+
+  [_client processStoredRequests];
+
+  OCMVerifyAll(_mockSession);
+  NSDictionary *remaining = [QNKeyedArchiver unarchiveObjectWithData:archive];
+  if (retainsRequest) {
+    XCTAssertEqualObjects(remaining[@"transaction"], request);
+    XCTAssertEqualObjects([_client storedPurchaseOwnerForTransactionId:@"transaction"], @"original_uid");
+  } else {
+    XCTAssertNil(remaining[@"transaction"]);
+  }
 }
 
 - (void)testThatClientSendsRequest {
