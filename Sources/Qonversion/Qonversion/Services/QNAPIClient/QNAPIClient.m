@@ -711,7 +711,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     NSError *apiError = [weakSelf.errorsMapper errorFromRequestResult:dict];
 
     if (apiError) {
-      QONVERSION_LOG(@"❌ Request failed: %@, error: %@", request.URL, apiError);
+      QONVERSION_LOG(@"❌ SDK %@ request failed (error code %ld)", request.HTTPMethod, (long)apiError.code);
       completion(nil, apiError);
       return;
     }

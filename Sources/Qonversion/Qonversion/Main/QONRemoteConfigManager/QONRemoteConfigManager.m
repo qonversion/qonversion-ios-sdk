@@ -82,6 +82,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 
 - (void)userChangingRequestFailedWithError:(NSError *)error {
   NSMutableArray<QONRemoteConfigCompletionHandler> *completions = [NSMutableArray new];
+  NSMutableArray<QONRemoteConfigCancellationHandler> *waitingFailures = [NSMutableArray new];
   NSArray<QONRemoteConfigListRequestData *> *lists;
   @synchronized (self) {
     self.identityFailureGeneration++;
@@ -89,7 +90,12 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     for (QONRemoteConfigLoadingState *state in self.loadingStates.allValues) {
       state.retryBaseline = nil;
       [completions addObjectsFromArray:state.completions];
-      [completions addObjectsFromArray:state.completionsAwaitingStableUser];
+      for (NSUUID *requestID in state.requestIDsAwaitingStableUser) {
+        QONRemoteConfigCancellationHandler handler = [self takeActiveRequest:requestID];
+        if (handler) {
+          [waitingFailures addObject:handler];
+        }
+      }
       [state.completions removeAllObjects];
       [state.completionsAwaitingStableUser removeAllObjects];
       [state.requestIDsAwaitingStableUser removeAllObjects];
@@ -97,10 +103,13 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     lists = [self.listRequests copy];
     [self.listRequests removeAllObjects];
   }
-  if (completions.count + lists.count > 0) {
+  if (completions.count + waitingFailures.count + lists.count > 0) {
     dispatch_async(dispatch_get_main_queue(), ^{
       for (QONRemoteConfigCompletionHandler completion in completions) {
         completion(nil, error);
+      }
+      for (QONRemoteConfigCancellationHandler failure in waitingFailures) {
+        failure(error);
       }
       for (QONRemoteConfigListRequestData *request in lists) {
         request.completion(nil, error);
@@ -172,11 +181,11 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
   return [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil];
 }
 
-- (BOOL)takeActiveRequest:(NSUUID *)requestID {
+- (QONRemoteConfigCancellationHandler)takeActiveRequest:(NSUUID *)requestID {
   @synchronized (self) {
-    BOOL active = self.activeRequests[requestID] != nil;
+    QONRemoteConfigCancellationHandler handler = self.activeRequests[requestID];
     [self.activeRequests removeObjectForKey:requestID];
-    return active;
+    return handler;
   }
 }
 
@@ -217,47 +226,53 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     };
     run_block_on_main(deliver);
   };
-  BOOL isUserStable = [self.productCenterManager isUserStable];
   BOOL current;
   BOOL queued = NO;
   BOOL recheckStability = NO;
   NSError *identityError;
+  QONRemoteConfigCancellationHandler identityFailure;
   QONRemoteConfig *cachedConfig;
   NSArray<QONRemoteConfigCompletionHandler> *cachedWaiters;
   NSUInteger generationAtStart;
-  @synchronized (self) {
-    generationAtStart = self.cacheGeneration;
-    current = [self loadingStateForContextKey:contextKey] == loadingState;
-    if (!isUserStable && self.identityFailureGeneration != identityFailureGeneration) {
-      identityError = self.latestIdentityFailure;
-    }
-    if (current && !identityError) {
-      queued = !isUserStable || loadingState.isInProgress;
-      if (!isUserStable) {
-        recheckStability = YES;
-        [loadingState.completionsAwaitingStableUser addObject:completion];
-        [loadingState.requestIDsAwaitingStableUser addObject:requestID];
-      } else {
-        [loadingState.completions addObjectsFromArray:loadingState.completionsAwaitingStableUser];
-        [loadingState.completionsAwaitingStableUser removeAllObjects];
-        [loadingState.requestIDsAwaitingStableUser removeAllObjects];
+  QNProductCenterManager *productCenter = self.productCenterManager;
+  // The product center also takes this lock before changing targeting state.
+  @synchronized (productCenter) {
+    BOOL isUserStable = [productCenter isUserStable];
+    @synchronized (self) {
+      generationAtStart = self.cacheGeneration;
+      current = [self loadingStateForContextKey:contextKey] == loadingState;
+      if (!isUserStable && self.identityFailureGeneration != identityFailureGeneration) {
+        identityError = self.latestIdentityFailure;
+        identityFailure = [self takeActiveRequest:requestID];
       }
-      if (isUserStable && queued) {
-        [loadingState.completions addObject:completion];
-      } else if (!queued) {
-        cachedConfig = loadingState.loadedConfig;
-        if (cachedConfig) {
-          cachedWaiters = [loadingState.completions copy];
-          [loadingState.completions removeAllObjects];
-          loadingState.retryBaseline = nil;
+      if (current && !identityError) {
+        queued = !isUserStable || loadingState.isInProgress;
+        if (!isUserStable) {
+          recheckStability = YES;
+          [loadingState.completionsAwaitingStableUser addObject:completion];
+          [loadingState.requestIDsAwaitingStableUser addObject:requestID];
         } else {
-          loadingState.isInProgress = YES;
+          [loadingState.completions addObjectsFromArray:loadingState.completionsAwaitingStableUser];
+          [loadingState.completionsAwaitingStableUser removeAllObjects];
+          [loadingState.requestIDsAwaitingStableUser removeAllObjects];
+        }
+        if (isUserStable && queued) {
+          [loadingState.completions addObject:completion];
+        } else if (!queued) {
+          cachedConfig = loadingState.loadedConfig;
+          if (cachedConfig) {
+            cachedWaiters = [loadingState.completions copy];
+            [loadingState.completions removeAllObjects];
+            loadingState.retryBaseline = nil;
+          } else {
+            loadingState.isInProgress = YES;
+          }
         }
       }
     }
   }
   if (identityError) {
-    completion(nil, identityError);
+    run_block_on_main(identityFailure, identityError);
     return;
   }
   if (queued) {
@@ -323,7 +338,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
             // The only signal a developer gets that this is not a fresh
             // targeting evaluation — a silently served bundle would let a
             // stale-config loop ship unnoticed.
-            QONVERSION_LOG(@"⚠️ Serving the bundled fallback remote config for context key '%@' — not a fresh targeting evaluation (%@)", contextKey ?: @"", error.localizedDescription);
+            QONVERSION_LOG(@"⚠️ Serving the bundled fallback remote config (error code %ld)", (long)error.code);
             [weakSelf fireRemoteConfig:remoteConfig contextKey:contextKey loadingState:loadingState error:nil generation:generationAtStart isFallback:YES completion:completion];
           } else {
             [weakSelf fireRemoteConfig:nil contextKey:contextKey loadingState:loadingState error:error generation:generationAtStart isFallback:NO completion:completion];
@@ -437,48 +452,54 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
     run_block_on_main(request.completion, nil, [self targetingCancellationError]);
     return;
   }
-  if (![self.productCenterManager isUserStable]) {
-    if (queuedRequest) {
-      return;
-    }
-    BOOL queued;
-    NSError *identityError;
+  QNProductCenterManager *productCenter = self.productCenterManager;
+  NSUUID *requestID = [NSUUID UUID];
+  BOOL stable;
+  BOOL queued = NO;
+  BOOL registered = NO;
+  NSError *identityError;
+  NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *requestStates;
+  @synchronized (productCenter) {
+    stable = [productCenter isUserStable];
     @synchronized (self) {
-      if (self.identityFailureGeneration != identityFailureGeneration) {
-        identityError = self.latestIdentityFailure;
-      }
-      queued = self.loadingStates == states && !identityError;
-      if (queued) {
-        [self.listRequests addObject:request];
+      if (!stable) {
+        if (queuedRequest) {
+          return;
+        }
+        if (self.identityFailureGeneration != identityFailureGeneration) {
+          identityError = self.latestIdentityFailure;
+        }
+        queued = self.loadingStates == states && !identityError;
+        if (queued) {
+          [self.listRequests addObject:request];
+        }
+      } else {
+        if (queuedRequest) {
+          if (![self.listRequests containsObject:request]) {
+            return;
+          }
+          [self.listRequests removeObject:request];
+          requestStates = self.loadingStates;
+        } else {
+          requestStates = states;
+        }
+        registered = self.loadingStates == requestStates;
+        if (registered) {
+          self.activeRequests[requestID] = [^(NSError *error) { request.completion(nil, error); } copy];
+        }
       }
     }
+  }
+  if (!stable) {
     if (!queued) {
       run_block_on_main(request.completion, nil, identityError ?: [self targetingCancellationError]);
-    } else if ([self.productCenterManager isUserStable]) {
+    } else if ([productCenter isUserStable]) {
       [self handlePendingRequests];
     }
     return;
   }
 
   __weak QONRemoteConfigManager *weakSelf = self;
-  NSUUID *requestID = [NSUUID UUID];
-  BOOL registered;
-  NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *requestStates;
-  @synchronized (self) {
-    if (queuedRequest) {
-      if (![self.listRequests containsObject:request]) {
-        return;
-      }
-      [self.listRequests removeObject:request];
-      requestStates = self.loadingStates;
-    } else {
-      requestStates = states;
-    }
-    registered = self.loadingStates == requestStates;
-    if (registered) {
-      self.activeRequests[requestID] = [^(NSError *error) { request.completion(nil, error); } copy];
-    }
-  }
   if (!registered) {
     run_block_on_main(request.completion, nil, [self targetingCancellationError]);
     return;
@@ -634,7 +655,7 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
         // The bundled fallback is a local last-resort payload, not a fresh
         // targeting evaluation — deliver it without caching (see the
         // single-key path), so the next call retries the network.
-        QONVERSION_LOG(@"⚠️ Serving the bundled fallback remote config list — not a fresh targeting evaluation (%@)", error.localizedDescription);
+        QONVERSION_LOG(@"⚠️ Serving the bundled fallback remote config list (error code %ld)", (long)error.code);
         deliver(remoteConfigList, nil);
       } else {
         deliver(nil, error);

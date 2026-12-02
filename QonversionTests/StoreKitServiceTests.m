@@ -76,4 +76,32 @@
   [queue stopMocking];
 }
 
+- (void)testRemovedTransactionDoesNotResumeWhenItsProductArrives {
+  id delegate = OCMProtocolMock(@protocol(QNStoreKitServiceDelegate));
+  id queue = OCMClassMock([SKPaymentQueue class]);
+  OCMStub([queue defaultQueue]).andReturn(queue);
+  QNStoreKitService *service = [[QNStoreKitService alloc] initWithDelegate:delegate];
+  id product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"example");
+  id payment = OCMClassMock([SKPayment class]);
+  OCMStub([payment productIdentifier]).andReturn(@"example");
+  id pending = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([pending payment]).andReturn(payment);
+  OCMStub([pending transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  OCMStub([pending transactionIdentifier]).andReturn(@"transaction");
+  id removed = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([removed transactionIdentifier]).andReturn(@"transaction");
+  [service setValue:[@{@"example": @[pending]} mutableCopy] forKey:@"processingTransactions"];
+  OCMExpect([delegate handleRemovedTransactions:@[removed]]);
+  OCMExpect([delegate handleTransactionsWithUnavailableProducts:@[pending]]);
+  OCMReject([delegate handlePurchasedTransaction:pending forProduct:product]);
+
+  [(id<SKPaymentTransactionObserver>)service paymentQueue:queue removedTransactions:@[removed]];
+  XCTAssertEqual([[service valueForKey:@"processingTransactions"] count], 0u);
+  [service cacheProductAndProcessWaitingTransactions:product];
+
+  OCMVerifyAll(delegate);
+  [queue stopMocking];
+}
+
 @end

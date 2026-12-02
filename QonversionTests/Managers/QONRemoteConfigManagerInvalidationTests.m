@@ -693,6 +693,22 @@
   OCMVerifyAll(self.mockService);
 }
 
+- (void)testIdentityFailureKeepsTheOriginalErrorIfLogoutResetsTargetingBeforeDelivery {
+  OCMStub([self.mockProductCenterManager isUserStable]).andReturn(NO);
+  OCMReject([self.mockService loadRemoteConfig:OCMOCK_ANY completion:OCMOCK_ANY]);
+  NSError *identityError = [NSError errorWithDomain:@"test-identity" code:46 userInfo:nil];
+  XCTestExpectation *failed = [self expectationWithDescription:@"The queued request gets the original identity error"];
+  [self.manager obtainRemoteConfigWithContextKey:@"ctx" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertNil(config);
+    XCTAssertEqualObjects(error, identityError);
+    [failed fulfill];
+  }];
+  [self.manager userChangingRequestFailedWithError:identityError];
+  [self.manager userHasBeenChanged];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerifyAll(self.mockService);
+}
+
 - (void)testSingleConfigGetsAnIdentityErrorReportedDuringItsStabilityCheck {
   [self assertConfigGetsAnIdentityErrorReportedDuringItsStabilityCheckForList:NO];
 }

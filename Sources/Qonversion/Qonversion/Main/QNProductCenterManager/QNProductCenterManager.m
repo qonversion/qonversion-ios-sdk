@@ -358,9 +358,9 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
           if (verifiedAccess) {
             manager.publishedAccessSequence = MAX(manager.publishedAccessSequence, sequence);
           } else {
-            NSDictionary *cachedEntitlements = [manager getActualEntitlementsForDefaultState:NO];
-            result.entitlements = cachedEntitlements ?: @{};
-            if (!cachedEntitlements) {
+            NSDictionary *freshEntitlements = [manager getActualEntitlementsForDefaultState:YES];
+            result.entitlements = freshEntitlements ?: [manager getActualEntitlementsForDefaultState:NO] ?: @{};
+            if (!freshEntitlements) {
               manager.needsEntitlementRefresh = YES;
             }
           }
@@ -1303,7 +1303,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   NSError *resultError = error;
   NSUInteger generation;
   @synchronized (self) {
-    if (self.offeringsBlocks.count == 0) {
+    if (self.offeringsBlocks.count == 0 || ![self isUserStable]) {
       return;
     }
     blocks = [self.offeringsBlocks copy];
@@ -1316,7 +1316,14 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   }
   for (QONOfferingsCompletionHandler completion in blocks) {
     dispatch_block_t deliver = ^{
-      NSError *deliveryError = [self deliveryErrorForGeneration:generation error:resultError];
+      NSError *deliveryError;
+      @synchronized (self) {
+        if (generation == self.identityGeneration && ![self isUserStable]) {
+          [self offerings:completion];
+          return;
+        }
+        deliveryError = [self deliveryErrorForGeneration:generation error:resultError];
+      }
       completion(deliveryError ? nil : offerings, deliveryError);
     };
     run_block_on_main(deliver);
@@ -1348,7 +1355,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   NSError *resultError = error;
   NSUInteger generation;
   @synchronized (self) {
-    if (self.productsBlocks.count == 0) {
+    if (self.productsBlocks.count == 0 || ![self isUserStable]) {
       return;
     }
     blocks = [self.productsBlocks copy];
@@ -1366,7 +1373,14 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   }
   for (QONProductsCompletionHandler completion in blocks) {
     dispatch_block_t deliver = ^{
-      NSError *deliveryError = [self deliveryErrorForGeneration:generation error:resultError];
+      NSError *deliveryError;
+      @synchronized (self) {
+        if (generation == self.identityGeneration && ![self isUserStable]) {
+          [self.productsBlocks addObject:completion];
+          return;
+        }
+        deliveryError = [self deliveryErrorForGeneration:generation error:resultError];
+      }
       completion(deliveryError ? @{} : result, deliveryError);
     };
     run_block_on_main(deliver);
@@ -1420,7 +1434,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   @synchronized (self) {
     [self.productsBlocks addObject:completion];
     
-    if (self.productsLoading || self.identityInProgress) {
+    if (self.productsLoading || self.identityInProgress || [self isRestoringForIdentity]) {
       return;
     }
     
@@ -2575,11 +2589,13 @@ identityGeneration:(NSUInteger)generation
     NSTimeInterval cachedPermissionsTimestamp = [self cachedPermissionsTimestamp];
     BOOL isCacheOutdated = [QNUtils isPermissionsOutdatedForDefaultState:defaultState cacheDataTimeInterval:cachedPermissionsTimestamp cacheLifetime:self.cacheLifetime];
 
-    if (!isCacheOutdated) {
+    if (isCacheOutdated) {
+      return nil;
+    }
+    if (defaultState) {
       self.entitlements = entitlements;
     }
-
-    return self.entitlements;
+    return entitlements;
   }
 }
 

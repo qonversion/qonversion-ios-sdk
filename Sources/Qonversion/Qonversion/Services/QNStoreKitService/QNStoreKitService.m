@@ -182,8 +182,33 @@
 }
 
 - (void)paymentQueue:(SKPaymentQueue *)queue removedTransactions:(NSArray<SKPaymentTransaction *> *)transactions {
+  NSMutableSet<NSString *> *removedIDs = [NSMutableSet new];
+  for (SKPaymentTransaction *transaction in transactions) {
+    if (transaction.transactionIdentifier.length > 0) {
+      [removedIDs addObject:transaction.transactionIdentifier];
+    }
+  }
+  NSMutableArray<SKPaymentTransaction *> *discarded = [NSMutableArray new];
+  @synchronized (self) {
+    for (NSString *productID in self.processingTransactions.allKeys) {
+      NSArray<SKPaymentTransaction *> *pending = self.processingTransactions[productID];
+      NSMutableArray<SKPaymentTransaction *> *kept = [NSMutableArray new];
+      for (SKPaymentTransaction *transaction in pending) {
+        NSString *transactionID = transaction.transactionIdentifier;
+        if ([transactions containsObject:transaction] || (transactionID.length > 0 && [removedIDs containsObject:transactionID])) {
+          [discarded addObject:transaction];
+        } else {
+          [kept addObject:transaction];
+        }
+      }
+      self.processingTransactions[productID] = kept.count > 0 ? [kept copy] : nil;
+    }
+  }
   if ([self.delegate respondsToSelector:@selector(handleRemovedTransactions:)]) {
     [self.delegate handleRemovedTransactions:transactions];
+  }
+  if (discarded.count > 0 && [self.delegate respondsToSelector:@selector(handleTransactionsWithUnavailableProducts:)]) {
+    [self.delegate handleTransactionsWithUnavailableProducts:discarded];
   }
 }
 

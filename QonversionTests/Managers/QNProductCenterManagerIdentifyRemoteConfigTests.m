@@ -572,6 +572,61 @@
   [self waitForExpectationsWithTimeout:1 handler:nil];
 }
 
+- (void)testWarmOfferingsWaitForANativeRestoreOnTheSameAccount {
+  [self assertWarmOfferingsWaitForNativeRestoreWithUid:@"installation_uid"];
+}
+
+- (void)testWarmOfferingsAreCancelledAfterNativeRestoreSwitchesTheAccount {
+  [self assertWarmOfferingsWaitForNativeRestoreWithUid:@"restored_uid"];
+}
+
+- (void)assertWarmOfferingsWaitForNativeRestoreWithUid:(NSString *)restoredUID {
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  [_manager setApiClient:_mockClient];
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  QONOfferings *previousOfferings = OCMClassMock([QONOfferings class]);
+  _manager.launchResult = [QNMapper fillLaunchResult:@{@"uid": @"installation_uid", @"timestamp": @1}];
+  _manager.launchResult.offerings = previousOfferings;
+  QONProduct *catalogProduct = [QONProduct new];
+  catalogProduct.storeID = @"warm_sku";
+  catalogProduct.qonversionID = @"warm";
+  _manager.launchResult.products = @{@"warm": catalogProduct};
+  SKProduct *product = OCMClassMock([SKProduct class]);
+  OCMStub([store productAt:@"warm_sku"]).andReturn(product);
+  __block QNAPIClientDictCompletionHandler restoreReply;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerSyncHistoricalData completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler reply;
+    [invocation getArgument:&reply atIndex:3];
+    restoreReply = [reply copy];
+  });
+  [_manager restoreTransactions:nil];
+  XCTestExpectation *completed = [[XCTestExpectation alloc] initWithDescription:@"Offerings resolve after StoreKit restore"];
+  __block BOOL resolved = NO;
+  [_manager offerings:^(QONOfferings *offerings, NSError *error) {
+    if ([restoredUID isEqualToString:@"installation_uid"]) {
+      XCTAssertEqual(offerings, previousOfferings);
+      XCTAssertNil(error);
+    } else {
+      XCTAssertNil(offerings);
+      XCTAssertEqual(error.code, NSURLErrorCancelled);
+    }
+    resolved = YES;
+    [completed fulfill];
+  }];
+  [self waitForIdentityCallbacks];
+  XCTAssertFalse(resolved);
+  [_manager handleRestoreCompletedTransactionsFinished];
+  XCTAssertNotNil(restoreReply);
+  XCTAssertFalse(resolved);
+  if (restoreReply) {
+    restoreReply(@{@"success": @YES, @"data": @{@"uid": restoredUID, @"timestamp": @2, @"permissions": @[]}}, nil);
+  }
+  XCTAssertEqual([XCTWaiter waitForExpectations:@[completed] timeout:1], XCTWaiterResultCompleted);
+  [store stopMocking];
+}
+
 - (void)testProductWaiterResumesWhenNativeRestoreFails {
   _manager.launchingFinished = YES;
   id store = OCMClassMock([QNStoreKitService class]);
@@ -896,6 +951,36 @@
     called = YES;
   }];
   XCTAssertTrue(called);
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerifyAll(_mockClient);
+}
+
+- (void)testCatalogOnlyInitKeepsOfflineAccessSeparateFromFreshAccess {
+  [_manager setApiClient:_mockClient];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  QONEntitlement *previous = OCMClassMock([QONEntitlement class]);
+  OCMStub([previous isActive]).andReturn(YES);
+  OCMStub([_mockLocalStorage loadObjectForKey:kKeyQUserDefaultsPermissions]).andReturn(@{@"offline": previous});
+  OCMStub([_mockLocalStorage loadDoubleForKey:kKeyQUserDefaultsPermissionsTimestamp])
+    .andReturn(NSDate.date.timeIntervalSince1970 - 24 * 60 * 60);
+  NSDictionary *catalog = @{@"success": @YES, @"data": @{@"uid": @"installation_uid", @"timestamp": @1}};
+  OCMStub(([_mockClient launchRequest:QONRequestTriggerInit
+                          completion:[OCMArg invokeBlockWithArgs:catalog, [NSNull null], nil]]));
+  [_manager launchWithTrigger:QONRequestTriggerInit completion:nil];
+  XCTAssertEqual(_manager.launchResult.entitlements[@"offline"], previous);
+  XCTAssertNil([_manager valueForKey:@"entitlements"]);
+  NSDictionary *fresh = @{@"success": @YES, @"data": @{
+    @"uid": @"installation_uid", @"timestamp": @2, @"permissions": @[@{@"id": @"fresh", @"active": @YES}]
+  }};
+  OCMExpect(([_mockClient launchRequest:QONRequestTriggerActualizePermissions
+                          completion:[OCMArg invokeBlockWithArgs:fresh, [NSNull null], nil]]));
+  XCTestExpectation *completed = [self expectationWithDescription:@"Default access is verified again"];
+  [_manager checkEntitlements:^(NSDictionary *entitlements, NSError *error) {
+    XCTAssertNil(error);
+    XCTAssertNil(entitlements[@"offline"]);
+    XCTAssertTrue([entitlements[@"fresh"] isActive]);
+    [completed fulfill];
+  }];
   [self waitForExpectationsWithTimeout:1 handler:nil];
   OCMVerifyAll(_mockClient);
 }
