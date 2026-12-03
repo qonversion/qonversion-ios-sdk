@@ -382,19 +382,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 }
 
 - (void)processIdentity:(NSString *)identityId logoutCounter:(NSUInteger)logoutCounter repairToken:(NSUInteger)repairToken {
-  // The uid sent as anon_id is read under the lock with the validity check: an attempt
-  // that logout already invalidated sends no request, so it cannot bind the identity to
-  // the uid restored by logout (SUP3-239).
   __block NSString *currentUserID;
-  BOOL isCurrent = [self performIfCurrent:[self isIdentifyCurrent:logoutCounter repairToken:repairToken] writes:^{
-    currentUserID = [self.userInfoService obtainUserID];
-  }];
-  if (!isCurrent) {
-    return;
-  }
-
   __block __weak QNProductCenterManager *weakSelf = self;
-  [self.identityManager identify:identityId anonUserID:currentUserID completion:^(NSString *result, NSError * _Nullable error) {
+  QNIdentityCompletionHandler handleReply = ^(NSString *result, NSError * _Nullable error) {
     // A logout happened while this identify was in flight: logout already finished
     // the attempt, so its result must not touch the identity, the uid or the state
     // and callbacks of a newer identify (SUP3-239).
@@ -448,7 +438,42 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
         }
       }];
     }
-  }];
+  };
+
+  // The validity check, the uid sent as anon_id and the submission of the first request
+  // share one lock section, so a logout lands either before it (no request) or after the
+  // request was enqueued, which can still reach the server (SUP3-239). A reply delivered
+  // inline during submission (rate limit, critical error) is buffered and handled after
+  // the lock is released; network replies keep their own thread.
+  NSObject *submissionLock = [NSObject new];
+  __block BOOL isSubmitting = YES;
+  __block BOOL hasInlineReply = NO;
+  __block NSString *inlineResult;
+  __block NSError *inlineError;
+  BOOL (^isCurrent)(void) = [self isIdentifyCurrent:logoutCounter repairToken:repairToken];
+  @synchronized (self) {
+    if (!isCurrent()) {
+      return;
+    }
+    currentUserID = [self.userInfoService obtainUserID];
+    [self.identityManager identify:identityId anonUserID:currentUserID completion:^(NSString *result, NSError * _Nullable error) {
+      @synchronized (submissionLock) {
+        if (isSubmitting) {
+          hasInlineReply = YES;
+          inlineResult = result;
+          inlineError = error;
+          return;
+        }
+      }
+      handleReply(result, error);
+    }];
+  }
+  @synchronized (submissionLock) {
+    isSubmitting = NO;
+  }
+  if (hasInlineReply) {
+    handleReply(inlineResult, inlineError);
+  }
 }
 
 // The stored external identity only proves an applied identify when the uid moved off
@@ -1108,20 +1133,22 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 - (void)launch:(QONRequestTrigger)requestTrigger
      isCurrent:(nullable BOOL (^)(void))isCurrent
     completion:(void (^)(QONLaunchResult * _Nullable result, NSError * _Nullable error))completion {
-  NSUInteger launchSequence;
-  if (isCurrent) {
-    @synchronized (self) {
-      if (!isCurrent()) {
-        return;
-      }
+  // Both registration writes share one lock section, so a cancelled identify launch
+  // finishing in between cannot see the new sequence with launching still finished.
+  NSUInteger launchSequence = 0;
+  BOOL isInvalidated = NO;
+  @synchronized (self) {
+    isInvalidated = isCurrent && !isCurrent();
+    if (!isInvalidated) {
       _launchingFinished = NO;
       launchSequence = ++self.launchSequence;
     }
-  } else {
-    _launchingFinished = NO;
-    @synchronized (self) {
-      launchSequence = ++self.launchSequence;
-    }
+  }
+  if (isInvalidated) {
+    // Work queued behind the invalidated identify may have no other trigger: logout
+    // replays only while identify is in progress.
+    [self handlePendingRequests:nil];
+    return;
   }
   __block __weak QNProductCenterManager *weakSelf = self;
   [self.apiClient launchRequest:requestTrigger completion:^(NSDictionary * _Nullable dict, NSError * _Nullable error) {
@@ -1736,16 +1763,16 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     }
 
     // userInfo: can deliver later (after a launch, or after a hop to the main queue), so
-    // the attempt is checked again on the main queue right before the app sees it: after
-    // a logout the app gets the interruption error, not the previous account's user. The
-    // lock is held only for the check (SUP3-239).
+    // the attempt is checked again on the main queue right before each callback, since an
+    // earlier callback may log out: after a logout the app gets the interruption error,
+    // not the previous account's user. The lock is held only for the check (SUP3-239).
     BOOL (^isCurrent)(void) = [self isIdentifyCurrent:logoutCounter];
     NSError *interruptionError = [self identifyInterruptedByLogoutError];
     __block __weak QNProductCenterManager *weakSelf = self;
     [self userInfo:^(QONUser * _Nullable user, NSError * _Nullable error) {
         void (^deliver)(void) = ^{
-            BOOL isStillCurrent = [weakSelf performIfCurrent:isCurrent writes:^{}];
             for (QONUserInfoCompletionHandler completion in completions) {
+                BOOL isStillCurrent = [weakSelf performIfCurrent:isCurrent writes:^{}];
                 if (isStillCurrent) {
                     completion(user, error);
                 } else {

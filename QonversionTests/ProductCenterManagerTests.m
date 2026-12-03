@@ -862,6 +862,66 @@
   XCTAssertEqual(secondCalls, 1);
 }
 
+- (void)testIdentifySuccess_callbackLogsOut_laterCallbackGetsInterruption {
+  // Given: two callbacks wait for the same identify; the first one logs out
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  NSMutableArray *replies = [self captureIdentityReplies:@"user_1"];
+  __weak QNProductCenterManager *weakManager = _manager;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    [weakManager logout];
+  }];
+  __block NSUInteger secondCalls = 0;
+  __block QONUser *secondUser;
+  __block NSError *secondError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    secondCalls += 1;
+    secondUser = user;
+    secondError = error;
+  }];
+
+  // When
+  void (^reply)(NSString *, NSError *) = replies[0];
+  reply(@"QON_install", nil);
+
+  // Then: the second callback is rechecked after the first one logged out
+  XCTAssertEqual(secondCalls, 1);
+  XCTAssertNil(secondUser);
+  XCTAssertNotNil(secondError);
+}
+
+- (void)testIdentify_followUpLaunchCancelledBeforeStart_replaysQueuedWork {
+  // Given: an entitlements check queued behind identify, and a logout injected between
+  // the reply (which clears identityInProgress) and the follow-up launch start, so
+  // logout itself does not replay the queue
+  _manager.launchingFinished = YES;
+  OCMStub([_mockClient shared]).andReturn(_mockClient);
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  NSMutableArray *replies = [self captureIdentityReplies:@"user_1"];
+  id mockRemoteConfigManager = OCMClassMock([QONRemoteConfigManager class]);
+  _manager.remoteConfigManager = mockRemoteConfigManager;
+  __weak QNProductCenterManager *weakManager = _manager;
+  OCMStub([mockRemoteConfigManager userHasBeenChanged]).andDo(^(NSInvocation *invocation) {
+    [weakManager logout];
+  });
+  OCMReject([_mockClient launchRequest:QONRequestTriggerIdentify completion:[OCMArg any]]);
+  [_manager identify:@"user_1" completion:nil];
+  __block BOOL entitlementsDelivered = NO;
+  [_manager checkEntitlements:^(NSDictionary<NSString *, QONEntitlement *> * _Nonnull result, NSError * _Nullable error) {
+    entitlementsDelivered = YES;
+  }];
+  XCTAssertFalse(entitlementsDelivered);
+
+  // When: the reply switches the uid; the follow-up launch is cancelled before it starts
+  void (^reply)(NSString *, NSError *) = replies[0];
+  reply(@"QON_identified", nil);
+
+  // Then: the queued work is replayed
+  XCTAssertTrue(entitlementsDelivered);
+  OCMVerifyAll(_mockClient);
+  [mockRemoteConfigManager stopMocking];
+}
+
 - (void)testLogout_deliversCancelledCallbacksAfterLogoutStateChanges {
   // Given: identify(user_1) is in flight on a switched uid
   _manager.launchingFinished = YES;
