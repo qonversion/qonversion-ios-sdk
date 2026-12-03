@@ -82,34 +82,31 @@ typedef void (^QONRemoteConfigCancellationHandler)(NSError *error);
 }
 
 - (void)userChangingRequestFailedWithError:(NSError *)error {
-  NSMutableArray<QONRemoteConfigCompletionHandler> *completions = [NSMutableArray new];
-  NSMutableArray<QONRemoteConfigCancellationHandler> *waitingFailures = [NSMutableArray new];
+  NSArray<QONRemoteConfigCancellationHandler> *failures;
   NSArray<QONRemoteConfigListRequestData *> *lists;
   @synchronized (self) {
     self.identityFailureGeneration++;
     self.latestIdentityFailure = error;
-    for (QONRemoteConfigLoadingState *state in self.loadingStates.allValues) {
-      state.retryBaseline = nil;
-      [completions addObjectsFromArray:state.completions];
-      for (NSUUID *requestID in state.requestIDsAwaitingStableUser) {
-        QONRemoteConfigCancellationHandler handler = [self takeActiveRequest:requestID];
-        if (handler) {
-          [waitingFailures addObject:handler];
-        }
+    NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *cachedStates = [NSMutableDictionary new];
+    [self.loadingStates enumerateKeysAndObjectsUsingBlock:^(NSString *key, QONRemoteConfigLoadingState *state, BOOL *stop) {
+      if (state.loadedConfig) {
+        QONRemoteConfigLoadingState *cached = [QONRemoteConfigLoadingState new];
+        cached.loadedConfig = state.loadedConfig;
+        cachedStates[key] = cached;
       }
       [state.completions removeAllObjects];
       [state.completionsAwaitingStableUser removeAllObjects];
       [state.requestIDsAwaitingStableUser removeAllObjects];
-    }
+    }];
+    self.loadingStates = cachedStates;
+    failures = self.activeRequests.allValues;
+    [self.activeRequests removeAllObjects];
     lists = [self.listRequests copy];
     [self.listRequests removeAllObjects];
   }
-  if (completions.count + waitingFailures.count + lists.count > 0) {
+  if (failures.count > 0 || lists.count > 0) {
     dispatch_async(dispatch_get_main_queue(), ^{
-      for (QONRemoteConfigCompletionHandler completion in completions) {
-        completion(nil, error);
-      }
-      for (QONRemoteConfigCancellationHandler failure in waitingFailures) {
+      for (QONRemoteConfigCancellationHandler failure in failures) {
         failure(error);
       }
       for (QONRemoteConfigListRequestData *request in lists) {

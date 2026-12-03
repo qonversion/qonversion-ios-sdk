@@ -849,6 +849,40 @@
   OCMVerifyAll(self.mockService);
 }
 
+- (void)testJoinedConfigRequestsKeepTheIdentityErrorWhenLogoutRunsBeforeDelivery {
+  [self stubUserStableAndImmediatePropertiesFlush];
+  __block QONRemoteConfigCompletionHandler response;
+  OCMStub([self.mockService loadRemoteConfig:@"ctx" completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QONRemoteConfigCompletionHandler reply;
+    [invocation getArgument:&reply atIndex:3];
+    response = [reply copy];
+  });
+  NSError *identityError = [NSError errorWithDomain:@"test-identity" code:46 userInfo:nil];
+  XCTestExpectation *original = [self expectationWithDescription:@"The original request receives the identity failure"];
+  XCTestExpectation *joined = [self expectationWithDescription:@"The joined request receives the same failure"];
+  original.assertForOverFulfill = YES;
+  joined.assertForOverFulfill = YES;
+  [self.manager obtainRemoteConfigWithContextKey:@"ctx" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertNil(config);
+    XCTAssertEqualObjects(error, identityError);
+    [original fulfill];
+  }];
+  [self.manager obtainRemoteConfigWithContextKey:@"ctx" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertNil(config);
+    XCTAssertEqualObjects(error, identityError);
+    [joined fulfill];
+  }];
+  XCTAssertNotNil(response);
+  [self.manager userChangingRequestFailedWithError:identityError];
+  [self.manager userHasBeenChanged];
+  if (response) {
+    response([QONRemoteConfig new], nil);
+  }
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerify(times(1), [self.mockService loadRemoteConfig:@"ctx" completion:OCMOCK_ANY]);
+  XCTAssertNil(self.manager.loadingStates[@"ctx"].loadedConfig);
+}
+
 - (void)testConfigListKeepsTheIdentityErrorBetweenSnapshotAndRegistration {
   [self stubUserStableAndImmediatePropertiesFlush];
   NSError *identityError = [NSError errorWithDomain:@"test-identity" code:46 userInfo:nil];
