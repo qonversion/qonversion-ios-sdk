@@ -64,8 +64,8 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
 @property (nonatomic, copy) NSArray<NSString *> *retriableRequests;
 @property (nonatomic, copy) NSArray<NSNumber *> *criticalErrorCodes;
 @property (nonatomic, strong) NSError *criticalError;
-@property (nonatomic, assign) NSTimeInterval purchaseConnectionRetryDelay;
-@property (nonatomic, assign) BOOL purchaseConnectionReplayScheduled;
+@property (nonatomic, assign) NSTimeInterval storedPurchaseRetryDelay;
+@property (nonatomic, assign) BOOL storedPurchaseReplayScheduled;
 @property (nonatomic, copy) NSString *version;
 
 @end
@@ -209,6 +209,9 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
                            completion:^(NSError *rateLimitError) {
     if (rateLimitError) {
       [self completePurchaseRequestForTransactionID:transactionID response:nil error:rateLimitError completion:completion];
+      if (transactionID.length > 0) {
+        [self scheduleStoredPurchaseReplayStartingAfter:1];
+      }
       return;
     }
     [self updatePurchaseRetry:request transactionID:transactionID replacing:archivedAtAdmission];
@@ -278,6 +281,9 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
                            completion:^(NSError *rateLimitError) {
     if (rateLimitError != nil) {
       [self completePurchaseRequestForTransactionID:transactionID response:nil error:rateLimitError completion:completion];
+      if (transactionID.length > 0) {
+        [self scheduleStoredPurchaseReplayStartingAfter:1];
+      }
       return;
     }
 
@@ -672,7 +678,7 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
       self.replayingStoredPurchases[transactionID] = followUp;
     } else {
       if (accepted) {
-        self.purchaseConnectionRetryDelay = 0;
+        self.storedPurchaseRetryDelay = 0;
         if (acknowledgedReplay) {
           [self storeAcknowledgedPurchaseOwner:owner transactionID:transactionID];
         }
@@ -1365,7 +1371,7 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
   NSString *transactionID = [self purchaseTransactionIDFromRequest:request];
   if (transactionID) {
     [self keepPurchaseRequestIfNotStored:request transactionID:transactionID];
-    [self schedulePurchaseReplayAfterConnectionFailure];
+    [self scheduleStoredPurchaseReplayStartingAfter:5];
     return;
   }
   NSURLComponents *components = [NSURLComponents componentsWithString:request.URL.absoluteString];
@@ -1382,26 +1388,25 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
   }
 }
 
-- (void)schedulePurchaseReplayAfterConnectionFailure {
+- (void)scheduleStoredPurchaseReplayStartingAfter:(NSTimeInterval)delay {
   @synchronized (self) {
-    if (self.purchaseConnectionReplayScheduled || ![self storedPurchasesRequests].count) {
+    if (self.storedPurchaseReplayScheduled || ![self storedPurchasesRequests].count) {
       return;
     }
-    self.purchaseConnectionReplayScheduled = YES;
-    self.purchaseConnectionRetryDelay = self.purchaseConnectionRetryDelay > 0 ?
-      MIN(self.purchaseConnectionRetryDelay * 2, 60) : 5;
+    self.storedPurchaseReplayScheduled = YES;
+    self.storedPurchaseRetryDelay = MAX(delay, MIN(self.storedPurchaseRetryDelay * 2, 60));
     __weak QNAPIClient *weakSelf = self;
-    [self schedulePurchaseConnectionRetry:^{
+    [self scheduleStoredPurchaseRetry:^{
       QNAPIClient *client = weakSelf;
       @synchronized (client) {
-        client.purchaseConnectionReplayScheduled = NO;
+        client.storedPurchaseReplayScheduled = NO;
       }
       [client processStorePurchasesRequests];
-    } afterDelay:self.purchaseConnectionRetryDelay];
+    } afterDelay:self.storedPurchaseRetryDelay];
   }
 }
 
-- (void)schedulePurchaseConnectionRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay {
+- (void)scheduleStoredPurchaseRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay {
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), retry);
 }
 

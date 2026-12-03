@@ -17,7 +17,7 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
 - (NSDictionary *)enrichParameters:(NSDictionary *)parameters;
 - (void)storeRequestIfNeeded:(NSURLRequest *)request;
 - (void)schedulePurchaseRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay;
-- (void)schedulePurchaseConnectionRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay;
+- (void)scheduleStoredPurchaseRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay;
 - (NSDate *)purchaseRetryDate;
 
 - (void)dataTaskWithRequest:(NSURLRequest *)request
@@ -459,7 +459,7 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   });
   id mockClient = OCMPartialMock(_client);
   __block dispatch_block_t scheduledConnectionRetry;
-  OCMStub([mockClient schedulePurchaseConnectionRetry:OCMOCK_ANY afterDelay:5]).andDo(^(NSInvocation *invocation) {
+  OCMStub([mockClient scheduleStoredPurchaseRetry:OCMOCK_ANY afterDelay:5]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained dispatch_block_t retry;
     [invocation getArgument:&retry atIndex:2];
     scheduledConnectionRetry = [retry copy];
@@ -542,7 +542,10 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
         @"success": @YES, @"data": @{@"uid": @"original_uid"}
       } options:0 error:nil];
       NSHTTPURLResponse *ok = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil];
-      reply(accepted, ok, nil);
+      XCTAssertNotNil(reply);
+      if (reply) {
+        reply(accepted, ok, nil);
+      }
       XCTAssertNil([QNKeyedArchiver unarchiveObjectWithData:archive][@"transaction"]);
     }
   }

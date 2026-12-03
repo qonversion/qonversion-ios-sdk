@@ -65,6 +65,7 @@
 @interface QNAPIClient (SettlementTestPrivate)
 - (void)processDictRequest:(NSURLRequest *)request completion:(QNAPIClientDictCompletionHandler)completion;
 - (void)schedulePurchaseRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay;
+- (void)scheduleStoredPurchaseRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay;
 - (NSDate *)purchaseRetryDate;
 - (void)processStorePurchasesRequests;
 - (void)storeRequestIfNeeded:(NSURLRequest *)request;
@@ -3038,7 +3039,7 @@
   [self assertUnconfirmedPurchaseRemainsAvailableForRetry:@{@"success": @YES} requestError:nil];
 }
 
-- (void)testRateLimitedApiRedeliveryKeepsTheExistingWireRequest {
+- (void)testLocallyRateLimitedRequestReplaysItsExistingWireRequest {
   QNAPIClient *client = [QNAPIClient new];
   client.localStorage = _mockLocalStorage;
   [client setBaseURL:@"https://example.test/"];
@@ -3047,9 +3048,16 @@
   original.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
     @"q_uid": @"original_uid", @"receipt": @"original-receipt", @"purchase": @{@"transaction_id": @"transaction"}
   } options:0 error:nil];
-  NSData *archived = [QNKeyedArchiver archivedDataWithObject:@{@"transaction": [original copy]}];
-  OCMStub([_mockLocalStorage loadObjectForKey:kKeyQUserDefaultsStoredPurchasesRequests]).andReturn(archived);
-  OCMReject([_mockLocalStorage storeObject:OCMOCK_ANY forKey:kKeyQUserDefaultsStoredPurchasesRequests]);
+  __block NSData *archived = [QNKeyedArchiver archivedDataWithObject:@{@"transaction": [original copy]}];
+  OCMStub([_mockLocalStorage loadObjectForKey:kKeyQUserDefaultsStoredPurchasesRequests]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value = archived;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([_mockLocalStorage storeObject:OCMOCK_ANY forKey:kKeyQUserDefaultsStoredPurchasesRequests]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value;
+    [invocation getArgument:&value atIndex:2];
+    archived = value;
+  });
   NSError *rateLimit = [QONErrors errorWithQONErrorCode:QONErrorCodeApiRateLimitExceeded];
   id limiter = OCMClassMock([QONRateLimiter class]);
   OCMExpect(([limiter validateRateLimit:QONRateLimitedRequestTypePurchase params:OCMOCK_ANY
@@ -3057,15 +3065,32 @@
   [client setValue:limiter forKey:@"rateLimiter"];
   id transport = OCMPartialMock(client);
   OCMReject([transport processDictRequest:OCMOCK_ANY completion:OCMOCK_ANY]);
-  __block BOOL returnedError = NO;
+  __block dispatch_block_t scheduledReplay;
+  OCMExpect([transport scheduleStoredPurchaseRetry:OCMOCK_ANY afterDelay:1]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained dispatch_block_t retry;
+    [invocation getArgument:&retry atIndex:2];
+    scheduledReplay = [retry copy];
+  });
+  __block NSUInteger callbacks = 0;
   [client purchaseRequestWith:@{@"purchase": @{@"transaction_id": @"transaction"}, @"receipt": @"later-receipt"}
                requestTrigger:QONRequestTriggerPurchase completion:^(NSDictionary *response, NSError *error) {
     XCTAssertNil(response);
     XCTAssertEqualObjects(error, rateLimit);
-    returnedError = YES;
+    callbacks++;
   }];
-  XCTAssertTrue(returnedError);
+  XCTAssertEqual(callbacks, 1u);
   XCTAssertEqualObjects([client storedPurchaseOwnerForTransactionId:@"transaction"], @"original_uid");
+  XCTAssertEqualObjects([QNKeyedArchiver unarchiveObjectWithData:archived][@"transaction"], original);
+  XCTAssertNotNil(scheduledReplay);
+  NSDictionary *accepted = @{@"success": @YES, @"data": @{@"uid": @"original_uid"}};
+  OCMExpect(([transport dataTaskWithRequest:[OCMArg checkWithBlock:^BOOL(NSURLRequest *request) {
+    return [request.HTTPBody isEqualToData:original.HTTPBody];
+  }] completion:[OCMArg invokeBlockWithArgs:accepted, [NSNull null], nil]]));
+  if (scheduledReplay) {
+    scheduledReplay();
+  }
+  XCTAssertEqual(callbacks, 1u);
+  XCTAssertNil([client storedPurchaseOwnerForTransactionId:@"transaction"]);
   OCMVerifyAll(limiter);
   OCMVerifyAll(transport);
   OCMVerifyAll(_mockLocalStorage);
