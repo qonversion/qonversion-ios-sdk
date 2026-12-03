@@ -3368,14 +3368,18 @@
 }
 
 - (void)testCatalogRequestsMadeDuringIdentifyUseTheNewAccountsOfferings {
-  [self assertIdentifyLoadsTheNewAccountsOfferingsWithSeparateCatalog:NO];
+  [self assertIdentifyLoadsTheNewAccountsOfferingsWithSeparateCatalog:NO superseded:NO];
 }
 
 - (void)testMissingOfferingsAfterIdentifyLoadWhenProductsAreAlreadyAvailable {
-  [self assertIdentifyLoadsTheNewAccountsOfferingsWithSeparateCatalog:YES];
+  [self assertIdentifyLoadsTheNewAccountsOfferingsWithSeparateCatalog:YES superseded:NO];
 }
 
-- (void)assertIdentifyLoadsTheNewAccountsOfferingsWithSeparateCatalog:(BOOL)separateCatalog {
+- (void)testSupersededOfferingsRetryStillCompletesItsWaiters {
+  [self assertIdentifyLoadsTheNewAccountsOfferingsWithSeparateCatalog:YES superseded:YES];
+}
+
+- (void)assertIdentifyLoadsTheNewAccountsOfferingsWithSeparateCatalog:(BOOL)separateCatalog superseded:(BOOL)superseded {
   [_manager setApiClient:_mockClient];
   _manager.launchingFinished = YES;
   __block NSString *activeUID = @"installation_uid";
@@ -3413,8 +3417,13 @@
     [productsFinished fulfill];
   }];
   [_manager offerings:^(QONOfferings *offerings, NSError *error) {
-    XCTAssertNil(error);
-    XCTAssertEqualObjects(offerings.main.identifier, @"linked-offering");
+    if (superseded) {
+      XCTAssertNil(offerings);
+      XCTAssertEqual(error.code, QONErrorCodeOfferingsNotAvailable);
+    } else {
+      XCTAssertNil(error);
+      XCTAssertEqualObjects(offerings.main.identifier, @"linked-offering");
+    }
     callbacks++;
     [offeringsFinished fulfill];
   }];
@@ -3435,7 +3444,22 @@
     XCTAssertEqual([XCTWaiter waitForExpectations:@[catalogRequested] timeout:1], XCTWaiterResultCompleted);
     XCTAssertEqual(callbacks, 1u);
     XCTAssertNotNil(catalogReply);
-    if (catalogReply) {
+    if (superseded) {
+      NSDictionary *freshAccess = @{@"success": @YES, @"data": @{
+        @"uid": @"linked_uid", @"timestamp": @3, @"permissions": @[]
+      }};
+      OCMExpect(([_mockClient launchRequest:QONRequestTriggerActualizePermissions
+                              completion:[OCMArg invokeBlockWithArgs:freshAccess, [NSNull null], nil]]));
+      XCTestExpectation *refreshed = [[XCTestExpectation alloc] initWithDescription:@"Newer access supersedes the catalog outcome"];
+      [_manager launchWithTrigger:QONRequestTriggerActualizePermissions completion:^(QONLaunchResult *result, NSError *error) {
+        XCTAssertNil(error);
+        [refreshed fulfill];
+      }];
+      XCTAssertEqual([XCTWaiter waitForExpectations:@[refreshed] timeout:1], XCTWaiterResultCompleted);
+      if (catalogReply) {
+        catalogReply(nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil]);
+      }
+    } else if (catalogReply) {
       catalogReply(@{@"success": @YES, @"data": @{@"uid": @"linked_uid", @"offerings": offerings}}, nil);
     }
   }

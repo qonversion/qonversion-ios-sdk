@@ -456,6 +456,11 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (void)launchWithTrigger:(QONRequestTrigger)requestTrigger completion:(nullable QONLaunchCompletionHandler)completion {
+  [self launchWithTrigger:requestTrigger completion:completion completesObsoleteCatalog:NO];
+}
+
+- (void)launchWithTrigger:(QONRequestTrigger)requestTrigger completion:(nullable QONLaunchCompletionHandler)completion
+  completesObsoleteCatalog:(BOOL)completesObsoleteCatalog {
   __weak QNProductCenterManager *weakSelf = self;
   NSUInteger generation;
   @synchronized (self) {
@@ -601,10 +606,22 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
             run_block_on_main(deliver);
           }
         } else {
+          QONLaunchResult *latestCatalog = nil;
+          NSError *latestError = nil;
+          BOOL completesCatalog = NO;
           @synchronized (manager) {
             if (generation == manager.identityGeneration) {
-              manager.productsRetryInProgress = NO;
+              if (completesObsoleteCatalog && completion) {
+                completesCatalog = YES;
+                latestCatalog = manager.launchResult;
+                latestError = manager.launchError;
+              } else {
+                manager.productsRetryInProgress = NO;
+              }
             }
+          }
+          if (completesCatalog) {
+            run_block_on_main(completion, latestCatalog ?: [QONLaunchResult new], latestError);
           }
         }
         [manager handlePendingRequests:nil];
@@ -1851,7 +1868,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
         [manager executeOfferingsBlocksWithError:cancelled ? error : nil];
       }
     }
-  }];
+  } completesObsoleteCatalog:YES];
   return YES;
 }
 

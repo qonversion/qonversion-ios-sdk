@@ -80,6 +80,44 @@
   [queue stopMocking];
 }
 
+- (void)testCatalogSuccessSuppressesAnUnavailableCallbackQueuedByAnotherThread {
+  id delegate = OCMProtocolMock(@protocol(QNStoreKitServiceDelegate));
+  id queue = OCMClassMock([SKPaymentQueue class]);
+  OCMStub([queue defaultQueue]).andReturn(queue);
+  QNStoreKitService *service = [[QNStoreKitService alloc] initWithDelegate:delegate];
+  id product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"example");
+  id payment = OCMClassMock([SKPayment class]);
+  OCMStub([payment productIdentifier]).andReturn(@"example");
+  id transaction = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([transaction payment]).andReturn(payment);
+  OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  id failedRequest = OCMClassMock([SKProductsRequest class]);
+  [service setValue:[@{@"example": @[transaction]} mutableCopy] forKey:@"processingTransactions"];
+  [service setValue:[@{@"example": failedRequest} mutableCopy] forKey:@"productRequests"];
+  [[service valueForKey:@"retriedProductLookups"] addObject:@"example"];
+  OCMExpect([delegate handlePurchasedTransaction:transaction forProduct:product]);
+
+  NSError *offline = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil];
+  dispatch_semaphore_t backgroundFinished = dispatch_semaphore_create(0);
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    @try {
+      [(id<SKRequestDelegate>)service request:failedRequest didFailWithError:offline];
+    } @finally {
+      dispatch_semaphore_signal(backgroundFinished);
+    }
+  });
+  XCTAssertEqual(dispatch_semaphore_wait(backgroundFinished, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)), 0);
+  [service cacheProductAndProcessWaitingTransactions:product];
+  XCTestExpectation *processed = [self expectationWithDescription:@"The queued failure has passed through the metadata owner"];
+  dispatch_async(dispatch_get_main_queue(), ^{ [processed fulfill]; });
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  OCMVerifyAll(delegate);
+  OCMVerify(times(1), [delegate handlePurchasedTransaction:transaction forProduct:product]);
+  OCMVerify(never(), [delegate handleTransactionsWithUnavailableProducts:OCMOCK_ANY]);
+  [queue stopMocking];
+}
+
 - (void)testPendingPurchaseRetriesProductLookupAfterFailure {
   [self assertTransactionMetadataRetryWithState:SKPaymentTransactionStatePurchased secondFailure:NO];
 }

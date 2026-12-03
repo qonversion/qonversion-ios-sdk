@@ -115,6 +115,12 @@ static const NSTimeInterval kProductLookupRetryDelay = 1;
 }
 
 - (void)enqueuePayment:(SKPayment *)payment forProduct:(SKProduct *)product queue:(SKPaymentQueue *)queue {
+  if (!NSThread.isMainThread) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [self enqueuePayment:payment forProduct:product queue:queue];
+    });
+    return;
+  }
   @synchronized (self) {
     self->_purchasingCurrently = product.productIdentifier;
   }
@@ -295,6 +301,12 @@ static const NSTimeInterval kProductLookupRetryDelay = 1;
 // MARK: - SKProductsRequestDelegate
 
 - (void)productsRequest:(nonnull SKProductsRequest *)request didReceiveResponse:(nonnull SKProductsResponse *)response {
+  if (!NSThread.isMainThread) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [self productsRequest:request didReceiveResponse:response];
+    });
+    return;
+  }
   if (response.invalidProductIdentifiers.count > 0) {
     QONVERSION_LOG(@"❌ Invalid store products identifiers: %@", response.invalidProductIdentifiers);
   }
@@ -405,6 +417,12 @@ static const NSTimeInterval kProductLookupRetryDelay = 1;
 
 - (void)request:(SKRequest *)request didFailWithError:(NSError *)error {
   if ([request isKindOfClass:SKProductsRequest.class]) {
+    if (!NSThread.isMainThread) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        [self request:request didFailWithError:error];
+      });
+      return;
+    }
     [self notifyTransactionsWithoutProductForRequest:(SKProductsRequest *)request];
     if (request == self.productsRequest && [self.delegate respondsToSelector:@selector(handleProductsRequestFailed:)]) {
       [self.delegate handleProductsRequestFailed:error];
