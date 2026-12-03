@@ -65,15 +65,20 @@ static const NSTimeInterval kProductLookupRetryDelay = 1;
 }
 
 - (SKPaymentTransaction *)unfinishedPaymentForProduct:(NSString *)productID {
+  SKPaymentTransaction *pending = nil;
   for (SKPaymentTransaction *transaction in [SKPaymentQueue defaultQueue].transactions) {
+    if (![productID isEqualToString:transaction.payment.productIdentifier]) {
+      continue;
+    }
     SKPaymentTransactionState state = transaction.transactionState;
-    BOOL unfinishedPayment = state == SKPaymentTransactionStatePurchasing || state == SKPaymentTransactionStateDeferred ||
-      state == SKPaymentTransactionStatePurchased;
-    if (unfinishedPayment && [productID isEqualToString:transaction.payment.productIdentifier]) {
+    if (state == SKPaymentTransactionStatePurchased) {
       return transaction;
     }
+    if (!pending && (state == SKPaymentTransactionStatePurchasing || state == SKPaymentTransactionStateDeferred)) {
+      pending = transaction;
+    }
   }
-  return nil;
+  return pending;
 }
 
 - (SKPaymentTransaction *)unfinishedTransactionWithID:(NSString *)transactionID {

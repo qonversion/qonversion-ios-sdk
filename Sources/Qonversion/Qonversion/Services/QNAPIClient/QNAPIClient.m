@@ -289,13 +289,8 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
 
     [self updatePurchaseRetry:request transactionID:transactionID replacing:archivedAtAdmission];
     [self processDictRequest:request completion:^(NSDictionary *response, NSError *error) {
-      BOOL terminalReceiptError = transactionID.length > 0 && error && ![QNUtils shouldPurchaseRequestBeRetried:error];
-      if (error.userInfo[kPurchaseRetryDelay] || terminalReceiptError) {
-        [self finishSentPurchase:request transactionID:transactionID response:response error:error
-              attemptedReceipts:nil allowsRateLimitRetry:YES completion:completion];
-      } else {
-        [self completePurchaseRequestForTransactionID:transactionID response:response error:error completion:completion];
-      }
+      [self finishSentPurchase:request transactionID:transactionID response:response error:error
+            attemptedReceipts:nil allowsRateLimitRetry:YES completion:completion];
     }];
   }];
 
@@ -656,7 +651,8 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
                 completion:(QNAPIClientDictCompletionHandler)completion {
   NSString *owner = [self purchaseOwnerFromRequest:request];
   BOOL accepted = !error && ((!owner && !completion) || [self purchaseResponse:response acknowledgesOwner:owner]);
-  BOOL acknowledgedReplay = accepted && !completion && transactionID.length > 0 && owner.length > 0;
+  BOOL acknowledgedOwner = accepted && transactionID.length > 0 && owner.length > 0;
+  BOOL acknowledgedReplay = acknowledgedOwner && !completion;
   BOOL terminal = error && ![QNUtils shouldPurchaseRequestBeRetried:error] &&
     ![error.userInfo[kPurchaseRetryRetainedErrorKey] boolValue];
   BOOL keptAnotherReceipt = NO;
@@ -679,7 +675,7 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
     } else {
       if (accepted) {
         self.storedPurchaseRetryDelay = 0;
-        if (acknowledgedReplay) {
+        if (acknowledgedOwner) {
           [self storeAcknowledgedPurchaseOwner:owner transactionID:transactionID];
         }
         [self removeStoredPurchaseRequest:request transactionId:transactionID];
@@ -742,7 +738,7 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
     } afterDelay:retryDelay];
     return;
   }
-  if (transactionID.length > 0 && [QNUtils isConnectionError:error]) {
+  if (transactionID.length > 0 && !retryDelay && [QNUtils shouldPurchaseRequestBeRetried:resultError]) {
     [self scheduleStoredPurchaseReplayStartingAfter:5];
   }
   if (completion) {
@@ -806,9 +802,6 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
 - (void)completePurchaseRequestForTransactionID:(NSString *)transactionID response:(NSDictionary *)response
                                           error:(NSError *)error completion:(QNAPIClientDictCompletionHandler)completion {
   NSArray<QNAPIClientDictCompletionHandler> *waiters = [self takePurchaseWaitersForTransactionID:transactionID];
-  if (transactionID.length > 0 && [QNUtils isConnectionError:error]) {
-    [self scheduleStoredPurchaseReplayStartingAfter:5];
-  }
   if (completion) {
     completion(response, error);
   }

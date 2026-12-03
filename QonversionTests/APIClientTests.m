@@ -16,6 +16,7 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
 @interface QNAPIClient (Private)
 - (NSDictionary *)enrichParameters:(NSDictionary *)parameters;
 - (void)storeRequestIfNeeded:(NSURLRequest *)request;
+- (void)processDictRequest:(NSURLRequest *)request completion:(QNAPIClientDictCompletionHandler)completion;
 - (void)schedulePurchaseRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay;
 - (void)scheduleStoredPurchaseRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay;
 - (NSDate *)purchaseRetryDate;
@@ -426,12 +427,65 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   OCMVerifyAll(_mockSession);
 }
 
+- (void)testLivePurchasePersistsAcceptedOwnerBeforeRemovingItsReceipt {
+  [_client setBaseURL:@"https://example.test/"];
+  [_client setUserID:@"original_uid"];
+  id storage = OCMProtocolMock(@protocol(QNLocalStorage));
+  _client.localStorage = storage;
+  NSString *acknowledgedKey = @"com.qonversion.keys.acknowledgedPurchaseOwners";
+  __block NSDictionary *owners;
+  __block NSData *archive;
+  OCMStub([storage loadObjectForKey:acknowledgedKey]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSDictionary *value = owners;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([storage storeObject:OCMOCK_ANY forKey:acknowledgedKey]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSDictionary *value;
+    [invocation getArgument:&value atIndex:2];
+    owners = [value copy];
+  });
+  OCMStub([storage loadObjectForKey:kKeyQUserDefaultsStoredPurchasesRequests]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value = archive;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([storage storeObject:OCMOCK_ANY forKey:kKeyQUserDefaultsStoredPurchasesRequests]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value;
+    [invocation getArgument:&value atIndex:2];
+    if (![QNKeyedArchiver unarchiveObjectWithData:value][@"transaction"]) {
+      XCTAssertEqualObjects(owners[@"transaction"], @"original_uid");
+    }
+    archive = value;
+  });
+  id transport = OCMPartialMock(_client);
+  NSDictionary *accepted = @{@"success": @YES, @"data": @{@"uid": @"original_uid"}};
+  OCMExpect(([transport processDictRequest:OCMOCK_ANY completion:[OCMArg invokeBlockWithArgs:accepted, [NSNull null], nil]]));
+  __block NSUInteger callbacks = 0;
+  [_client purchaseRequestWith:@{@"purchase": @{@"transaction_id": @"transaction"}, @"receipt": @"accepted-receipt"}
+                requestTrigger:QONRequestTriggerPurchase
+                    completion:^(NSDictionary *response, NSError *error) {
+    XCTAssertNil(error);
+    XCTAssertEqualObjects(response, accepted);
+    callbacks++;
+  }];
+  XCTAssertEqual(callbacks, 1u);
+  XCTAssertNil([_client storedPurchaseOwnerForTransactionId:@"transaction"]);
+  QNAPIClient *restarted = [QNAPIClient new];
+  restarted.localStorage = storage;
+  XCTAssertEqualObjects([restarted acknowledgedPurchaseOwnerForTransactionID:@"transaction"], @"original_uid");
+  OCMVerifyAll(transport);
+  [transport stopMocking];
+}
+
 - (void)testPurchaseReplayRemovesTheRequestOnForbiddenResponse {
   [self assertPurchaseReplayWithStatus:403 retainsRequest:NO includesBody:NO];
 }
 
 - (void)testPurchaseReplayKeepsTheRequestWhenTheResponseHasNoData {
   [self assertPurchaseReplayWithStatus:200 retainsRequest:YES includesBody:NO];
+}
+
+- (void)testPurchaseReplayAutomaticallyRetriesAServiceUnavailableResponse {
+  [self assertPurchaseReplayWithStatus:503 retainsRequest:YES includesBody:NO];
 }
 
 - (void)testPurchaseReplayKeepsTheRequestWhenItCannotConnectToTheHost {
@@ -534,11 +588,12 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
       XCTAssertNil([QNKeyedArchiver unarchiveObjectWithData:archive][@"transaction"]);
     }
   }
-  if (statusCode == 0) {
+  if (statusCode == 0 || statusCode == 503) {
     XCTAssertNotNil(scheduledConnectionRetry);
     if (scheduledConnectionRetry) {
+      reply = nil;
       scheduledConnectionRetry();
-      XCTAssertEqual(sends, 5u);
+      XCTAssertEqual(sends, statusCode == 0 ? 5u : 2u);
       NSData *accepted = [NSJSONSerialization dataWithJSONObject:@{
         @"success": @YES, @"data": @{@"uid": @"original_uid"}
       } options:0 error:nil];

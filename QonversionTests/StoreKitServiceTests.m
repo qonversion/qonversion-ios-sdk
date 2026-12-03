@@ -122,6 +122,23 @@
   [self assertTransactionMetadataRetryWithState:SKPaymentTransactionStatePurchased secondFailure:NO];
 }
 
+- (void)testUnfinishedPaymentLookupPrefersAPaidTransactionOverEarlierDeferredPayment {
+  id queue = OCMClassMock([SKPaymentQueue class]);
+  OCMStub([queue defaultQueue]).andReturn(queue);
+  QNStoreKitService *service = [[QNStoreKitService alloc] initWithDelegate:nil];
+  SKPayment *payment = OCMClassMock([SKPayment class]);
+  OCMStub([payment productIdentifier]).andReturn(@"example");
+  SKPaymentTransaction *deferred = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([deferred payment]).andReturn(payment);
+  OCMStub([deferred transactionState]).andReturn(SKPaymentTransactionStateDeferred);
+  SKPaymentTransaction *paid = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([paid payment]).andReturn(payment);
+  OCMStub([paid transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  OCMStub([queue transactions]).andReturn((@[deferred, paid]));
+  XCTAssertEqual([service unfinishedPaymentForProduct:@"example"], paid);
+  [queue stopMocking];
+}
+
 - (void)testExplicitResumeRestartsAnExhaustedProductLookup {
   id queue = OCMClassMock([SKPaymentQueue class]);
   OCMStub([queue defaultQueue]).andReturn(queue);

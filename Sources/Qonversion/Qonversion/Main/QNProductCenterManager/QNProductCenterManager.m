@@ -78,7 +78,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, copy) NSString *uid;
 @property (nonatomic, assign) NSUInteger generation;
 @property (nonatomic, strong) QONPurchaseOptions *options;
-@property (nonatomic, assign) BOOL settlementRejected;
+@property (nonatomic, assign) BOOL settlementAttemptFailed;
 @property (nonatomic, copy) NSString *paymentToken;
 @property (nonatomic, strong) NSDate *signedOfferExpiresAt;
 @property (nonatomic, copy) NSString *signedIdentityID;
@@ -1337,17 +1337,17 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   } else if (transaction && transaction.transactionState == SKPaymentTransactionStatePurchased &&
              (!transactionID.length || ![self.settlingPurchaseIDs containsObject:transactionID])) {
     QNStoreKitPurchaseScope *scope = transactionID ? self.transactionPurchaseScopes[transactionID] : nil;
-    BOOL retriesRejectedPayment = completion && !pending && scope.settlementRejected && [scope.uid isEqualToString:activeUID];
-    if (retriesRejectedPayment) {
+    BOOL retriesFailedSettlement = completion && !pending && scope.settlementAttemptFailed && [scope.uid isEqualToString:activeUID];
+    if (retriesFailedSettlement) {
       QNStoreKitPurchaseScope *retryScope = [self currentPurchaseScope];
       retryScope.options = scope.options;
-      retryScope.settlementRejected = YES;
+      retryScope.settlementAttemptFailed = YES;
       self.transactionPurchaseScopes[transactionID] = retryScope;
       self.pendingPurchaseScopes[storeID] = retryScope;
       self.purchasingBlocks[storeID] = completion;
     }
     [self.storeKitService resumeUnfinishedTransaction:transaction];
-    if (retriesRejectedPayment) {
+    if (retriesFailedSettlement) {
       return YES;
     }
   }
@@ -2777,12 +2777,7 @@ identityGeneration:(NSUInteger)generation
   BOOL ownsBuyer;
   BOOL refreshAccess = NO;
   @synchronized (self) {
-    if (!purchaseError) {
-      scope.settlementRejected = NO;
-    } else if (![QNUtils shouldPurchaseRequestBeRetried:purchaseError] &&
-               ![purchaseError.userInfo[kPurchaseRetryRetainedErrorKey] boolValue]) {
-      scope.settlementRejected = YES;
-    }
+    scope.settlementAttemptFailed = purchaseError != nil;
     NSString *storeID = product.productIdentifier;
     QNStoreKitPurchaseScope *pendingScope = self.pendingPurchaseScopes[storeID];
     ownsBuyer = buyer && self.purchasingBlocks[storeID] == buyer && (!pendingScope || pendingScope == scope);

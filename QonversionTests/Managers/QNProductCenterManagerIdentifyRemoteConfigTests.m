@@ -2429,6 +2429,14 @@
 }
 
 - (void)testRetryAfterARejectedPaymentCompletesItsOriginalTransaction {
+  [self assertRetryAfterFailedSettlementCompletesOriginalTransaction:[NSError errorWithDomain:@"test" code:422 userInfo:nil]];
+}
+
+- (void)testRetryAfterAnUnconfirmedReplyCompletesItsOriginalTransaction {
+  [self assertRetryAfterFailedSettlementCompletesOriginalTransaction:[QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]];
+}
+
+- (void)assertRetryAfterFailedSettlementCompletesOriginalTransaction:(NSError *)rejected {
   _manager.launchingFinished = YES;
   [_manager setApiClient:_mockClient];
   [_manager setValue:@(QONLaunchModeSubscriptionManagement) forKey:@"launchMode"];
@@ -2460,7 +2468,6 @@
   });
 
   __block NSUInteger callbacks = 0;
-  NSError *rejected = [NSError errorWithDomain:@"test" code:422 userInfo:nil];
   NSMutableDictionary *buyers = [_manager valueForKey:@"purchasingBlocks"];
   buyers[@"example"] = [^(QONPurchaseResult *result) {
     XCTAssertEqualObjects(result.error, rejected);
