@@ -255,9 +255,18 @@
   OCMVerify([_mockUserInfoService storeCustomIdentityUserID:@"user_1"]);
 }
 
+- (void)stubUnprovenStoredIdentity:(NSString *)identityId {
+  // The binding-repair case: the external id is stored, but the uid is still the install uid
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(identityId);
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  OCMStub([_mockUserInfoService obtainOriginalUserID]).andReturn(@"QON_install");
+}
+
 - (void)testIdentify_preliminaryLaunchFails_completesWithLaunchError {
-  // Given: an earlier launch failed, so identify runs a launch first, and it fails again
+  // Given: a binding repair, and an earlier launch failed, so identify runs a launch
+  // first, and it fails again
   NSError *launchError = [NSError errorWithDomain:@"QonversionTests" code:42 userInfo:nil];
+  [self stubUnprovenStoredIdentity:@"user_1"];
   _manager.launchingFinished = YES;
   _manager.launchError = launchError;
   id partialManager = OCMPartialMock(_manager);
@@ -280,11 +289,11 @@
   [partialManager stopMocking];
 }
 
-- (void)testIdentify_requestFails_completesWithErrorAndReleasesPendingIdentity {
-  // Given
+- (void)testIdentify_bindingRepairFails_completesWithErrorAndReleasesPendingIdentity {
+  // Given: a binding repair
   NSError *requestError = [NSError errorWithDomain:@"QonversionTests" code:422 userInfo:nil];
+  [self stubUnprovenStoredIdentity:@"user_1"];
   _manager.launchingFinished = YES;
-  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
   OCMStub(([_mockIdentityManager identify:@"user_1"
                                completion:[OCMArg invokeBlockWithArgs:[NSNull null], requestError, nil]]));
   __block NSError *resultError;
@@ -299,10 +308,30 @@
   XCTAssertTrue([_manager isUserStable]);
 }
 
-- (void)testIdentify_olderAttemptFails_keepsNewerPendingIdentity {
-  // Given: identify(user_1) is in flight when identify(user_2) starts
+- (void)testIdentify_ordinaryIdentifyFails_keepsPendingIdentityForReplay {
+  // Given: an ordinary identify, no stored external identity
+  NSError *requestError = [NSError errorWithDomain:@"QonversionTests" code:422 userInfo:nil];
   _manager.launchingFinished = YES;
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  OCMStub(([_mockIdentityManager identify:@"user_1"
+                               completion:[OCMArg invokeBlockWithArgs:[NSNull null], requestError, nil]]));
+  __block NSError *resultError;
+
+  // When
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    resultError = error;
+  }];
+
+  // Then: the exact error is returned and, as before this change, the pending identity
+  // stays for the replay in handlePendingRequests
+  XCTAssertEqual(resultError, requestError);
+  XCTAssertEqualObjects(_manager.pendingIdentityUserID, @"user_1");
+}
+
+- (void)testIdentify_olderRepairFails_keepsNewerPendingIdentity {
+  // Given: a binding repair for user_1 is in flight when identify(user_2) starts
+  [self stubUnprovenStoredIdentity:@"user_1"];
+  _manager.launchingFinished = YES;
   __block void (^firstCompletion)(NSString *result, NSError *error);
   OCMStub([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
     void (^block)(NSString *result, NSError *error);
@@ -312,6 +341,8 @@
   OCMStub([_mockIdentityManager identify:@"user_2" completion:[OCMArg any]]);
   [_manager identify:@"user_1" completion:nil];
   [_manager identify:@"user_2" completion:nil];
+
+  XCTAssertNotNil(firstCompletion);
 
   // When: the older attempt fails
   firstCompletion(nil, [NSError errorWithDomain:@"QonversionTests" code:422 userInfo:nil]);
@@ -370,6 +401,30 @@
   XCTAssertNil(secondError);
   XCTAssertEqualObjects(secondUser.qonversionId, @"QON_install");
   XCTAssertEqual(firstCalls, 1);
+}
+
+- (void)testLogout_callbackStartsNewIdentify_newAttemptSurvivesLogout {
+  // Given: identify(user_1) is in flight, and its callback starts identify(user_2)
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  OCMStub([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]);
+  OCMExpect([_mockIdentityManager identify:@"user_2" completion:[OCMArg any]]);
+  __block NSUInteger firstCalls = 0;
+  __weak QNProductCenterManager *weakManager = _manager;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    firstCalls += 1;
+    [weakManager identify:@"user_2" completion:nil];
+  }];
+
+  // When
+  [_manager logout];
+
+  // Then: the cancelled callback ran once, after logout's state changes, so the new
+  // identify it started is still pending and in progress
+  XCTAssertEqual(firstCalls, 1);
+  OCMVerifyAll(_mockIdentityManager);
+  XCTAssertEqualObjects(_manager.pendingIdentityUserID, @"user_2");
+  XCTAssertFalse([_manager isUserStable]);
 }
 
 - (void)testIdentify_responseAfterLogout_isNotStored {

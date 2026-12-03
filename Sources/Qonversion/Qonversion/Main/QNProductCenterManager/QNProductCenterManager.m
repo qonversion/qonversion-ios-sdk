@@ -259,14 +259,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   self.unhandledLogoutAvailable = NO;
   
   NSString *currentIdentityId = [self.userInfoService obtainCustomIdentityUserID];
-  // The cached identity only proves an applied identify when the uid moved off the
-  // install-time uid. On the install-time uid it may have been stored from a response
-  // that bound nothing (SUP3-239), so send the identify again instead of trusting it.
-  // A missing original uid is no evidence of a switch.
-  NSString *currentUserID = [self.userInfoService obtainUserID];
-  NSString *originalUserID = [self.userInfoService obtainOriginalUserID];
-  BOOL isIdentityApplied = originalUserID.length > 0 && ![currentUserID isEqualToString:originalUserID];
-  if (isIdentityApplied && [currentIdentityId isEqualToString:identityId]) {
+  if ([currentIdentityId isEqualToString:identityId] && [self isStoredIdentityApplied]) {
     if (completion) {
       [self userInfo:completion];
     }
@@ -319,7 +312,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     if (logoutCounter != weakSelf.logoutCounter) {
       return;
     }
-    
+
     weakSelf.identityInProgress = NO;
     
     if (error) {
@@ -365,25 +358,39 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   }];
 }
 
-// The failed attempt releases the pending identity only while it still owns it, so
-// the user does not stay unstable (SUP3-239). A newer identify keeps its own.
+// The stored external identity only proves an applied identify when the uid moved off
+// the install-time uid. On the install-time uid it may have been stored from a response
+// that bound nothing: during the Jul 31 outage a 201 echoing the caller's own uid looked
+// identical to a real same-uid bind (SUP3-239). So it is sent again instead of trusted,
+// and no confirmation is persisted. A missing original uid is no evidence of a switch.
+- (BOOL)isStoredIdentityApplied {
+  NSString *currentUserID = [self.userInfoService obtainUserID];
+  NSString *originalUserID = [self.userInfoService obtainOriginalUserID];
+  return originalUserID.length > 0 && ![currentUserID isEqualToString:originalUserID];
+}
+
+// A failed repair of an unproven stored identity (the formerly cached case, SUP3-239)
+// releases its pending identity while it still owns it, so the user does not stay
+// unstable. Other identify failures keep the pending identity for the existing replay.
 - (void)failIdentityAttempt:(NSString *)identityId error:(NSError *)error {
-  if ([self.pendingIdentityUserID isEqualToString:identityId]) {
+  NSString *storedIdentityId = [self.userInfoService obtainCustomIdentityUserID];
+  BOOL isBindingRepair = [storedIdentityId isEqualToString:identityId] && ![self isStoredIdentityApplied];
+  if (isBindingRepair && [self.pendingIdentityUserID isEqualToString:identityId]) {
     self.pendingIdentityUserID = nil;
   }
   [self fireIdentityError:error identityId:identityId];
 }
 
 - (void)logout {
-  // Invalidate identify attempts started before this logout and finish their
-  // callbacks now; their late phases return without side effects (SUP3-239).
+  // Invalidate identify attempts started before this logout. Their callbacks are
+  // detached now and delivered after the logout state changes, so a callback that
+  // starts a new identify is not undone by the rest of logout. Late phases of the
+  // invalidated attempts return without side effects (SUP3-239).
   self.logoutCounter += 1;
   BOOL identityWasInProgress = self.identityInProgress;
   self.identityInProgress = NO;
-  NSError *interruptionError = [QONErrors errorWithCode:QONErrorCodeUnknown message:@"Identify was interrupted by logout"];
-  for (NSString *pendingIdentityId in [self.pendingIdentityBlocks.allKeys copy]) {
-    [self fireIdentityError:interruptionError identityId:pendingIdentityId];
-  }
+  NSDictionary<NSString *, NSArray<QONUserInfoCompletionHandler> *> *cancelledIdentityBlocks = [self.pendingIdentityBlocks copy];
+  [self.pendingIdentityBlocks removeAllObjects];
 
   self.pendingIdentityUserID = nil;
   // Clear the external identity even when the uid is still the install-time one,
@@ -403,6 +410,13 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   if (identityWasInProgress) {
     // Requests queued behind the cancelled identify would otherwise wait for its reply.
     [self handlePendingRequests:nil];
+  }
+
+  NSError *interruptionError = [QONErrors errorWithCode:QONErrorCodeUnknown message:@"Identify was interrupted by logout"];
+  for (NSArray<QONUserInfoCompletionHandler> *completions in cancelledIdentityBlocks.allValues) {
+    for (QONUserInfoCompletionHandler completion in completions) {
+      run_block_on_main(completion, nil, interruptionError);
+    }
   }
 }
 
