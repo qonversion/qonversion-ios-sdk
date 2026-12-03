@@ -174,6 +174,8 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, assign) NSUInteger publishedLaunchSequence;
 @property (nonatomic, assign) NSUInteger publishedProductsSequence;
 @property (nonatomic, assign) NSUInteger publishedOfferingsSequence;
+@property (nonatomic, assign) BOOL offeringsCatalogRetryAttempted;
+@property (nonatomic, assign) BOOL offeringsCatalogRetryInProgress;
 @property (nonatomic, assign) NSUInteger publishedProductRelationSequence;
 @property (nonatomic, strong) NSMutableSet<NSString *> *attemptedStoreProductIDs;
 @property (nonatomic, copy) NSSet<NSString *> *loadingStoreProductIDs;
@@ -922,10 +924,13 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       [self.persistentStorage storeObject:cached forKey:kLaunchResult];
     }
     self.launchResult.offerings = nil;
+    self.publishedOfferingsSequence = 0;
   }
   self.productsRetryInProgress = NO;
   self.publishedAccessSequence = 0;
   self.localAccessPublicationSequence = 0;
+  self.offeringsCatalogRetryAttempted = NO;
+  self.offeringsCatalogRetryInProgress = NO;
   self.minimumIdentityAccessSequence = 0;
   self.hasLocallyCalculatedEntitlements = NO;
   self.publishedPurchaseSequence = 0;
@@ -1134,12 +1139,16 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
         error = [manager identityCancellationError];
       } else if (!error || ([manager getActualProducts].count > 0 &&
                             !([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled))) {
-        if (manager.productsLoading) {
-          [manager prepareDelayedPurchase:product options:options completion:completion];
-        } else {
-          [manager processPurchase:product options:options completion:completion];
+        QONProduct *recoveredProduct = product.qonversionID.length > 0 ? [manager QNProduct:product.qonversionID] : product;
+        if (recoveredProduct) {
+          if (manager.productsLoading) {
+            [manager prepareDelayedPurchase:recoveredProduct options:options completion:completion];
+          } else {
+            [manager processPurchase:recoveredProduct options:options completion:completion];
+          }
+          return;
         }
-        return;
+        error = [QONErrors errorWithQONErrorCode:QONErrorCodeProductNotFound];
       }
     }
     [manager handlePurchaseError:error completion:completion];
@@ -1170,8 +1179,12 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       if (generation != self.identityGeneration) {
         error = [self identityCancellationError];
       } else if (!error) {
-        [self processPurchase:product options:options completion:completion];
-        return;
+        QONProduct *loadedProduct = product.qonversionID.length > 0 ? result[product.qonversionID] : product;
+        if (loadedProduct) {
+          [self processPurchase:loadedProduct options:options completion:completion];
+          return;
+        }
+        error = [QONErrors errorWithQONErrorCode:QONErrorCodeProductNotFound];
       }
     }
     [self handlePurchaseError:error completion:completion];
@@ -1776,7 +1789,10 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   NSError *resultError = error;
   NSUInteger generation;
   @synchronized (self) {
-    if (self.offeringsBlocks.count == 0 || ![self isUserStable]) {
+    if (self.offeringsBlocks.count == 0 || ![self isUserStable] || self.offeringsCatalogRetryInProgress) {
+      return;
+    }
+    if (!error && [self refreshOfferingsAfterIdentityIfNeeded]) {
       return;
     }
     blocks = [self.offeringsBlocks copy];
@@ -1805,19 +1821,53 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   }
 }
 
+- (BOOL)refreshOfferingsAfterIdentityIfNeeded {
+  if (self.minimumIdentityAccessSequence == 0 || self.publishedOfferingsSequence > 0 ||
+      self.offeringsCatalogRetryAttempted || [self getActualOfferings]) {
+    return NO;
+  }
+  NSUInteger generation = self.identityGeneration;
+  self.offeringsCatalogRetryAttempted = YES;
+  self.offeringsCatalogRetryInProgress = YES;
+  __weak QNProductCenterManager *weakSelf = self;
+  [self launchWithTrigger:QONRequestTriggerProducts completion:^(QONLaunchResult *result, NSError *error) {
+    QNProductCenterManager *manager = weakSelf;
+    @synchronized (manager) {
+      if (generation != manager.identityGeneration) {
+        return;
+      }
+      manager.offeringsCatalogRetryInProgress = NO;
+      if (manager.productsLoading) {
+        [manager.productsBlocks addObject:[^(NSDictionary *products, NSError *productError) {
+          QNProductCenterManager *currentManager = weakSelf;
+          @synchronized (currentManager) {
+            if (generation == currentManager.identityGeneration) {
+              [currentManager executeOfferingsBlocksWithError:productError];
+            }
+          }
+        } copy]];
+      } else {
+        BOOL cancelled = [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled;
+        [manager executeOfferingsBlocksWithError:cancelled ? error : nil];
+      }
+    }
+  }];
+  return YES;
+}
+
 - (QONOfferings *)enrichOfferingsWithStoreProducts {
   QONOfferings *offerings = [self getActualOfferings];
-  
+
   for (QONOffering *offering in offerings.availableOfferings) {
     for (QONProduct *product in offering.products) {
       QONProduct *qnProduct = [self productAt:product.qonversionID];
-      
+
       product.skProduct = qnProduct.skProduct;
     }
   }
-  
+
   return offerings;
-  
+
 }
 
 - (void)executeProductsBlocks {
@@ -2386,15 +2436,28 @@ identityGeneration:(NSUInteger)generation
   }
 }
 
+- (QONStoreKit2PurchaseSubmission)beginStoreKit2Submission {
+  NSString *uid;
+  @synchronized (self) {
+    uid = [self.userInfoService obtainUserID];
+  }
+  return ^(NSArray<QONStoreKit2PurchaseModel *> *purchases, QONDefaultCompletionHandler completion) {
+    [self handlePurchases:purchases submissionUID:uid completion:completion];
+  };
+}
+
 - (void)handlePurchases:(NSArray<QONStoreKit2PurchaseModel *> *)purchasesInfo completion:(QONDefaultCompletionHandler)completion {
+  [self beginStoreKit2Submission](purchasesInfo, completion);
+}
+
+- (void)handlePurchases:(NSArray<QONStoreKit2PurchaseModel *> *)purchasesInfo submissionUID:(NSString *)uid
+             completion:(QONDefaultCompletionHandler)completion {
   QNAPIClient *client = self.apiClient;
   if (!client) {
     return;
   }
-  NSString *uid;
   NSMutableDictionary<NSString *, NSString *> *owners = [NSMutableDictionary new];
   @synchronized (self) {
-    uid = [self.userInfoService obtainUserID];
     // Receipt callbacks can run out of order. Record ownership in submission order.
     for (QONStoreKit2PurchaseModel *purchaseModel in purchasesInfo) {
       NSString *transactionID = purchaseModel.transactionId;
@@ -2775,9 +2838,6 @@ identityGeneration:(NSUInteger)generation
 
   dispatch_block_t deliver = nil;
   @synchronized (self) {
-    if (transactionID && finishWithPurchaseReply) {
-      [self.settlingPurchaseIDs removeObject:transactionID];
-    }
     BOOL ownerIsActive = [uid isEqualToString:[self.userInfoService obtainUserID]];
     BOOL current = generation == self.identityGeneration && ownerIsActive;
     BOOL awaitsAccess = current && !purchaseError && refreshAccess;
@@ -2836,9 +2896,6 @@ identityGeneration:(NSUInteger)generation
       NSString *transactionID = transaction.transactionIdentifier;
       BOOL stillQueued = transactionID.length == 0 || manager.transactionPurchaseScopes[transactionID] == scope;
       if (finishTransaction && stillQueued) {
-        if (transactionID.length > 0) {
-          [manager.settlingPurchaseIDs removeObject:transactionID];
-        }
         if (result.isSuccessful) {
           finishVerifiedTransaction = YES;
           if (manager.pendingPurchaseScopes[storeID] == scope) {
@@ -2847,6 +2904,9 @@ identityGeneration:(NSUInteger)generation
         } else {
           [manager retainAcceptedPurchaseAwaitingAccess:transaction scope:scope storeID:storeID
                                               sequence:sequence notifyDeferred:buyer == nil];
+          if (transactionID.length > 0) {
+            [manager.settlingPurchaseIDs removeObject:transactionID];
+          }
         }
       }
     }
@@ -2935,7 +2995,6 @@ identityGeneration:(NSUInteger)generation
       }
       BOOL notifyDeferred;
       @synchronized (self) {
-        [self.settlingPurchaseIDs removeObject:transactionID];
         notifyDeferred = stillQueued && purchase.notifyDeferred && generation == self.identityGeneration &&
           [uid isEqualToString:[self.userInfoService obtainUserID]];
         if (notifyDeferred) {
@@ -3154,7 +3213,9 @@ identityGeneration:(NSUInteger)generation
   }
   @synchronized (self) {
     if (transactionID.length > 0) {
-      [self.settlingPurchaseIDs removeObject:transactionID];
+      if (!verifiedAccess || !finishesInSDK) {
+        [self.settlingPurchaseIDs removeObject:transactionID];
+      }
       if (accepted && finishesInSDK && !verifiedAccess) {
         QNStoreKitPurchaseScope *scope = [self currentPurchaseScope];
         scope.uid = uid;

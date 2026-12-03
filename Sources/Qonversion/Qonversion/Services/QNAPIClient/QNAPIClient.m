@@ -64,6 +64,8 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
 @property (nonatomic, copy) NSArray<NSString *> *retriableRequests;
 @property (nonatomic, copy) NSArray<NSNumber *> *criticalErrorCodes;
 @property (nonatomic, strong) NSError *criticalError;
+@property (nonatomic, assign) NSTimeInterval purchaseConnectionRetryDelay;
+@property (nonatomic, assign) BOOL purchaseConnectionReplayScheduled;
 @property (nonatomic, copy) NSString *version;
 
 @end
@@ -670,6 +672,7 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
       self.replayingStoredPurchases[transactionID] = followUp;
     } else {
       if (accepted) {
+        self.purchaseConnectionRetryDelay = 0;
         if (acknowledgedReplay) {
           [self storeAcknowledgedPurchaseOwner:owner transactionID:transactionID];
         }
@@ -1362,6 +1365,7 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
   NSString *transactionID = [self purchaseTransactionIDFromRequest:request];
   if (transactionID) {
     [self keepPurchaseRequestIfNotStored:request transactionID:transactionID];
+    [self schedulePurchaseReplayAfterConnectionFailure];
     return;
   }
   NSURLComponents *components = [NSURLComponents componentsWithString:request.URL.absoluteString];
@@ -1376,6 +1380,29 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
       [self.localStorage storeObject:updatedStoredRequestsData forKey:kStoredRequestsKey];
     }
   }
+}
+
+- (void)schedulePurchaseReplayAfterConnectionFailure {
+  @synchronized (self) {
+    if (self.purchaseConnectionReplayScheduled || ![self storedPurchasesRequests].count) {
+      return;
+    }
+    self.purchaseConnectionReplayScheduled = YES;
+    self.purchaseConnectionRetryDelay = self.purchaseConnectionRetryDelay > 0 ?
+      MIN(self.purchaseConnectionRetryDelay * 2, 60) : 5;
+    __weak QNAPIClient *weakSelf = self;
+    [self schedulePurchaseConnectionRetry:^{
+      QNAPIClient *client = weakSelf;
+      @synchronized (client) {
+        client.purchaseConnectionReplayScheduled = NO;
+      }
+      [client processStorePurchasesRequests];
+    } afterDelay:self.purchaseConnectionRetryDelay];
+  }
+}
+
+- (void)schedulePurchaseConnectionRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay {
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), retry);
 }
 
 - (void)keepPurchaseRequestIfNotStored:(NSURLRequest *)request transactionID:(NSString *)transactionID {

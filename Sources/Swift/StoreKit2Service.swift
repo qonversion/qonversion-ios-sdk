@@ -39,18 +39,18 @@ public class StoreKit2Service: StoreKit2ServiceInterface {
   let mapper = PurchasesMapper()
   
   func syncTransactions() async throws {
+    let submit = Qonversion.shared().__beginStoreKit2Submission()
     let filteredTransactions = await fetchAllFilteredTransactions()
-    try await handleTransactions(filteredTransactions)
+    try await handleTransactions(filteredTransactions, submit: submit)
   }
   
   func handleTransaction(_ transaction: Transaction) async throws {
-    try await handleTransactions([transaction], for: [transaction.productID])
+    try await handleTransactions([transaction])
   }
   
   func handleTransactions(_ transactions: [Transaction]) async throws {
-    let orderedTransactions = transactions.sorted(by: Self.transactionPrecedes)
-    let productIds = orderedTransactions.map { $0.productID }
-    try await handleTransactions(orderedTransactions, for: productIds)
+    let submit = Qonversion.shared().__beginStoreKit2Submission()
+    try await handleTransactions(transactions, submit: submit)
   }
   
   // MARK: - Private
@@ -62,11 +62,21 @@ public class StoreKit2Service: StoreKit2ServiceInterface {
     return first.purchaseDate < second.purchaseDate
   }
   
-  private func handleTransactions(_ transactions: [Transaction], for productIds: [String]) async throws {
-    let products: [Product] = try await Product.products(for: Set(productIds))
-    let mappedTransactions: [Qonversion.StoreKit2PurchaseModel] = await mapper.map(transactions: transactions, with: products)
-    if !mappedTransactions.isEmpty || transactions.isEmpty {
-      try await Qonversion.shared().handlePurchases(mappedTransactions)
+  private func handleTransactions(_ transactions: [Transaction], submit: QONStoreKit2PurchaseSubmission) async throws {
+    let orderedTransactions = transactions.sorted(by: Self.transactionPrecedes)
+    let productIDs = Set(orderedTransactions.map(\.productID))
+    let products = try await Product.products(for: productIDs)
+    let mappedTransactions = await mapper.map(transactions: orderedTransactions, with: products)
+    if !mappedTransactions.isEmpty || orderedTransactions.isEmpty {
+      try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        submit(mappedTransactions) { _, error in
+          if let error = error {
+            continuation.resume(throwing: error)
+          } else {
+            continuation.resume()
+          }
+        }
+      }
     }
     if mappedTransactions.count != transactions.count {
       let mappedIDs = Set(mappedTransactions.map(\.transactionId))

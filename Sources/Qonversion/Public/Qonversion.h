@@ -394,6 +394,8 @@ NS_SWIFT_NAME(remoteConfigList(contextKeys:includeEmptyContextKey:completion:));
  */
 - (void)handlePurchases:(NSArray<QONStoreKit2PurchaseModel *> *)purchasesInfo completion:(nullable QONDefaultCompletionHandler)completion;
 
+- (QONStoreKit2PurchaseSubmission)beginStoreKit2Submission NS_REFINED_FOR_SWIFT;
+
 /**
  Call this function to check if the fallback file is accessible.
  @return flag that indicates whether Qonversion was able to read data from the fallback file or not.

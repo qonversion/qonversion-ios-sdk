@@ -277,6 +277,10 @@ static bool _isInitialized = NO;
   [self.productCenterManager handlePurchases:purchasesInfo completion:completion];
 }
 
+- (QONStoreKit2PurchaseSubmission)beginStoreKit2Submission {
+  return [self.productCenterManager beginStoreKit2Submission];
+}
+
 - (void)getPromotionalOfferForProduct:(QONProduct * _Nonnull)product discount:(SKProductDiscount * _Nonnull)discount completion:(nonnull QONPromotionalOfferCompletionHandler)completion {
   [self.productCenterManager getPromotionalOfferForProduct:product discount:discount completion:completion];
 }

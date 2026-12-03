@@ -3305,7 +3305,52 @@
   [store stopMocking];
 }
 
+- (void)testCheckoutUsesTheRecoveredProductsStoreIdentifier {
+  _manager.launchingFinished = YES;
+  [_manager setApiClient:_mockClient];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  _manager.launchResult = [QNMapper fillLaunchResult:@{
+    @"uid": @"installation_uid", @"products": @[@{@"id": @"premium", @"store_id": @"old-sku"}]
+  }];
+  NSError *offline = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil];
+  [_manager setValue:offline forKey:@"launchError"];
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  SKProduct *oldProduct = OCMClassMock([SKProduct class]);
+  OCMStub([oldProduct productIdentifier]).andReturn(@"old-sku");
+  SKProduct *newProduct = OCMClassMock([SKProduct class]);
+  OCMStub([newProduct productIdentifier]).andReturn(@"new-sku");
+  OCMStub([store productAt:@"old-sku"]).andReturn(oldProduct);
+  OCMStub([store productAt:@"new-sku"]).andReturn(newProduct);
+  OCMReject([store purchase:@"old-sku" options:nil identityId:OCMOCK_ANY]);
+  NSDictionary *recovered = @{@"success": @YES, @"data": @{
+    @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[],
+    @"products": @[@{@"id": @"premium", @"store_id": @"new-sku"}]
+  }};
+  OCMExpect(([_mockClient launchRequest:QONRequestTriggerPurchase
+                          completion:[OCMArg invokeBlockWithArgs:recovered, [NSNull null], nil]]));
+  XCTestExpectation *enqueued = [[XCTestExpectation alloc] initWithDescription:@"Checkout uses the current StoreKit SKU"];
+  OCMExpect([store purchase:@"new-sku" options:nil identityId:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained SKProduct *value = newProduct;
+    [invocation setReturnValue:&value];
+    [enqueued fulfill];
+  });
+  [_manager purchaseWithResult:_manager.launchResult.products[@"premium"] options:nil completion:^(QONPurchaseResult *result) {}];
+  XCTAssertEqual([XCTWaiter waitForExpectations:@[enqueued] timeout:1], XCTWaiterResultCompleted);
+  OCMVerifyAll(_mockClient);
+  OCMVerifyAll(store);
+  [store stopMocking];
+}
+
 - (void)testCatalogRequestsMadeDuringIdentifyUseTheNewAccountsOfferings {
+  [self assertIdentifyLoadsTheNewAccountsOfferingsWithSeparateCatalog:NO];
+}
+
+- (void)testMissingOfferingsAfterIdentifyLoadWhenProductsAreAlreadyAvailable {
+  [self assertIdentifyLoadsTheNewAccountsOfferingsWithSeparateCatalog:YES];
+}
+
+- (void)assertIdentifyLoadsTheNewAccountsOfferingsWithSeparateCatalog:(BOOL)separateCatalog {
   [_manager setApiClient:_mockClient];
   _manager.launchingFinished = YES;
   __block NSString *activeUID = @"installation_uid";
@@ -3323,6 +3368,14 @@
     __unsafe_unretained QNAPIClientDictCompletionHandler reply;
     [invocation getArgument:&reply atIndex:3];
     identifyReply = [reply copy];
+  });
+  XCTestExpectation *catalogRequested = [[XCTestExpectation alloc] initWithDescription:@"Catalog request for missing offerings"];
+  __block QNAPIClientDictCompletionHandler catalogReply;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerProducts completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler reply;
+    [invocation getArgument:&reply atIndex:3];
+    catalogReply = [reply copy];
+    [catalogRequested fulfill];
   });
   [_manager identify:@"login" completion:nil];
   XCTestExpectation *productsFinished = [[XCTestExpectation alloc] initWithDescription:@"Products returned after identify"];
@@ -3343,12 +3396,23 @@
   [self waitForIdentityCallbacks];
   XCTAssertEqual(callbacks, 0u);
   XCTAssertNotNil(identifyReply);
+  NSArray *offerings = @[@{@"id": @"linked-offering", @"tag": @1, @"products": @[]}];
+  NSMutableDictionary *identifyData = [@{
+    @"uid": @"linked_uid", @"timestamp": @2, @"permissions": @[], @"products": @[@{@"id": @"linked-product"}]
+  } mutableCopy];
+  if (!separateCatalog) {
+    identifyData[@"offerings"] = offerings;
+  }
   if (identifyReply) {
-    identifyReply(@{@"success": @YES, @"data": @{
-      @"uid": @"linked_uid", @"timestamp": @2, @"permissions": @[],
-      @"products": @[@{@"id": @"linked-product"}],
-      @"offerings": @[@{@"id": @"linked-offering", @"tag": @1, @"products": @[]}]
-    }}, nil);
+    identifyReply(@{@"success": @YES, @"data": identifyData}, nil);
+  }
+  if (separateCatalog) {
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[catalogRequested] timeout:1], XCTWaiterResultCompleted);
+    XCTAssertEqual(callbacks, 1u);
+    XCTAssertNotNil(catalogReply);
+    if (catalogReply) {
+      catalogReply(@{@"success": @YES, @"data": @{@"uid": @"linked_uid", @"offerings": offerings}}, nil);
+    }
   }
   NSArray<XCTestExpectation *> *catalog = @[productsFinished, offeringsFinished];
   XCTAssertEqual([XCTWaiter waitForExpectations:catalog timeout:1], XCTWaiterResultCompleted);
@@ -4939,12 +5003,16 @@
                           completion:[OCMArg invokeBlockWithArgs:access, [NSNull null], nil]]));
   XCTestExpectation *finished = [[XCTestExpectation alloc] initWithDescription:@"The acknowledged payment is finished"];
   OCMExpect([store finishTransaction:transaction]).andDo(^(NSInvocation *invocation) {
+    XCTAssertTrue([[self.manager valueForKey:@"settlingPurchaseIDs"] containsObject:@"paid"]);
+    [self.manager handlePurchasedTransaction:transaction forProduct:product];
     [finished fulfill];
   });
   [_manager handlePurchasedTransaction:transaction forProduct:product];
   XCTAssertEqual([XCTWaiter waitForExpectations:@[finished] timeout:1], XCTWaiterResultCompleted);
   OCMVerifyAll(_mockClient);
   OCMVerifyAll(store);
+  [_manager handleRemovedTransactions:@[transaction]];
+  XCTAssertFalse([[_manager valueForKey:@"settlingPurchaseIDs"] containsObject:@"paid"]);
   [store stopMocking];
 }
 
@@ -5273,9 +5341,10 @@
       [invocation getArgument:&owner atIndex:4];
       [submittedOwners addObject:owner];
     });
-  [_manager handlePurchases:@[model] completion:nil];
-  OCMVerifyAll(_mockLocalStorage);
+  QONStoreKit2PurchaseSubmission firstSubmission = [_manager beginStoreKit2Submission];
   activeUID = @"later_uid";
+  firstSubmission(@[model], nil);
+  OCMVerifyAll(_mockLocalStorage);
   [_manager handlePurchases:@[model] completion:nil];
   XCTAssertEqual(receiptReplies.count, 2u);
   if (receiptReplies.count == 2) {

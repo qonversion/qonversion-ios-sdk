@@ -17,6 +17,7 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
 - (NSDictionary *)enrichParameters:(NSDictionary *)parameters;
 - (void)storeRequestIfNeeded:(NSURLRequest *)request;
 - (void)schedulePurchaseRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay;
+- (void)schedulePurchaseConnectionRetry:(dispatch_block_t)retry afterDelay:(NSTimeInterval)delay;
 - (NSDate *)purchaseRetryDate;
 
 - (void)dataTaskWithRequest:(NSURLRequest *)request
@@ -457,6 +458,12 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
     archive = value;
   });
   id mockClient = OCMPartialMock(_client);
+  __block dispatch_block_t scheduledConnectionRetry;
+  OCMStub([mockClient schedulePurchaseConnectionRetry:OCMOCK_ANY afterDelay:5]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained dispatch_block_t retry;
+    [invocation getArgument:&retry atIndex:2];
+    scheduledConnectionRetry = [retry copy];
+  });
   __block dispatch_block_t scheduledRetry;
   OCMStub([mockClient schedulePurchaseRetry:OCMOCK_ANY afterDelay:5]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained dispatch_block_t retry;
@@ -518,6 +525,19 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
     if (scheduledRetry) {
       scheduledRetry();
       XCTAssertEqual(sends, 2u);
+      NSData *accepted = [NSJSONSerialization dataWithJSONObject:@{
+        @"success": @YES, @"data": @{@"uid": @"original_uid"}
+      } options:0 error:nil];
+      NSHTTPURLResponse *ok = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:200 HTTPVersion:@"HTTP/1.1" headerFields:nil];
+      reply(accepted, ok, nil);
+      XCTAssertNil([QNKeyedArchiver unarchiveObjectWithData:archive][@"transaction"]);
+    }
+  }
+  if (statusCode == 0) {
+    XCTAssertNotNil(scheduledConnectionRetry);
+    if (scheduledConnectionRetry) {
+      scheduledConnectionRetry();
+      XCTAssertEqual(sends, 5u);
       NSData *accepted = [NSJSONSerialization dataWithJSONObject:@{
         @"success": @YES, @"data": @{@"uid": @"original_uid"}
       } options:0 error:nil];

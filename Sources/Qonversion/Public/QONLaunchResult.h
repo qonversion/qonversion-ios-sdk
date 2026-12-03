@@ -78,6 +78,9 @@ typedef void (^QONUserPropertiesCompletionHandler)(QONUserProperties *_Nullable 
 
 typedef void (^QONDefaultCompletionHandler)(BOOL success, NSError  *_Nullable error) NS_SWIFT_NAME(Qonversion.DefaultCompletionHandler);
 
+@class QONStoreKit2PurchaseModel;
+typedef void (^QONStoreKit2PurchaseSubmission)(NSArray<QONStoreKit2PurchaseModel *> *purchases, QONDefaultCompletionHandler _Nullable completion);
+
 typedef void (^QONPromotionalOfferCompletionHandler)(QONPromotionalOffer * _Nullable promotionalOffer, NSError  *_Nullable error) NS_SWIFT_NAME(Qonversion.PromotionalOfferCompletionHandler);
 
 typedef void (^QONEmptyCompletionHandler)(void) NS_SWIFT_NAME(Qonversion.EmptyCompletionHandler);
