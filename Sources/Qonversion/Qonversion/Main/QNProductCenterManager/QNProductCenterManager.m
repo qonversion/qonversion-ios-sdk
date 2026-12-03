@@ -338,10 +338,19 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 }
 
 - (void)processIdentity:(NSString *)identityId logoutCounter:(NSUInteger)logoutCounter {
-  NSString *currentUserID = [self.userInfoService obtainUserID];
-  
+  // The uid sent as anon_id is read under the lock with the validity check: an attempt
+  // that logout already invalidated sends no request, so it cannot bind the identity to
+  // the uid restored by logout (SUP3-239).
+  __block NSString *currentUserID;
+  BOOL isCurrent = [self performIfCurrent:[self isIdentifyCurrent:logoutCounter] writes:^{
+    currentUserID = [self.userInfoService obtainUserID];
+  }];
+  if (!isCurrent) {
+    return;
+  }
+
   __block __weak QNProductCenterManager *weakSelf = self;
-  [self.identityManager identify:identityId completion:^(NSString *result, NSError * _Nullable error) {
+  [self.identityManager identify:identityId anonUserID:currentUserID completion:^(NSString *result, NSError * _Nullable error) {
     // A logout happened while this identify was in flight: logout already finished
     // the attempt, so its result must not touch the identity, the uid or the state
     // and callbacks of a newer identify (SUP3-239).

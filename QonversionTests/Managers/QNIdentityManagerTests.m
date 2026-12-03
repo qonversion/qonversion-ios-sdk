@@ -154,6 +154,17 @@
   OCMVerify([self.mockIdentityService identify:userID anonUserID:anonUserID completion:OCMOCK_ANY]);
 }
 
+- (void)testIdentifyWithAnonUserID_sendsGivenUidWithoutReadingStorage {
+  // given: the strict user info mock fails on any obtainUserID call (SUP3-239)
+  OCMExpect([self.mockIdentityService identify:@"random_user_id" anonUserID:@"QON_captured" completion:OCMOCK_ANY]);
+
+  // when
+  [self.manager identify:@"random_user_id" anonUserID:@"QON_captured" completion:^(NSString * _Nullable result, NSError * _Nullable error) {}];
+
+  // then
+  OCMVerifyAll(self.mockIdentityService);
+}
+
 - (void)testLogoutIfNeeded {
   // given
   OCMExpect([self.mockUserInfoService logoutIfNeeded]);

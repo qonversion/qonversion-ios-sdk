@@ -91,7 +91,7 @@
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(sameUid);
   // Extra parens are required: without them the commas inside
   // invokeBlockWithArgs are parsed as extra OCMStub macro arguments.
-  OCMStub(([_mockIdentityManager identify:identityId
+  OCMStub(([_mockIdentityManager identify:identityId anonUserID:[OCMArg any]
                                completion:[OCMArg invokeBlockWithArgs:sameUid, [NSNull null], nil]]));
 
   // The destructive user-switch path must NOT fire on same-uid
@@ -111,7 +111,7 @@
   NSString *identityId = @"login@example.com";
   NSString *sameUid = @"uid_initial";
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(sameUid);
-  OCMStub(([_mockIdentityManager identify:identityId
+  OCMStub(([_mockIdentityManager identify:identityId anonUserID:[OCMArg any]
                                completion:[OCMArg invokeBlockWithArgs:sameUid, [NSNull null], nil]]));
 
   // launchingFinished so PCM's handlePendingRequests: reaches the RC manager
@@ -140,7 +140,7 @@
   NSString *identityId = @"login@example.com";
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"uid_initial");
   NSError *identityError = [NSError errorWithDomain:@"test" code:1 userInfo:nil];
-  OCMStub(([_mockIdentityManager identify:identityId
+  OCMStub(([_mockIdentityManager identify:identityId anonUserID:[OCMArg any]
                                completion:[OCMArg invokeBlockWithArgs:[NSNull null], identityError, nil]]));
 
   OCMReject([_mockRemoteConfigManager invalidateRemoteConfigsCache]);

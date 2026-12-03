@@ -39,6 +39,7 @@
 - (void)launch:(QONRequestTrigger)requestTrigger
      isCurrent:(BOOL (^)(void))isCurrent
     completion:(void (^)(QONLaunchResult * _Nullable result, NSError * _Nullable error))completion;
+- (void)processIdentity:(NSString *)identityId logoutCounter:(NSUInteger)logoutCounter;
 
 @end
 
@@ -198,7 +199,7 @@
   OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(@"user_1");
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
   OCMStub([_mockUserInfoService obtainOriginalUserID]).andReturn(@"QON_install");
-  OCMExpect([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]);
+  OCMExpect([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any] completion:[OCMArg any]]);
 
   // When
   [_manager identify:@"user_1" completion:nil];
@@ -214,7 +215,7 @@
   OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(@"user_1");
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_current");
   OCMStub([_mockUserInfoService obtainOriginalUserID]).andReturn(nil);
-  OCMExpect([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]);
+  OCMExpect([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any] completion:[OCMArg any]]);
 
   // When
   [_manager identify:@"user_1" completion:nil];
@@ -229,7 +230,7 @@
   OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(@"user_1");
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_identified");
   OCMStub([_mockUserInfoService obtainOriginalUserID]).andReturn(@"QON_install");
-  OCMReject([_mockIdentityManager identify:[OCMArg any] completion:[OCMArg any]]);
+  OCMReject([_mockIdentityManager identify:[OCMArg any] anonUserID:[OCMArg any] completion:[OCMArg any]]);
   XCTestExpectation *expectation = [self expectationWithDescription:@"cached user returned"];
 
   // When
@@ -249,7 +250,7 @@
   // Given
   _manager.launchingFinished = YES;
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
-  OCMStub(([_mockIdentityManager identify:@"user_1"
+  OCMStub(([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any]
                                completion:[OCMArg invokeBlockWithArgs:@"QON_install", [NSNull null], nil]]));
 
   // When
@@ -278,7 +279,7 @@
   OCMStub([partialManager launch:QONRequestTriggerIdentify
                        isCurrent:[OCMArg any]
                       completion:([OCMArg invokeBlockWithArgs:[NSNull null], launchError, nil])]);
-  OCMReject([_mockIdentityManager identify:[OCMArg any] completion:[OCMArg any]]);
+  OCMReject([_mockIdentityManager identify:[OCMArg any] anonUserID:[OCMArg any] completion:[OCMArg any]]);
   XCTestExpectation *expectation = [self expectationWithDescription:@"identify completed"];
 
   // When
@@ -300,7 +301,7 @@
   NSError *requestError = [NSError errorWithDomain:@"QonversionTests" code:422 userInfo:nil];
   [self stubUnprovenStoredIdentity:@"user_1"];
   _manager.launchingFinished = YES;
-  OCMStub(([_mockIdentityManager identify:@"user_1"
+  OCMStub(([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any]
                                completion:[OCMArg invokeBlockWithArgs:[NSNull null], requestError, nil]]));
   __block NSError *resultError;
 
@@ -319,7 +320,7 @@
   NSError *requestError = [NSError errorWithDomain:@"QonversionTests" code:422 userInfo:nil];
   _manager.launchingFinished = YES;
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
-  OCMStub(([_mockIdentityManager identify:@"user_1"
+  OCMStub(([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any]
                                completion:[OCMArg invokeBlockWithArgs:[NSNull null], requestError, nil]]));
   __block NSError *resultError;
 
@@ -339,12 +340,12 @@
   [self stubUnprovenStoredIdentity:@"user_1"];
   _manager.launchingFinished = YES;
   __block void (^firstCompletion)(NSString *result, NSError *error);
-  OCMStub([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+  OCMStub([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any] completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
     void (^block)(NSString *result, NSError *error);
-    [invocation getArgument:&block atIndex:3];
+    [invocation getArgument:&block atIndex:4];
     firstCompletion = [block copy];
   });
-  OCMStub([_mockIdentityManager identify:@"user_2" completion:[OCMArg any]]);
+  OCMStub([_mockIdentityManager identify:@"user_2" anonUserID:[OCMArg any] completion:[OCMArg any]]);
   [_manager identify:@"user_1" completion:nil];
   [_manager identify:@"user_2" completion:nil];
 
@@ -362,9 +363,9 @@
   _manager.launchingFinished = YES;
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
   NSMutableArray *identityCompletions = [NSMutableArray new];
-  OCMStub([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+  OCMStub([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any] completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
     void (^block)(NSString *result, NSError *error);
-    [invocation getArgument:&block atIndex:3];
+    [invocation getArgument:&block atIndex:4];
     [identityCompletions addObject:[block copy]];
   });
   __block NSUInteger firstCalls = 0;
@@ -413,8 +414,8 @@
   // Given: identify(user_1) is in flight, and its callback starts identify(user_2)
   _manager.launchingFinished = YES;
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
-  OCMStub([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]);
-  OCMExpect([_mockIdentityManager identify:@"user_2" completion:[OCMArg any]]);
+  OCMStub([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any] completion:[OCMArg any]]);
+  OCMExpect([_mockIdentityManager identify:@"user_2" anonUserID:[OCMArg any] completion:[OCMArg any]]);
   __block NSUInteger firstCalls = 0;
   __weak QNProductCenterManager *weakManager = _manager;
   [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
@@ -438,9 +439,9 @@
   _manager.launchingFinished = YES;
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
   __block void (^identityCompletion)(NSString *result, NSError *error);
-  OCMStub([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+  OCMStub([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any] completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
     void (^block)(NSString *result, NSError *error);
-    [invocation getArgument:&block atIndex:3];
+    [invocation getArgument:&block atIndex:4];
     identityCompletion = [block copy];
   });
   __block NSError *resultError;
@@ -480,7 +481,7 @@
     [invocation getArgument:&block atIndex:4];
     launchCompletion = [block copy];
   });
-  OCMReject([_mockIdentityManager identify:[OCMArg any] completion:[OCMArg any]]);
+  OCMReject([_mockIdentityManager identify:[OCMArg any] anonUserID:[OCMArg any] completion:[OCMArg any]]);
   __block NSError *resultError;
   [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
     resultError = error;
@@ -514,7 +515,7 @@
   _manager.launchingFinished = YES;
   OCMStub([_mockClient shared]).andReturn(_mockClient);
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
-  OCMStub(([_mockIdentityManager identify:@"user_1"
+  OCMStub(([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any]
                                completion:[OCMArg invokeBlockWithArgs:@"QON_identified", [NSNull null], nil]]));
   NSMutableArray *launchCompletions = [self captureLaunchRequests:QONRequestTriggerIdentify];
   __block NSUInteger identifyCalls = 0;
@@ -555,7 +556,7 @@
   NSMutableArray *launchCompletions = [self captureLaunchRequests:QONRequestTriggerIdentify];
   OCMStub([_mockClient launchRequest:QONRequestTriggerActualizePermissions
                           completion:([OCMArg invokeBlockWithArgs:[self JSONObjectFromContentsOfFile:keyQNInitFullSuccessJSON], [NSNull null], nil])]);
-  OCMReject([_mockIdentityManager identify:[OCMArg any] completion:[OCMArg any]]);
+  OCMReject([_mockIdentityManager identify:[OCMArg any] anonUserID:[OCMArg any] completion:[OCMArg any]]);
   [_manager identify:@"user_1" completion:nil];
   __block BOOL entitlementsDelivered = NO;
   [_manager checkEntitlements:^(NSDictionary<NSString *, QONEntitlement *> * _Nonnull result, NSError * _Nullable error) {
@@ -606,7 +607,7 @@
   _manager.launchingFinished = YES;
   OCMStub([_mockClient shared]).andReturn(_mockClient);
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
-  OCMStub(([_mockIdentityManager identify:@"user_1"
+  OCMStub(([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any]
                                completion:[OCMArg invokeBlockWithArgs:@"QON_identified", [NSNull null], nil]]));
   id mockRemoteConfigManager = OCMClassMock([QONRemoteConfigManager class]);
   _manager.remoteConfigManager = mockRemoteConfigManager;
@@ -644,9 +645,9 @@
   _manager.launchingFinished = YES;
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
   __block void (^identityReply)(NSString *result, NSError *error);
-  OCMStub([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+  OCMStub([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any] completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
     void (^block)(NSString *result, NSError *error);
-    [invocation getArgument:&block atIndex:3];
+    [invocation getArgument:&block atIndex:4];
     identityReply = [block copy];
   });
   XCTestExpectation *expectation = [self expectationWithDescription:@"identify completed"];
@@ -684,12 +685,39 @@
   XCTAssertNotNil(identifyError);
 }
 
+- (void)testIdentify_currentAttempt_sendsUidCapturedWithValidityCheck {
+  // Given
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  OCMExpect([_mockIdentityManager identify:@"user_1" anonUserID:@"QON_install" completion:[OCMArg any]]);
+
+  // When
+  [_manager identify:@"user_1" completion:nil];
+
+  // Then: the request carries the uid read by the manager, not one read later
+  OCMVerifyAll(_mockIdentityManager);
+}
+
+- (void)testIdentify_attemptInvalidatedBeforeRequest_sendsNoRequest {
+  // Given: an attempt started before a logout (logout counter 0) reaches its request
+  // only after the logout
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  OCMReject([_mockIdentityManager identify:[OCMArg any] anonUserID:[OCMArg any] completion:[OCMArg any]]);
+  [_manager logout];
+
+  // When
+  [_manager processIdentity:@"user_1" logoutCounter:0];
+
+  // Then: no identity request is sent with the uid restored by logout
+  OCMVerifyAll(_mockIdentityManager);
+}
+
 - (void)testLogout_deliversCancelledCallbacksAfterLogoutStateChanges {
   // Given: identify(user_1) is in flight on a switched uid
   _manager.launchingFinished = YES;
   OCMStub([_mockClient shared]).andReturn(_mockClient);
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
-  OCMStub([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]);
+  OCMStub([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any] completion:[OCMArg any]]);
   OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(YES);
   NSMutableArray<NSString *> *events = [NSMutableArray new];
   OCMStub([_mockUserInfoService storeCustomIdentityUserID:nil]).andDo(^(NSInvocation *invocation) {
