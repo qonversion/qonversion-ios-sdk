@@ -3,6 +3,7 @@
 #import "QNTestConstants.h"
 #import "QNAPIClient.h"
 #import "QNRequestSerializer.h"
+#import "QONErrors.h"
 
 #import "Helpers/XCTestCase+TestJSON.h"
 
@@ -176,6 +177,56 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
 
 - (void)testThatOtherEndpointKeepsNon2xxSuccessBody {
   [self assertResponseWithStatus:422 endpoint:@"v2/users/QON_echo" expectsError:NO];
+}
+
+- (NSError *)errorForStatus:(NSInteger)statusCode endpoint:(NSString *)endpoint body:(NSData *)body {
+  NSURL *url = [NSURL URLWithString:[@"https://api2.qonversion.io/" stringByAppendingString:endpoint]];
+  NSURLRequest *request = [NSURLRequest requestWithURL:url];
+  NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:statusCode HTTPVersion:@"HTTP/1.1" headerFields:nil];
+  OCMStub([self.mockRequestSerializer addTryCountToHeader:OCMOCK_ANY request:request]).andReturn(request);
+  OCMStub([_mockSession dataTaskWithRequest:request
+                          completionHandler:([OCMArg invokeBlockWithArgs:body ?: [NSNull null], response, [NSNull null], nil])]);
+  __block NSError *resultError;
+  [_client dataTaskWithRequest:request completion:^(NSDictionary * _Nullable dict, NSError * _Nullable error) {
+    XCTAssertNil(dict);
+    resultError = error;
+  }];
+  return resultError;
+}
+
+- (NSData *)jsonData:(id)object {
+  return [NSJSONSerialization dataWithJSONObject:object options:0 error:nil];
+}
+
+- (void)testThatIdentityNon2xxWithoutBodyKeepsHTTPStatus {
+  XCTAssertEqual([self errorForStatus:422 endpoint:@"v2/identities" body:nil].code, 422);
+}
+
+- (void)testThatIdentityNon2xxWithEmptyBodyKeepsHTTPStatus {
+  XCTAssertEqual([self errorForStatus:409 endpoint:@"v2/identities" body:[NSData data]].code, 409);
+}
+
+- (void)testThatIdentityNon2xxWithUnparsableBodyKeepsHTTPStatus {
+  NSData *body = [@"<html>bad gateway</html>" dataUsingEncoding:NSUTF8StringEncoding];
+  XCTAssertEqual([self errorForStatus:422 endpoint:@"v2/identities" body:body].code, 422);
+}
+
+- (void)testThatIdentityNon2xxWithMalformedEnvelopeKeepsHTTPStatus {
+  // A code of the wrong type would break the errors mapper
+  NSData *body = [self jsonData:@{@"data": @{@"code": @{@"nested": @1}}}];
+  XCTAssertEqual([self errorForStatus:400 endpoint:@"v2/identities" body:body].code, 400);
+}
+
+- (void)testThatIdentityNon2xxWithStructuredErrorKeepsBackendError {
+  NSData *body = [self jsonData:@{@"error": @{@"message": @"Identity is already bound"}}];
+  NSError *error = [self errorForStatus:422 endpoint:@"v2/identities" body:body];
+  XCTAssertEqual(error.code, QONErrorCodeBackendError);
+  XCTAssertEqualObjects(error.localizedDescription, @"Identity is already bound");
+}
+
+- (void)testThatOtherEndpointNon2xxWithoutBodyKeepsExistingError {
+  // Unchanged generic error (internal error; the HTTP status is not used for this endpoint)
+  XCTAssertEqual([self errorForStatus:422 endpoint:@"v2/users/QON_echo" body:nil].code, QONErrorCodeInternalError);
 }
 
 - (void)testThatSessionPerformsSystemServerTrustValidation {

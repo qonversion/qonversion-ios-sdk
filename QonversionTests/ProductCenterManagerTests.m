@@ -836,30 +836,168 @@
   XCTAssertNil(thirdError);
 }
 
-- (void)testRepair_duplicateSameId_sharesCallbacksAsBefore {
-  // Given: the same repair is requested twice
+- (void)testRepair_duplicateSameId_joinsInFlightRepair {
+  // Given: the same repair is requested twice while the first is in flight
   [self stubUnprovenStoredIdentity:@"user_1"];
   _manager.launchingFinished = YES;
   NSMutableArray *replies = [self captureIdentityReplies:@"user_1"];
   __block NSUInteger firstCalls = 0;
   __block NSUInteger secondCalls = 0;
+  __block NSError *secondError;
   [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
     firstCalls += 1;
   }];
   [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
     secondCalls += 1;
+    secondError = error;
   }];
-  XCTAssertEqual(replies.count, 2);
 
-  // When: both replies arrive
-  void (^firstReply)(NSString *, NSError *) = replies[0];
-  firstReply(@"QON_install", nil);
-  void (^secondReply)(NSString *, NSError *) = replies[1];
-  secondReply(@"QON_install", nil);
+  // Then: one request only, so one result cannot race another
+  XCTAssertEqual(replies.count, 1);
 
-  // Then: as before, the first reply completes both callbacks once and the second finds none
+  // When: its reply fails
+  void (^reply)(NSString *, NSError *) = replies[0];
+  NSError *requestError = [NSError errorWithDomain:@"QonversionTests" code:422 userInfo:nil];
+  reply(nil, requestError);
+
+  // Then: both callbacks get that result once
   XCTAssertEqual(firstCalls, 1);
   XCTAssertEqual(secondCalls, 1);
+  XCTAssertEqual(secondError, requestError);
+}
+
+- (void)testRepair_repeatDuringFollowUpLaunch_staysAttachedAndLogoutCancelsIt {
+  // Given: a repair's reply switched the uid and its follow-up launch is running
+  [self stubUnprovenStoredIdentity:@"user_1"];
+  _manager.launchingFinished = YES;
+  OCMStub([_mockClient shared]).andReturn(_mockClient);
+  NSMutableArray *replies = [self captureIdentityReplies:@"user_1"];
+  NSMutableArray *launchCompletions = [self captureLaunchRequests:QONRequestTriggerIdentify];
+  __block NSError *firstError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    firstError = error;
+  }];
+  void (^reply)(NSString *, NSError *) = replies[0];
+  reply(@"QON_identified", nil);
+  XCTAssertEqual(launchCompletions.count, 1);
+
+  // When: the same id is identified again, then the user logs out
+  __block NSUInteger repeatCalls = 0;
+  __block NSError *repeatError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    repeatCalls += 1;
+    repeatError = error;
+  }];
+  XCTAssertEqual(repeatCalls, 0);
+  XCTAssertEqual(replies.count, 1);
+  [_manager logout];
+
+  // Then: the repeat was attached to the repair and is cancelled with it
+  XCTAssertEqual(repeatCalls, 1);
+  XCTAssertNotNil(repeatError);
+  XCTAssertNotNil(firstError);
+}
+
+- (void)testRepair_supersededBeforeAsyncSuccessDelivery_getsSupersededError {
+  // Given: a repair's same-uid reply arrives on a worker thread, so its success is queued
+  // on the main queue
+  [self stubUnprovenStoredIdentity:@"user_1"];
+  _manager.launchingFinished = YES;
+  NSMutableArray *replies = [self captureIdentityReplies:@"user_1"];
+  [self captureIdentityReplies:@"user_2"];
+  XCTestExpectation *expectation = [self expectationWithDescription:@"repair completed"];
+  __block QONUser *repairUser;
+  __block NSError *repairError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    repairUser = user;
+    repairError = error;
+    [expectation fulfill];
+  }];
+  void (^reply)(NSString *, NSError *) = replies[0];
+  dispatch_semaphore_t replyFinished = dispatch_semaphore_create(0);
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    reply(@"QON_install", nil);
+    dispatch_semaphore_signal(replyFinished);
+  });
+  XCTAssertEqual(dispatch_semaphore_wait(replyFinished, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC))), 0);
+
+  // When: a different identify supersedes the repair before the success is delivered
+  [_manager identify:@"user_2" completion:nil];
+
+  // Then: the repair gets the superseded error, not a user
+  [self waitForExpectationsWithTimeout:keyQNTestTimeout handler:nil];
+  XCTAssertNil(repairUser);
+  XCTAssertEqualObjects(repairError.localizedDescription, @"Identify was superseded by a newer identify");
+}
+
+// Runs a logout on a worker thread from inside a Remote Config call and reports whether
+// that logout was still blocked, i.e. whether the manager lock was held during the call.
+- (BOOL)isManagerLockHeldDuringRemoteConfigCall:(SEL)selector {
+  id mockRemoteConfigManager = OCMClassMock([QONRemoteConfigManager class]);
+  _manager.remoteConfigManager = mockRemoteConfigManager;
+  __weak QNProductCenterManager *weakManager = _manager;
+  __block BOOL isLogoutBlocked = NO;
+  dispatch_semaphore_t logoutFinished = dispatch_semaphore_create(0);
+  void (^probe)(NSInvocation *) = ^(NSInvocation *invocation) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+      [weakManager logout];
+      dispatch_semaphore_signal(logoutFinished);
+    });
+    isLogoutBlocked = dispatch_semaphore_wait(logoutFinished, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC))) != 0;
+  };
+  if (selector == @selector(userHasBeenChanged)) {
+    OCMStub([mockRemoteConfigManager userHasBeenChanged]).andDo(probe);
+  } else {
+    OCMStub([mockRemoteConfigManager invalidateRemoteConfigsCache]).andDo(probe);
+  }
+  NSMutableArray *replies = [self captureIdentityReplies:@"user_1"];
+  [_manager identify:@"user_1" completion:nil];
+  void (^reply)(NSString *, NSError *) = replies[0];
+  reply(selector == @selector(userHasBeenChanged) ? @"QON_identified" : @"QON_install", nil);
+  if (isLogoutBlocked) {
+    dispatch_semaphore_wait(logoutFinished, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+  }
+  [mockRemoteConfigManager stopMocking];
+  return isLogoutBlocked;
+}
+
+- (void)testIdentifyReply_switchedUid_resetsRemoteConfigInsideGuardedSection {
+  _manager.launchingFinished = YES;
+  OCMStub([_mockClient shared]).andReturn(_mockClient);
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+
+  XCTAssertTrue([self isManagerLockHeldDuringRemoteConfigCall:@selector(userHasBeenChanged)]);
+}
+
+- (void)testIdentifyReply_sameUid_invalidatesRemoteConfigInsideGuardedSection {
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+
+  XCTAssertTrue([self isManagerLockHeldDuringRemoteConfigCall:@selector(invalidateRemoteConfigsCache)]);
+}
+
+- (void)testIdentifyFailure_staleReplyDoesNotFailNewerQueuedEntitlements {
+  // Given: identify(user_1) is in flight; after a logout, identify(user_2) runs and an
+  // entitlements check queues behind it
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  NSMutableArray *oldReplies = [self captureIdentityReplies:@"user_1"];
+  [self captureIdentityReplies:@"user_2"];
+  [_manager identify:@"user_1" completion:nil];
+  [_manager logout];
+  [_manager identify:@"user_2" completion:nil];
+  __block NSUInteger entitlementsCalls = 0;
+  [_manager checkEntitlements:^(NSDictionary<NSString *, QONEntitlement *> * _Nonnull result, NSError * _Nullable error) {
+    entitlementsCalls += 1;
+  }];
+
+  // When: the old attempt's failure arrives
+  void (^oldReply)(NSString *, NSError *) = oldReplies[0];
+  oldReply(nil, [NSError errorWithDomain:@"QonversionTests" code:500 userInfo:nil]);
+
+  // Then: the newer identify's queued work is untouched
+  XCTAssertEqual(entitlementsCalls, 0);
+  XCTAssertEqual(_manager.entitlementsBlocks.count, 1);
 }
 
 - (void)testIdentifySuccess_callbackLogsOut_laterCallbackGetsInterruption {

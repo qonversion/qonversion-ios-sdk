@@ -570,8 +570,12 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       return;
     }
     
+    // Non-nil only for a non-2xx identity response (SUP3-239): it replaces the generic
+    // missing/unparsable body errors and any body that is not a well-formed error envelope.
+    NSError *identityStatusError = [weakSelf identityStatusErrorForRequest:request response:response];
+
     if ((!data || ![data isKindOfClass:NSData.class])) {
-      completion(nil, [QONErrors internalErrorWithCode:QONErrorCodeFailedToReceiveData]);
+      completion(nil, identityStatusError ?: [QONErrors internalErrorWithCode:QONErrorCodeFailedToReceiveData]);
       return;
     }
 
@@ -584,7 +588,12 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     }
 
     if ((jsonError.code || !dict)) {
-      completion(nil, [QONErrors internalErrorWithCode:QONErrorCodeResponseParsingFailed]);
+      completion(nil, identityStatusError ?: [QONErrors internalErrorWithCode:QONErrorCodeResponseParsingFailed]);
+      return;
+    }
+
+    if (identityStatusError && ![weakSelf isWellFormedErrorEnvelope:dict]) {
+      completion(nil, identityStatusError);
       return;
     }
 
@@ -596,7 +605,6 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       return;
     }
 
-    NSError *identityStatusError = [weakSelf identityStatusErrorForRequest:request response:response];
     if (identityStatusError) {
       completion(nil, identityStatusError);
       return;
@@ -620,6 +628,32 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 
   NSDictionary *userInfo = @{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Identity request failed with HTTP status %ld", (long)statusCode]};
   return [NSError errorWithDomain:QonversionErrorDomain code:statusCode userInfo:userInfo];
+}
+
+// Whether QNErrorsMapper can read the body without failing on a value of the wrong type:
+// it reads data.success/code/message first, else error.message (SUP3-239).
+- (BOOL)isWellFormedErrorEnvelope:(id)body {
+  if (![body isKindOfClass:[NSDictionary class]]) {
+    return NO;
+  }
+
+  id data = body[@"data"];
+  if ([data isKindOfClass:[NSDictionary class]]) {
+    id success = body[@"success"];
+    id code = data[@"code"];
+    id message = data[@"message"];
+    return (!success || [success isKindOfClass:[NSNumber class]])
+        && (!code || [code isKindOfClass:[NSNumber class]])
+        && (!message || [message isKindOfClass:[NSString class]]);
+  }
+
+  id error = body[@"error"];
+  if ([error isKindOfClass:[NSDictionary class]]) {
+    id message = error[@"message"];
+    return !message || [message isKindOfClass:[NSString class]];
+  }
+
+  return NO;
 }
 
 - (NSError *)internalErrorFromResponse:(NSURLResponse *)response {

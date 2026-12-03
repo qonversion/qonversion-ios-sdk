@@ -78,6 +78,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 @property (nonatomic, assign) NSUInteger launchSequence;
 @property (nonatomic, assign) NSUInteger repairSequence;
 @property (nonatomic, copy) NSString *activeRepairIdentityId;
+@property (nonatomic, assign) BOOL isRepairInFlight;
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QONUserInfoCompletionHandler> *> *pendingIdentityBlocks;
 
@@ -275,6 +276,16 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 - (void)identify:(NSString *)identityId completion:(nullable QONUserInfoCompletionHandler)completion {
   self.unhandledLogoutAvailable = NO;
   
+  // A repeat of a binding repair still in flight (including its follow-up launch) joins
+  // it: no second request and no cached shortcut, and it shares the repair's result and
+  // cancellation (SUP3-239).
+  @synchronized (self) {
+    if (self.isRepairInFlight && [self.activeRepairIdentityId isEqualToString:identityId]) {
+      [self addIdentityCompletion:identityId completion:completion];
+      return;
+    }
+  }
+
   NSString *currentIdentityId = [self.userInfoService obtainCustomIdentityUserID];
   if ([currentIdentityId isEqualToString:identityId] && [self isStoredIdentityApplied]) {
     if (completion) {
@@ -301,6 +312,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       supersededCompletions = self.pendingIdentityBlocks[repairIdentityId];
       self.pendingIdentityBlocks[repairIdentityId] = nil;
       self.activeRepairIdentityId = nil;
+      self.isRepairInFlight = NO;
       self.repairSequence += 1;
       self.identityInProgress = NO;
     }
@@ -319,12 +331,13 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     if (self.launchingFinished && !self.restoreInProgress) {
       shouldStart = YES;
       self.identityInProgress = YES;
+      self.isRepairInFlight = self.isRepairInFlight || repairToken > 0;
       logoutCounter = self.logoutCounter;
       shouldLaunchFirst = self.launchError != nil;
     }
   }
 
-  NSError *supersededError = [QONErrors errorWithCode:QONErrorCodeUnknown message:@"Identify was superseded by a newer identify"];
+  NSError *supersededError = [self identifySupersededError];
   for (QONUserInfoCompletionHandler supersededCompletion in supersededCompletions) {
     run_block_on_main(supersededCompletion, nil, supersededError);
   }
@@ -336,9 +349,11 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     __block __weak QNProductCenterManager *weakSelf = self;
 
     [weakSelf launch:QONRequestTriggerIdentify isCurrent:[self isIdentifyCurrent:logoutCounter repairToken:repairToken] completion:^(QONLaunchResult * _Nullable result, NSError * _Nullable error) {
+      __block void (^failEntitlements)(void);
       BOOL isCurrent = [weakSelf performIfCurrent:[weakSelf isIdentifyCurrent:logoutCounter repairToken:repairToken] writes:^{
         if (error) {
           weakSelf.identityInProgress = NO;
+          failEntitlements = [weakSelf takeEntitlementsBlocksFailingWithError:error];
         }
       }];
       if (!isCurrent) {
@@ -348,7 +363,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       }
 
       if (error) {
-        [weakSelf executeEntitlementsBlocksWithError:error];
+        if (failEntitlements) {
+          failEntitlements();
+        }
         [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error];
         [weakSelf failIdentityAttempt:identityId error:error logoutCounter:logoutCounter repairToken:repairToken];
       } else {
@@ -389,9 +406,15 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     // the attempt, so its result must not touch the identity, the uid or the state
     // and callbacks of a newer identify (SUP3-239).
     BOOL isUserSwitched = !error && ![currentUserID isEqualToString:result];
+    // The callback-free Remote Config reset/invalidation and the taking of the failed
+    // attempt's entitlements callbacks happen in the same guarded section as the writes,
+    // so a logout or newer identify after it cannot have its own queued work erased or
+    // failed by this reply. Callbacks are delivered after the lock is released.
+    __block void (^failEntitlements)(void);
     BOOL isCurrent = [weakSelf performIfCurrent:[weakSelf isIdentifyCurrent:logoutCounter repairToken:repairToken] writes:^{
       weakSelf.identityInProgress = NO;
       if (error) {
+        failEntitlements = [weakSelf takeEntitlementsBlocksFailingWithError:error];
         return;
       }
 
@@ -401,6 +424,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       if (isUserSwitched) {
         [[QNAPIClient shared] setUserID:result];
         [weakSelf resetActualPermissionsCache];
+        [weakSelf.remoteConfigManager userHasBeenChanged];
+      } else {
+        [weakSelf.remoteConfigManager invalidateRemoteConfigsCache];
       }
     }];
     if (!isCurrent) {
@@ -408,7 +434,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     }
 
     if (error) {
-      [weakSelf executeEntitlementsBlocksWithError:error];
+      if (failEntitlements) {
+        failEntitlements();
+      }
       [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error];
       [weakSelf failIdentityAttempt:identityId error:error logoutCounter:logoutCounter repairToken:repairToken];
       return;
@@ -421,13 +449,11 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       // (non-destructively) so the next remoteConfig call refetches
       // (DEV-1236 B4). Invalidate BEFORE handlePendingRequests: the replay
       // must miss the cache, or queued completions would be served the
-      // pre-identify evaluation and orphaned by the cache-hit path.
-      [weakSelf.remoteConfigManager invalidateRemoteConfigsCache];
+      // pre-identify evaluation and orphaned by the cache-hit path. The invalidation
+      // runs in the guarded section above, before this replay.
       [weakSelf handlePendingRequests:nil];
       [weakSelf fireIdentitySuccess:identityId logoutCounter:logoutCounter repairToken:repairToken];
     } else {
-      [weakSelf.remoteConfigManager userHasBeenChanged];
-
       // A logout during this launch, or a newer identify superseding a repair, keeps it
       // from publishing the identified user.
       [weakSelf launchWithTrigger:QONRequestTriggerIdentify isCurrent:[weakSelf isIdentifyCurrent:logoutCounter repairToken:repairToken] completion:^(QONLaunchResult * _Nonnull result, NSError * _Nullable error) {
@@ -492,9 +518,8 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 // unstable. Other identify failures keep the pending identity for the existing replay.
 - (void)failIdentityAttempt:(NSString *)identityId error:(NSError *)error logoutCounter:(NSUInteger)logoutCounter repairToken:(NSUInteger)repairToken {
   [self performIfCurrent:[self isIdentifyCurrent:logoutCounter repairToken:repairToken] writes:^{
-    NSString *storedIdentityId = [self.userInfoService obtainCustomIdentityUserID];
-    BOOL isBindingRepair = [storedIdentityId isEqualToString:identityId] && ![self isStoredIdentityApplied];
-    if (isBindingRepair && [self.pendingIdentityUserID isEqualToString:identityId]) {
+    // Repair ownership was captured when the attempt started (repairToken > 0).
+    if (repairToken > 0 && [self.pendingIdentityUserID isEqualToString:identityId]) {
       self.pendingIdentityUserID = nil;
     }
   }];
@@ -512,6 +537,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   @synchronized (self) {
     self.logoutCounter += 1;
     self.activeRepairIdentityId = nil;
+    self.isRepairInFlight = NO;
     identityWasInProgress = self.identityInProgress;
     self.identityInProgress = NO;
     cancelledIdentityBlocks = [self.pendingIdentityBlocks copy];
@@ -1748,12 +1774,35 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     [self performIfCurrent:[self isIdentifyCurrent:logoutCounter repairToken:repairToken] writes:^{
         completions = self.pendingIdentityBlocks[identityId];
         self.pendingIdentityBlocks[identityId] = nil;
+        if (repairToken > 0) {
+            // The repair is finishing: later repeats of its id no longer join it.
+            self.isRepairInFlight = NO;
+        }
     }];
     return completions;
 }
 
+// Same result as the error branch of executeEntitlementsBlocksWithError:, but only takes
+// the callbacks; the caller holds the manager lock and delivers them after releasing it.
+- (void (^)(void))takeEntitlementsBlocksFailingWithError:(NSError *)error {
+    NSArray<QONEntitlementsCompletionHandler> *blocks = [self.entitlementsBlocks copy];
+    if (blocks.count == 0) {
+        return nil;
+    }
+    [self.entitlementsBlocks removeAllObjects];
+    NSDictionary<NSString *, QONEntitlement *> *result = self.pendingIdentityUserID.length > 0 ? @{} : ([self getActualEntitlementsForDefaultState:NO] ?: @{});
+    __block __weak QNProductCenterManager *weakSelf = self;
+    return ^{
+        [weakSelf fireEntitlementsBlocks:blocks result:result error:error];
+    };
+}
+
 - (NSError *)identifyInterruptedByLogoutError {
     return [QONErrors errorWithCode:QONErrorCodeUnknown message:@"Identify was interrupted by logout"];
+}
+
+- (NSError *)identifySupersededError {
+    return [QONErrors errorWithCode:QONErrorCodeUnknown message:@"Identify was superseded by a newer identify"];
 }
 
 - (void)fireIdentitySuccess:(NSString *)identityId logoutCounter:(NSUInteger)logoutCounter repairToken:(NSUInteger)repairToken {
@@ -1765,18 +1814,23 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     // userInfo: can deliver later (after a launch, or after a hop to the main queue), so
     // the attempt is checked again on the main queue right before each callback, since an
     // earlier callback may log out: after a logout the app gets the interruption error,
-    // not the previous account's user. The lock is held only for the check (SUP3-239).
-    BOOL (^isCurrent)(void) = [self isIdentifyCurrent:logoutCounter];
+    // not the previous account's user, and a binding repair superseded by a newer identify
+    // gets the superseded error instead of the newer account's user. The lock is held
+    // only for the check (SUP3-239).
+    BOOL (^isLoggedIn)(void) = [self isIdentifyCurrent:logoutCounter];
+    BOOL (^isCurrent)(void) = [self isIdentifyCurrent:logoutCounter repairToken:repairToken];
     NSError *interruptionError = [self identifyInterruptedByLogoutError];
+    NSError *supersededError = [self identifySupersededError];
     __block __weak QNProductCenterManager *weakSelf = self;
     [self userInfo:^(QONUser * _Nullable user, NSError * _Nullable error) {
         void (^deliver)(void) = ^{
             for (QONUserInfoCompletionHandler completion in completions) {
                 BOOL isStillCurrent = [weakSelf performIfCurrent:isCurrent writes:^{}];
+                BOOL isStillLoggedIn = isStillCurrent || [weakSelf performIfCurrent:isLoggedIn writes:^{}];
                 if (isStillCurrent) {
                     completion(user, error);
                 } else {
-                    completion(nil, interruptionError);
+                    completion(nil, isStillLoggedIn ? supersededError : interruptionError);
                 }
             }
         };
