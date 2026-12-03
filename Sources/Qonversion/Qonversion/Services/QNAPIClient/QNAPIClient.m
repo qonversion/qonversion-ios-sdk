@@ -1387,7 +1387,8 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
 }
 
 - (BOOL)isPurchaseRequest:(NSURLRequest *)request {
-  return [request.URL.path hasSuffix:[@"/" stringByAppendingString:kPurchaseEndpoint]];
+  return [request isKindOfClass:NSURLRequest.class] &&
+    [request.URL.path hasSuffix:[@"/" stringByAppendingString:kPurchaseEndpoint]];
 }
 
 - (NSString *)purchaseTransactionIDFromRequest:(NSURLRequest *)request {
@@ -1400,6 +1401,9 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
 }
 
 - (NSDictionary *)requestBody:(NSURLRequest *)request {
+  if (![request isKindOfClass:NSURLRequest.class]) {
+    return nil;
+  }
   NSData *body = request.HTTPBody;
   id object = body ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : nil;
   return [object isKindOfClass:NSDictionary.class] ? object : nil;

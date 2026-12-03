@@ -177,6 +177,8 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   XCTAssertEqual(alternates.count, 1u);
   XCTAssertEqualObjects(alternates.firstObject.HTTPBody, first.HTTPBody);
   if (terminalResponse) {
+    NSArray *mixedLegacy = [alternates arrayByAddingObject:@"invalid-legacy-entry"];
+    legacy = [QNKeyedArchiver archivedDataWithObject:mixedLegacy];
     XCTAssertNotNil(networkReply);
     if (networkReply) {
       NSHTTPURLResponse *forbidden = [[NSHTTPURLResponse alloc] initWithURL:submitted.URL statusCode:403

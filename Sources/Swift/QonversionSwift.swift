@@ -50,12 +50,15 @@ public class QonversionSwift {
     await reportStoreKit2Error { try await $0.handleTransactions(transactions) }
   }
 
+  @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, visionOS 1.0, *)
   private func reportStoreKit2Error(_ submit: (StoreKit2ServiceInterface) async throws -> Void) async {
     guard let service = storeKitService else { return }
     do {
       try await submit(service)
+    } catch StoreKit2MetadataError.incompleteTransactions(let identifiers) {
+      NSLog("Qonversion StoreKit 2 sync is missing product metadata for %ld transaction(s)", identifiers.count)
     } catch {
-      NSLog("Qonversion StoreKit 2 sync failed: %@", error.localizedDescription)
+      NSLog("Qonversion StoreKit 2 sync failed")
     }
   }
 }
