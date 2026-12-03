@@ -656,7 +656,7 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
   BOOL accepted = !error && [self purchaseResponse:response acknowledgesOwner:owner];
   BOOL acknowledgedOwner = accepted && transactionID.length > 0;
   BOOL acknowledgedReplay = acknowledgedOwner && !completion;
-  BOOL terminal = error && ![QNUtils shouldPurchaseRequestBeRetried:error] &&
+  BOOL terminal = owner.length > 0 && error && ![QNUtils shouldPurchaseRequestBeRetried:error] &&
     ![error.userInfo[kPurchaseRetryRetainedErrorKey] boolValue];
   BOOL keptAnotherReceipt = NO;
   NSURLRequest *followUp;

@@ -2429,18 +2429,35 @@
 }
 
 - (void)testRetryAfterARejectedPaymentCompletesItsOriginalTransaction {
-  [self assertRetryAfterFailedSettlementCompletesOriginalTransaction:[NSError errorWithDomain:@"test" code:422 userInfo:nil]];
+  [self assertRetryAfterFailedSettlementCompletesOriginalTransaction:[NSError errorWithDomain:@"test" code:422 userInfo:nil]
+                                                       ownerReturns:NO redeliveryInFlight:NO];
 }
 
 - (void)testRetryAfterAnUnconfirmedReplyCompletesItsOriginalTransaction {
-  [self assertRetryAfterFailedSettlementCompletesOriginalTransaction:[QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]];
+  [self assertRetryAfterFailedSettlementCompletesOriginalTransaction:[QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]
+                                                       ownerReturns:NO redeliveryInFlight:NO];
 }
 
-- (void)assertRetryAfterFailedSettlementCompletesOriginalTransaction:(NSError *)rejected {
+- (void)testReturningOwnerCheckoutResumesThePreviouslyRejectedPayment {
+  [self assertRetryAfterFailedSettlementCompletesOriginalTransaction:[QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]
+                                                       ownerReturns:YES redeliveryInFlight:NO];
+}
+
+- (void)testReturningOwnerCheckoutVerifiesAccessAfterJoiningAnOlderRedelivery {
+  [self assertRetryAfterFailedSettlementCompletesOriginalTransaction:[QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]
+                                                       ownerReturns:YES redeliveryInFlight:YES];
+}
+
+- (void)assertRetryAfterFailedSettlementCompletesOriginalTransaction:(NSError *)rejected
+                                                        ownerReturns:(BOOL)ownerReturns redeliveryInFlight:(BOOL)redeliveryInFlight {
   _manager.launchingFinished = YES;
   [_manager setApiClient:_mockClient];
   [_manager setValue:@(QONLaunchModeSubscriptionManagement) forKey:@"launchMode"];
-  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  __block NSString *activeUID = @"installation_uid";
+  OCMStub([_mockUserInfoService obtainUserID]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSString *value = activeUID;
+    [invocation setReturnValue:&value];
+  });
   id store = OCMClassMock([QNStoreKitService class]);
   [_manager setValue:store forKey:@"storeKitService"];
   SKPaymentTransaction *transaction = OCMClassMock([SKPaymentTransaction class]);
@@ -2455,9 +2472,13 @@
     __unsafe_unretained SKPaymentTransaction *value = queued ? transaction : nil;
     [invocation setReturnValue:&value];
   });
-  OCMExpect([store resumeUnfinishedTransaction:transaction]).andDo(^(NSInvocation *invocation) {
-    [self.manager handlePurchasedTransaction:transaction forProduct:product];
-  });
+  if (redeliveryInFlight) {
+    OCMReject([store resumeUnfinishedTransaction:transaction]);
+  } else {
+    OCMExpect([store resumeUnfinishedTransaction:transaction]).andDo(^(NSInvocation *invocation) {
+      [self.manager handlePurchasedTransaction:transaction forProduct:product];
+    });
+  }
   NSMutableArray<QNAPIClientDictCompletionHandler> *replies = [NSMutableArray new];
   OCMStub([_mockClient purchaseRequestWith:product transaction:transaction receipt:@"synthetic-receipt"
                          purchaseOptions:nil userID:@"installation_uid" requestTrigger:QONRequestTriggerPurchase
@@ -2483,12 +2504,48 @@
   XCTAssertEqual(callbacks, 1u);
   OCMVerify(never(), [store finishTransaction:transaction]);
 
+  if (ownerReturns) {
+    [self logoutWithPendingIdentity];
+    activeUID = @"replacement_uid";
+    [self waitForIdentityCallbacks];
+    if (redeliveryInFlight) {
+      [_manager handlePurchasedTransaction:transaction forProduct:product];
+      [self waitForIdentityCallbacks];
+      XCTAssertEqual(replies.count, 2u);
+    }
+    OCMStub([_mockUserInfoService storeIdentity:@"installation_uid"]).andDo(^(NSInvocation *invocation) {
+      activeUID = @"installation_uid";
+    });
+    OCMStub(([_mockIdentityManager identify:@"original" completion:[OCMArg invokeBlockWithArgs:@"installation_uid", [NSNull null], nil]]));
+    NSDictionary *identified = @{@"success": @YES, @"data": @{
+      @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[@{@"id": @"current-access", @"active": @YES}]
+    }};
+    OCMExpect(([_mockClient launchRequest:QONRequestTriggerIdentify
+                            completion:[OCMArg invokeBlockWithArgs:identified, [NSNull null], nil]]));
+    XCTestExpectation *returned = [[XCTestExpectation alloc] initWithDescription:@"The original owner is active again"];
+    [_manager identify:@"original" completion:^(QONUser *user, NSError *error) {
+      XCTAssertNil(error);
+      XCTAssertEqualObjects(user.qonversionId, @"installation_uid");
+      [returned fulfill];
+    }];
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[returned] timeout:1], XCTWaiterResultCompleted);
+  }
+  __block QNAPIClientDictCompletionHandler accessReply;
+  if (redeliveryInFlight) {
+    OCMExpect([_mockClient launchRequest:QONRequestTriggerActualizePermissions completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+      __unsafe_unretained QNAPIClientDictCompletionHandler reply;
+      [invocation getArgument:&reply atIndex:3];
+      accessReply = [reply copy];
+    });
+  }
+
   QONProduct *qonProduct = [QONProduct new];
   qonProduct.storeID = @"example";
   XCTestExpectation *completed = [[XCTestExpectation alloc] initWithDescription:@"The retry reports original payment settlement"];
   [_manager purchaseWithResult:qonProduct options:nil completion:^(QONPurchaseResult *result) {
     XCTAssertTrue(result.isSuccessful);
     XCTAssertEqual(result.transaction, transaction);
+    XCTAssertTrue(result.entitlements[redeliveryInFlight ? @"verified-access" : @"receipt-access"].isActive);
     callbacks++;
     [completed fulfill];
   }];
@@ -2500,7 +2557,22 @@
     queued = NO;
   });
   if (replies.count == 2) {
-    replies[1](@{@"success": @YES, @"data": @{@"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[]}}, nil);
+    replies[1](@{@"success": @YES, @"data": @{
+      @"uid": @"installation_uid", @"timestamp": @2, @"permissions": @[@{@"id": @"receipt-access", @"active": @YES}]
+    }}, nil);
+  }
+  if (redeliveryInFlight) {
+    [self waitForIdentityCallbacks];
+    XCTAssertEqual(callbacks, 1u);
+    XCTAssertTrue(_manager.launchResult.entitlements[@"current-access"].isActive);
+    XCTAssertNil(_manager.launchResult.entitlements[@"receipt-access"]);
+    OCMVerify(never(), [store finishTransaction:transaction]);
+    XCTAssertNotNil(accessReply);
+    if (accessReply) {
+      accessReply(@{@"success": @YES, @"data": @{
+        @"uid": @"installation_uid", @"timestamp": @3, @"permissions": @[@{@"id": @"verified-access", @"active": @YES}]
+      }}, nil);
+    }
   }
   XCTAssertEqual([XCTWaiter waitForExpectations:@[completed] timeout:1], XCTWaiterResultCompleted);
   XCTAssertEqual(callbacks, 2u);

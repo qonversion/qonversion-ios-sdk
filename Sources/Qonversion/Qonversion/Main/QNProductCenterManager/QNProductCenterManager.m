@@ -1347,10 +1347,10 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     QNStoreKitPurchaseScope *pendingScope = self.pendingPurchaseScopes[storeID];
     NSString *owner = scope.uid ?: [self recordedPurchaseOwnerForTransactionID:transactionID];
     BOOL joinsSettlement = completion && transactionID.length > 0 && [owner isEqualToString:activeUID] &&
-      !self.purchasingBlocks[storeID] && (!pendingScope || pendingScope == scope) &&
-      (!scope || scope.generation == self.identityGeneration);
+      !self.purchasingBlocks[storeID] && (!pendingScope || pendingScope == scope);
     if (joinsSettlement) {
       scope = scope ?: [self currentPurchaseScope];
+      scope.generation = self.identityGeneration;
       self.transactionPurchaseScopes[transactionID] = scope;
       self.pendingPurchaseScopes[storeID] = scope;
       self.purchasingBlocks[storeID] = completion;
@@ -2786,6 +2786,7 @@ identityGeneration:(NSUInteger)generation
 
   QONPurchaseResult *purchaseResult;
   BOOL ownsBuyer;
+  NSUInteger buyerGeneration;
   BOOL refreshAccess = NO;
   @synchronized (self) {
     NSString *storeID = product.productIdentifier;
@@ -2794,6 +2795,7 @@ identityGeneration:(NSUInteger)generation
       buyer = self.purchasingBlocks[storeID];
     }
     ownsBuyer = buyer && self.purchasingBlocks[storeID] == buyer && (!pendingScope || pendingScope == scope);
+    buyerGeneration = scope.generation;
     if (ownsBuyer) {
       [self.purchasingBlocks removeObjectForKey:storeID];
     }
@@ -2806,7 +2808,15 @@ identityGeneration:(NSUInteger)generation
       finishWithPurchaseReply = NO;
     }
     if (!current) {
-      purchaseResult = [QONPurchaseResult errorWithError:[self identityCancellationError]];
+      BOOL joinedAfterIdentityChange = ownsBuyer && ownerIsActive && buyerGeneration == self.identityGeneration;
+      if (joinedAfterIdentityChange && !purchaseError) {
+        // The existing reply acknowledges the payment. This checkout needs access for its current identity.
+        finishAfterVerification = finishesInSDK;
+        finishWithPurchaseReply = NO;
+        refreshAccess = YES;
+      } else {
+        purchaseResult = [QONPurchaseResult errorWithError:joinedAfterIdentityChange ? purchaseError : [self identityCancellationError]];
+      }
     } else if (purchaseError) {
       if (sequence >= self.publishedAccessSequence && [self shouldCalculateEntitlementsForError:purchaseError] &&
           [self canCalculateEntitlementsForTransactions:@[transaction] products:@[product]]) {
@@ -2875,7 +2885,8 @@ identityGeneration:(NSUInteger)generation
   @synchronized (self) {
     BOOL ownerIsActive = [uid isEqualToString:[self.userInfoService obtainUserID]];
     BOOL current = generation == self.identityGeneration && ownerIsActive;
-    BOOL awaitsAccess = current && !purchaseError && refreshAccess;
+    BOOL currentBuyer = ownsBuyer && buyerGeneration == self.identityGeneration && ownerIsActive;
+    BOOL awaitsAccess = (current || currentBuyer) && !purchaseError && refreshAccess;
     BOOL waitsToFinish = finishAfterVerification && ownerIsActive;
     if (ownerIsActive && !current && !purchaseError) {
       self.purchaseAccessReadBoundary = self.launchSequence;
@@ -2883,7 +2894,7 @@ identityGeneration:(NSUInteger)generation
     if (waitsToFinish || (awaitsAccess && (ownsBuyer || (!buyer && self.deferredPurchasesListener)))) {
       [self waitForVerifiedAccessAfterSequence:self.launchSequence transaction:transaction scope:scope
                                     generation:self.identityGeneration storeID:product.productIdentifier
-                             finishTransaction:finishAfterVerification buyer:current && ownsBuyer ? buyer : nil];
+                             finishTransaction:finishAfterVerification buyer:currentBuyer ? buyer : nil];
     } else if (finishAfterVerification && transactionID) {
       [self retainAcceptedPurchaseAwaitingAccess:transaction scope:scope storeID:product.productIdentifier
                                        sequence:self.launchSequence notifyDeferred:buyer == nil];
@@ -2891,13 +2902,15 @@ identityGeneration:(NSUInteger)generation
     }
     if (ownerIsActive && (refreshAccess || (!current && !purchaseError))) {
       [self refreshEntitlementsForActiveOwner:uid];
-      current = generation == self.identityGeneration && [uid isEqualToString:[self.userInfoService obtainUserID]];
+      ownerIsActive = [uid isEqualToString:[self.userInfoService obtainUserID]];
+      current = generation == self.identityGeneration && ownerIsActive;
+      currentBuyer = ownsBuyer && buyerGeneration == self.identityGeneration && ownerIsActive;
     }
     if (awaitsAccess) {
       return;
     }
     if (ownsBuyer) {
-      deliver = ^{ buyer(current ? purchaseResult : [QONPurchaseResult errorWithError:[self identityCancellationError]]); };
+      deliver = ^{ buyer(currentBuyer ? purchaseResult : [QONPurchaseResult errorWithError:[self identityCancellationError]]); };
     } else if (!buyer && current && !purchaseResult.error) {
       deliver = ^{ [self.deferredPurchasesListener deferredPurchaseCompleted:purchaseResult]; };
     }
