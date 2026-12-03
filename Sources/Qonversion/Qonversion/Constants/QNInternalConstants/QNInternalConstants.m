@@ -49,6 +49,7 @@ NSString *const kKeyQUserDefaultsProductsPermissionsRelation = @"com.qonversion.
 NSString *const kKeyQUserDefaultsPurchaseOptions = @"com.qonversion.keys.purchases.options";
 NSString *const kMainUserDefaultsSuiteName = @"qonversion.localstorage.main";
 NSString *const kKeyQUserDefaultsStoredPurchasesRequests = @"com.qonversion.keys.requests.stored.purchases";
+NSString *const kStoreKitTransactionOwners = @"qonversion.storekit.transaction.owners";
 
 NSString *const kKeyQExperimentStartedEventName = @"offering_within_experiment_called";
 

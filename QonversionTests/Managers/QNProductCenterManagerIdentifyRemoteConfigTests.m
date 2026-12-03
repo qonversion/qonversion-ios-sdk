@@ -5805,6 +5805,7 @@
   model.transactionId = @"first-delivery";
   model.productId = @"example";
   model.appAccountToken = token;
+  OCMStub([_mockClient storedPurchaseOwnerForTransactionId:model.transactionId]).andReturn(@"current_uid");
   OCMExpect([_mockLocalStorage storeObject:@{model.transactionId: @"purchasing_uid"} forKey:@"qonversion.storekit.transaction.owners"]);
   NSDictionary *accepted = @{@"success": @YES, @"data": @{@"uid": @"purchasing_uid"}};
   OCMExpect(([_mockClient handlePurchase:model receipt:@"synthetic-receipt" userID:@"purchasing_uid"
@@ -5883,6 +5884,64 @@
   }
   [self waitForIdentityCallbacks];
   XCTAssertEqualObjects([_manager valueForKey:@"transactionOwnerUIDs"][model.transactionId], @"later_uid");
+  [store stopMocking];
+}
+
+- (void)testStoreKit2RedeliveryAfterRestartKeepsTheProvisionalSubmissionOwner {
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  [_manager setApiClient:_mockClient];
+  __block NSString *activeUID = @"original_uid";
+  OCMStub([_mockUserInfoService obtainUserID]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSString *value = activeUID;
+    [invocation setReturnValue:&value];
+  });
+  NSString *provisionalKey = @"qonversion.storekit2.provisional.owners";
+  __block NSDictionary *provisionalOwners;
+  OCMStub([_mockLocalStorage loadObjectForKey:provisionalKey]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSDictionary *value = provisionalOwners;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([_mockLocalStorage storeObject:OCMOCK_ANY forKey:provisionalKey]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSDictionary *value;
+    [invocation getArgument:&value atIndex:2];
+    provisionalOwners = [value copy];
+  });
+  __block NSUInteger receiptAttempts = 0;
+  OCMStub([store receipt:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    receiptAttempts++;
+    if (receiptAttempts == 2) {
+      __unsafe_unretained QNStoreKitServiceReceiptFetchWithReceiptCompletionHandler reply;
+      [invocation getArgument:&reply atIndex:2];
+      reply(@"new-receipt");
+    }
+  });
+  QONStoreKit2PurchaseModel *model = [QONStoreKit2PurchaseModel new];
+  model.transactionId = @"restart-before-receipt";
+  [_manager handlePurchases:@[model] completion:nil];
+  XCTAssertEqual(receiptAttempts, 1u);
+  XCTAssertEqualObjects(provisionalOwners[model.transactionId], @"original_uid");
+  XCTAssertNil([_manager valueForKey:@"transactionOwnerUIDs"][model.transactionId]);
+
+  activeUID = @"replacement_uid";
+  QNProductCenterManager *restarted = [[QNProductCenterManager alloc] initWithUserInfoService:_mockUserInfoService
+                             identityManager:_mockIdentityManager localStorage:_mockLocalStorage fallbackService:nil];
+  [restarted setApiClient:_mockClient];
+  [restarted setValue:store forKey:@"storeKitService"];
+  NSDictionary *accepted = @{@"success": @YES, @"data": @{@"uid": @"original_uid"}};
+  OCMExpect(([_mockClient handlePurchase:model receipt:@"new-receipt" userID:@"original_uid"
+                           requestTrigger:QONRequestTriggerHandleStoreKit2Transactions
+                               completion:[OCMArg invokeBlockWithArgs:accepted, [NSNull null], nil]]));
+  XCTestExpectation *completed = [[XCTestExpectation alloc] initWithDescription:@"The restarted submission confirms its original owner"];
+  [restarted handlePurchases:@[model] completion:^(BOOL success, NSError *error) {
+    XCTAssertTrue(success);
+    XCTAssertNil(error);
+    [completed fulfill];
+  }];
+  XCTAssertEqual([XCTWaiter waitForExpectations:@[completed] timeout:1], XCTWaiterResultCompleted);
+  XCTAssertEqualObjects([restarted valueForKey:@"transactionOwnerUIDs"][model.transactionId], @"original_uid");
+  XCTAssertNil(provisionalOwners[model.transactionId]);
+  OCMVerifyAll(_mockClient);
   [store stopMocking];
 }
 

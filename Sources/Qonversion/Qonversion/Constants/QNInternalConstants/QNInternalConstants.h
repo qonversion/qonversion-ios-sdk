@@ -47,6 +47,7 @@ extern NSString *const kKeyQUserDefaultsProductsPermissionsRelation;
 extern NSString *const kKeyQUserDefaultsPurchaseOptions;
 extern NSString *const kMainUserDefaultsSuiteName;
 extern NSString *const kKeyQUserDefaultsStoredPurchasesRequests;
+extern NSString *const kStoreKitTransactionOwners;
 extern NSString *const kKeyQExperimentStartedEventName;
 extern NSString *const kKeyNotificationsCustomPayload;
 extern NSUInteger const kQPropertiesSendingPeriodInSeconds;

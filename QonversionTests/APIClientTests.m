@@ -8,6 +8,7 @@
 #import "QNLocalStorage.h"
 #import "QNRequestSerializer.h"
 #import "QONErrors.h"
+#import "QONStoreKit2PurchaseModel.h"
 
 #import "Helpers/XCTestCase+TestJSON.h"
 
@@ -509,6 +510,67 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   } else {
     XCTAssertNotNil(storageValues[conflictsKey]);
   }
+  [transport stopMocking];
+}
+
+- (void)testVerifiedStoreKit2OwnerReplacesADifferentUnconfirmedArchivedOwner {
+  [_client setBaseURL:@"https://example.test/"];
+  NSMutableURLRequest *old = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://example.test/v1/user/purchase"]];
+  old.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
+    @"q_uid": @"unconfirmed_uid", @"receipt": @"retained-receipt", @"purchase": @{@"transaction_id": @"transaction"}
+  } options:0 error:nil];
+  NSMutableDictionary<NSString *, id> *storageValues = [@{
+    kKeyQUserDefaultsStoredPurchasesRequests: [QNKeyedArchiver archivedDataWithObject:@{@"transaction": old}],
+    kStoreKitTransactionOwners: @{@"transaction": @"recorded_uid"}
+  } mutableCopy];
+  id storage = OCMProtocolMock(@protocol(QNLocalStorage));
+  _client.localStorage = storage;
+  OCMStub([storage loadObjectForKey:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSString *key;
+    [invocation getArgument:&key atIndex:2];
+    __unsafe_unretained id value = storageValues[key];
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([storage storeObject:OCMOCK_ANY forKey:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained id value;
+    __unsafe_unretained NSString *key;
+    [invocation getArgument:&value atIndex:2];
+    [invocation getArgument:&key atIndex:3];
+    storageValues[key] = value;
+  });
+  id transport = OCMPartialMock(_client);
+  OCMReject([transport dataTaskWithRequest:OCMOCK_ANY completion:OCMOCK_ANY]);
+  __block QNAPIClientDictCompletionHandler respond;
+  OCMExpect([transport processDictRequest:OCMOCK_ANY completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler reply;
+    [invocation getArgument:&reply atIndex:3];
+    respond = [reply copy];
+  });
+  [_client processStoredRequests];
+  QONStoreKit2PurchaseModel *model = [QONStoreKit2PurchaseModel new];
+  model.transactionId = @"transaction";
+  __block NSUInteger callbacks = 0;
+  NSURLRequest *submitted = [_client handlePurchase:model receipt:@"current-receipt" userID:@"recorded_uid"
+                                    requestTrigger:QONRequestTriggerHandleStoreKit2Transactions
+                                        completion:^(NSDictionary *response, NSError *error) {
+    XCTAssertNil(error);
+    callbacks++;
+  }];
+  NSDictionary *payload = [NSJSONSerialization JSONObjectWithData:submitted.HTTPBody ?: [NSData data] options:0 error:nil];
+  XCTAssertEqualObjects(payload[@"q_uid"], @"recorded_uid");
+  XCTAssertEqualObjects(payload[@"client_uid"], @"recorded_uid");
+  NSString *conflictsKey = @"com.qonversion.keys.conflictingPurchaseRequests";
+  NSArray<NSURLRequest *> *conflicts = [QNKeyedArchiver unarchiveObjectWithData:storageValues[conflictsKey]][@"transaction"];
+  XCTAssertEqualObjects(conflicts.firstObject.HTTPBody, old.HTTPBody);
+  XCTAssertEqual(callbacks, 0u);
+  XCTAssertNotNil(respond);
+  if (respond) {
+    respond(@{@"success": @YES, @"data": @{@"uid": @"recorded_uid"}}, nil);
+  }
+  XCTAssertEqual(callbacks, 1u);
+  XCTAssertEqualObjects([_client acknowledgedPurchaseOwnerForTransactionID:@"transaction"], @"recorded_uid");
+  XCTAssertNil(storageValues[conflictsKey]);
+  OCMVerifyAll(transport);
   [transport stopMocking];
 }
 
