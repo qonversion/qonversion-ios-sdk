@@ -190,7 +190,6 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
   NSDictionary *body = [self.requestSerializer purchaseInfo:purchaseInfo receipt:receipt];
   NSString *owner;
   NSURLRequest *request;
-  NSURLRequest *archivedAtAdmission;
   @synchronized (self) {
     owner = [self storedPurchaseOwnerForTransactionId:transactionID] ?: [self acknowledgedPurchaseOwnerForTransactionID:transactionID] ?: userID;
     NSDictionary *resultData = [self enrichParameters:body userID:owner];
@@ -198,8 +197,7 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
     if (![self beginLivePurchaseForTransactionID:transactionID request:request owner:owner completion:completion]) {
       return [request copy];
     }
-    [self keepPurchaseRequestIfNotStored:request transactionID:transactionID];
-    archivedAtAdmission = transactionID.length > 0 ? [self storedPurchasesRequests][transactionID] : nil;
+    [self storeRequestForRetry:request transactionId:transactionID];
   }
 
   NSMutableDictionary *rateLimitParameters = [body mutableCopy];
@@ -214,7 +212,6 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
       }
       return;
     }
-    [self updatePurchaseRetry:request transactionID:transactionID replacing:archivedAtAdmission];
     [self processDictRequest:request completion:^(NSDictionary *response, NSError *error) {
       [self finishSentPurchase:request transactionID:transactionID response:response error:error
             attemptedReceipts:nil allowsRateLimitRetry:YES completion:completion];
@@ -258,7 +255,6 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
 
   NSURLRequest *request = [self.requestBuilder makePurchaseRequestWith:resultData requestTrigger:requestTrigger];
   NSString *transactionID = [self purchaseTransactionIDFromRequest:request];
-  NSURLRequest *archivedAtAdmission;
   @synchronized (self) {
     if (transactionID.length > 0 && ![self purchaseRequestHasReceipt:request]) {
       NSURLRequest *savedRequest = [self storedPurchasesRequests][transactionID];
@@ -272,8 +268,7 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
     if (![self beginLivePurchaseForTransactionID:transactionID request:request owner:userID completion:completion]) {
       return [request copy];
     }
-    [self keepPurchaseRequestIfNotStored:request transactionID:transactionID];
-    archivedAtAdmission = transactionID.length > 0 ? [self storedPurchasesRequests][transactionID] : nil;
+    [self storeRequestForRetry:request transactionId:transactionID];
   }
 
   [self.rateLimiter validateRateLimit:QONRateLimitedRequestTypePurchase
@@ -287,7 +282,6 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
       return;
     }
 
-    [self updatePurchaseRetry:request transactionID:transactionID replacing:archivedAtAdmission];
     [self processDictRequest:request completion:^(NSDictionary *response, NSError *error) {
       [self finishSentPurchase:request transactionID:transactionID response:response error:error
             attemptedReceipts:nil allowsRateLimitRetry:YES completion:completion];
@@ -1176,18 +1170,6 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
     }
   }
   return [self purchaseRequest:pending suppliesDifferentReceiptFrom:request];
-}
-
-- (void)updatePurchaseRetry:(NSURLRequest *)request transactionID:(NSString *)transactionID replacing:(NSURLRequest *)prior {
-  if (transactionID.length == 0) {
-    return;
-  }
-  @synchronized (self) {
-    // A redelivery can archive a new receipt before rate limiting completes.
-    if ([self purchaseRequest:[self storedPurchasesRequests][transactionID] matches:prior]) {
-      [self storeRequestForRetry:request transactionId:transactionID];
-    }
-  }
 }
 
 - (void)removeStoredPurchaseRequest:(NSURLRequest *)request transactionId:(NSString *)transactionId {

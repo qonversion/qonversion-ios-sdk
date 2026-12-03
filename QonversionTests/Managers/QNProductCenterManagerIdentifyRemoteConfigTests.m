@@ -3075,7 +3075,15 @@
   [self assertUnconfirmedPurchaseRemainsAvailableForRetry:@{@"success": @YES} requestError:nil];
 }
 
-- (void)testLocallyRateLimitedRequestReplaysItsExistingWireRequest {
+- (void)testLocallyRateLimitedStoreKit1RequestRetainsTheNewestSameOwnerReceipt {
+  [self assertLocallyRateLimitedRequestRetainsNewestReceiptForStoreKit2:NO];
+}
+
+- (void)testLocallyRateLimitedStoreKit2RequestRetainsTheNewestSameOwnerReceipt {
+  [self assertLocallyRateLimitedRequestRetainsNewestReceiptForStoreKit2:YES];
+}
+
+- (void)assertLocallyRateLimitedRequestRetainsNewestReceiptForStoreKit2:(BOOL)storeKit2 {
   QNAPIClient *client = [QNAPIClient new];
   client.localStorage = _mockLocalStorage;
   [client setBaseURL:@"https://example.test/"];
@@ -3094,6 +3102,16 @@
     [invocation getArgument:&value atIndex:2];
     archived = value;
   });
+  __block NSData *alternates;
+  OCMStub([_mockLocalStorage loadObjectForKey:kStoredRequestsKey]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value = alternates;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([_mockLocalStorage storeObject:OCMOCK_ANY forKey:kStoredRequestsKey]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value;
+    [invocation getArgument:&value atIndex:2];
+    alternates = value;
+  });
   NSError *rateLimit = [QONErrors errorWithQONErrorCode:QONErrorCodeApiRateLimitExceeded];
   id limiter = OCMClassMock([QONRateLimiter class]);
   OCMExpect(([limiter validateRateLimit:QONRateLimitedRequestTypePurchase params:OCMOCK_ANY
@@ -3108,25 +3126,40 @@
     scheduledReplay = [retry copy];
   });
   __block NSUInteger callbacks = 0;
-  [client purchaseRequestWith:@{@"purchase": @{@"transaction_id": @"transaction"}, @"receipt": @"later-receipt"}
-               requestTrigger:QONRequestTriggerPurchase completion:^(NSDictionary *response, NSError *error) {
+  QNAPIClientDictCompletionHandler completion = ^(NSDictionary *response, NSError *error) {
     XCTAssertNil(response);
     XCTAssertEqualObjects(error, rateLimit);
     callbacks++;
-  }];
+  };
+  if (storeKit2) {
+    QONStoreKit2PurchaseModel *model = [QONStoreKit2PurchaseModel new];
+    model.transactionId = @"transaction";
+    model.productId = @"example";
+    [client handlePurchase:model receipt:@"later-receipt" userID:@"original_uid"
+            requestTrigger:QONRequestTriggerHandleStoreKit2Transactions completion:completion];
+  } else {
+    [client purchaseRequestWith:@{@"purchase": @{@"transaction_id": @"transaction"}, @"receipt": @"later-receipt"}
+                 requestTrigger:QONRequestTriggerPurchase completion:completion];
+  }
   XCTAssertEqual(callbacks, 1u);
   XCTAssertEqualObjects([client storedPurchaseOwnerForTransactionId:@"transaction"], @"original_uid");
-  XCTAssertEqualObjects([QNKeyedArchiver unarchiveObjectWithData:archived][@"transaction"], original);
+  NSURLRequest *latest = [QNKeyedArchiver unarchiveObjectWithData:archived][@"transaction"];
+  NSDictionary *payload = [NSJSONSerialization JSONObjectWithData:latest.HTTPBody ?: [NSData data] options:0 error:nil];
+  XCTAssertEqualObjects(payload[@"receipt"], @"later-receipt");
+  NSArray<NSURLRequest *> *older = [QNKeyedArchiver unarchiveObjectWithData:alternates];
+  XCTAssertEqual(older.count, 1u);
+  XCTAssertEqualObjects(older.firstObject.HTTPBody, original.HTTPBody);
   XCTAssertNotNil(scheduledReplay);
   NSDictionary *accepted = @{@"success": @YES, @"data": @{@"uid": @"original_uid"}};
   OCMExpect(([transport dataTaskWithRequest:[OCMArg checkWithBlock:^BOOL(NSURLRequest *request) {
-    return [request.HTTPBody isEqualToData:original.HTTPBody];
+    return [request.HTTPBody isEqualToData:latest.HTTPBody];
   }] completion:[OCMArg invokeBlockWithArgs:accepted, [NSNull null], nil]]));
   if (scheduledReplay) {
     scheduledReplay();
   }
   XCTAssertEqual(callbacks, 1u);
   XCTAssertNil([client storedPurchaseOwnerForTransactionId:@"transaction"]);
+  XCTAssertNil(alternates);
   OCMVerifyAll(limiter);
   OCMVerifyAll(transport);
   OCMVerifyAll(_mockLocalStorage);
