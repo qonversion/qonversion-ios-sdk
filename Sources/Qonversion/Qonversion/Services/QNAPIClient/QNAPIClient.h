@@ -66,6 +66,8 @@ NS_ASSUME_NONNULL_BEGIN
                 completion:(QNAPIClientDictCompletionHandler)completion;
 - (void)processStoredRequests;
 - (nullable NSString *)storedPurchaseOwnerForTransactionId:(NSString *)transactionId;
+- (nullable NSString *)acknowledgedPurchaseOwnerForTransactionID:(NSString *)transactionID;
+- (void)removeAcknowledgedPurchaseOwnerForTransactionID:(NSString *)transactionID;
 - (void)storeRequestForRetry:(NSURLRequest *)request transactionId:(NSString *)transactionId;
 - (void)keepPurchaseRequestIfNotStored:(NSURLRequest *)request transactionID:(NSString *)transactionId;
 - (void)removeStoredPurchaseRequest:(NSURLRequest *)request transactionId:(NSString *)transactionId;

@@ -10,6 +10,17 @@ import Foundation
 import StoreKit
 @_exported import Qonversion
 
+private enum StoreKit2MetadataError: LocalizedError {
+  case incompleteTransactions([String])
+
+  var errorDescription: String? {
+    switch self {
+    case .incompleteTransactions(let identifiers):
+      return "Missing StoreKit product metadata for transactions: \(identifiers.joined(separator: ", "))"
+    }
+  }
+}
+
 protocol StoreKit2ServiceInterface {
   
   @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, visionOS 1.0, *)
@@ -54,6 +65,11 @@ public class StoreKit2Service: StoreKit2ServiceInterface {
   private func handleTransactions(_ transactions: [Transaction], for productIds: [String]) async throws {
     let products: [Product] = try await Product.products(for: Set(productIds))
     let mappedTransactions: [Qonversion.StoreKit2PurchaseModel] = await mapper.map(transactions: transactions, with: products)
+    if mappedTransactions.count != transactions.count {
+      let mappedIDs = Set(mappedTransactions.map(\.transactionId))
+      let missingIDs = transactions.map { String($0.id) }.filter { !mappedIDs.contains($0) }
+      throw StoreKit2MetadataError.incompleteTransactions(missingIDs)
+    }
     try await Qonversion.shared().handlePurchases(mappedTransactions)
   }
   

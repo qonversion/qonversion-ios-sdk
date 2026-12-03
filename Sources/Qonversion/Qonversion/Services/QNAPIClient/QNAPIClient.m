@@ -16,6 +16,7 @@
 
 NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 static NSString *const kPurchaseRetryDelay = @"QONPurchaseRetryDelay";
+static NSString *const kAcknowledgedPurchaseOwners = @"com.qonversion.keys.acknowledgedPurchaseOwners";
 static NSString *const kStoredPurchaseRetryDeadlines = @"com.qonversion.keys.purchaseRetryDeadlines";
 static const NSTimeInterval kMaximumAutomaticPurchaseRetryDelay = 60;
 static const NSTimeInterval kMaximumPurchaseReplayTimerDelay = 24 * 60 * 60;
@@ -189,7 +190,7 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
   NSURLRequest *request;
   NSURLRequest *archivedAtAdmission;
   @synchronized (self) {
-    owner = [self storedPurchaseOwnerForTransactionId:transactionID] ?: userID;
+    owner = [self storedPurchaseOwnerForTransactionId:transactionID] ?: [self acknowledgedPurchaseOwnerForTransactionID:transactionID] ?: userID;
     NSDictionary *resultData = [self enrichParameters:body userID:owner];
     request = [self.requestBuilder makePurchaseRequestWith:resultData requestTrigger:requestTrigger];
     if (![self beginLivePurchaseForTransactionID:transactionID request:request owner:owner completion:completion]) {
@@ -647,6 +648,7 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
                 completion:(QNAPIClientDictCompletionHandler)completion {
   NSString *owner = [self purchaseOwnerFromRequest:request];
   BOOL accepted = !error && ((!owner && !completion) || [self purchaseResponse:response acknowledgesOwner:owner]);
+  BOOL acknowledgedReplay = accepted && !completion && transactionID.length > 0 && owner.length > 0;
   BOOL terminal = error && ![QNUtils shouldPurchaseRequestBeRetried:error] &&
     ![error.userInfo[kPurchaseRetryRetainedErrorKey] boolValue];
   BOOL keptAnotherReceipt = NO;
@@ -668,6 +670,9 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
       self.replayingStoredPurchases[transactionID] = followUp;
     } else {
       if (accepted) {
+        if (acknowledgedReplay) {
+          [self storeAcknowledgedPurchaseOwner:owner transactionID:transactionID];
+        }
         [self removeStoredPurchaseRequest:request transactionId:transactionID];
       }
       if (transactionID.length > 0 && retryDelay > 0) {
@@ -734,7 +739,7 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
   for (QNAPIClientDictCompletionHandler waiter in waiters) {
     waiter(response, resultError);
   }
-  if (accepted && !completion && waiters.count == 0 && transactionID.length && owner.length) {
+  if (acknowledgedReplay) {
     void (^acknowledged)(NSString *, NSString *) = self.storedPurchaseAcknowledged;
     if (acknowledged) {
       acknowledged(transactionID, owner);
@@ -1230,6 +1235,37 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
   }
   
   return unarchivedData;
+}
+
+- (NSDictionary *)acknowledgedPurchaseOwners {
+  id saved = [self.localStorage loadObjectForKey:kAcknowledgedPurchaseOwners];
+  return [saved isKindOfClass:NSDictionary.class] ? saved : @{};
+}
+
+- (NSString *)acknowledgedPurchaseOwnerForTransactionID:(NSString *)transactionID {
+  if (transactionID.length == 0) {
+    return nil;
+  }
+  @synchronized (self) {
+    id owner = [self acknowledgedPurchaseOwners][transactionID];
+    return [owner isKindOfClass:NSString.class] && [owner length] > 0 ? owner : nil;
+  }
+}
+
+- (void)storeAcknowledgedPurchaseOwner:(NSString *)owner transactionID:(NSString *)transactionID {
+  @synchronized (self) {
+    NSMutableDictionary *owners = [[self acknowledgedPurchaseOwners] mutableCopy];
+    if (owner || owners[transactionID]) {
+      owners[transactionID] = owner;
+      [self.localStorage storeObject:owners.count > 0 ? [owners copy] : nil forKey:kAcknowledgedPurchaseOwners];
+    }
+  }
+}
+
+- (void)removeAcknowledgedPurchaseOwnerForTransactionID:(NSString *)transactionID {
+  if (transactionID.length > 0) {
+    [self storeAcknowledgedPurchaseOwner:nil transactionID:transactionID];
+  }
 }
 
 - (NSString *)storedPurchaseOwnerForTransactionId:(NSString *)transactionId {

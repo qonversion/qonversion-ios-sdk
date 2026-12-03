@@ -23,7 +23,7 @@ public class QonversionSwift {
   public func syncStoreKit2Purchases() {
     if #available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, visionOS 1.0, *) {
       Task.init {
-        try? await storeKitService?.syncTransactions()
+        await reportStoreKit2Error { try await $0.syncTransactions() }
       }
     }
   }
@@ -31,7 +31,7 @@ public class QonversionSwift {
   /// Call this function to sync purchases if you are using StoreKit2.
   @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, visionOS 1.0, *)
   public func syncStoreKit2Transactions() async {
-    try? await storeKitService?.syncTransactions()
+    await reportStoreKit2Error { try await $0.syncTransactions() }
   }
   
   /// Call this function to sync StoreKit2 transaction with Qonversion.
@@ -39,7 +39,7 @@ public class QonversionSwift {
   ///   - transaction: StoreKit2 transaction
   @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, visionOS 1.0, *)
   public func handleTransaction(_ transaction: Transaction) async {
-    try? await storeKitService?.handleTransaction(transaction)
+    await reportStoreKit2Error { try await $0.handleTransaction(transaction) }
   }
   
   /// Call this function to sync StoreKit2 transactions with Qonversion.
@@ -47,6 +47,15 @@ public class QonversionSwift {
   ///   - transactions: an array of StoreKit2 transactions
   @available(iOS 15.0, macOS 12.0, tvOS 15.0, watchOS 8.0, visionOS 1.0, *)
   public func handleTransactions(_ transactions: [Transaction]) async {
-    try? await storeKitService?.handleTransactions(transactions)
+    await reportStoreKit2Error { try await $0.handleTransactions(transactions) }
+  }
+
+  private func reportStoreKit2Error(_ submit: (StoreKit2ServiceInterface) async throws -> Void) async {
+    guard let service = storeKitService else { return }
+    do {
+      try await submit(service)
+    } catch {
+      NSLog("Qonversion StoreKit 2 sync failed: %@", error.localizedDescription)
+    }
   }
 }

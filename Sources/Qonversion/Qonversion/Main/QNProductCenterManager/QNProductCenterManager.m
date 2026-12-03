@@ -2401,7 +2401,7 @@ identityGeneration:(NSUInteger)generation
       if (transactionID.length == 0) {
         continue;
       }
-      NSString *owner = [client storedPurchaseOwnerForTransactionId:transactionID];
+      NSString *owner = [client storedPurchaseOwnerForTransactionId:transactionID] ?: [client acknowledgedPurchaseOwnerForTransactionID:transactionID];
       id recordedOwner = self.transactionOwnerUIDs[transactionID];
       if (!owner && [recordedOwner isKindOfClass:NSString.class]) {
         owner = recordedOwner;
@@ -2543,7 +2543,10 @@ identityGeneration:(NSUInteger)generation
     id ownerRecord = ownerKey ? self.paymentOwners[ownerKey] : nil;
     NSDictionary *paymentOwner = [ownerRecord isKindOfClass:NSDictionary.class] ? ownerRecord : nil;
     savedOwner = savedOwner ?: paymentOwner[@"uid"];
-    savedOwner = savedOwner ?: (transactionID ? [self.apiClient storedPurchaseOwnerForTransactionId:transactionID] : nil);
+    if (transactionID.length > 0) {
+      savedOwner = savedOwner ?: [self.apiClient storedPurchaseOwnerForTransactionId:transactionID];
+      savedOwner = savedOwner ?: [self.apiClient acknowledgedPurchaseOwnerForTransactionID:transactionID];
+    }
     savedOwner = savedOwner ?: [self recordedPurchaseOwnerForTransactionID:transaction.originalTransaction.transactionIdentifier];
     BOOL resolvedOwner = [savedOwner isKindOfClass:NSString.class] && [savedOwner length] > 0;
     if (!transactionScope && !resolvedOwner && !matchesPendingPayment && [self hasPersistedPaymentOwnerForStoreID:storeID]) {
@@ -2560,7 +2563,9 @@ identityGeneration:(NSUInteger)generation
       self.transactionPurchaseScopes[transactionID] = scope;
       [self.settlingPurchaseIDs addObject:transactionID];
       [self rememberPurchaseOwner:scope.uid transactionID:transactionID];
-      acknowledgedByReplay = [scope.uid isEqualToString:self.acknowledgedStoredPurchaseOwners[transactionID]];
+      NSString *acknowledgedOwner = self.acknowledgedStoredPurchaseOwners[transactionID] ?:
+        [self.apiClient acknowledgedPurchaseOwnerForTransactionID:transactionID];
+      acknowledgedByReplay = [scope.uid isEqualToString:acknowledgedOwner];
       if (acknowledgedByReplay) {
         [self.acknowledgedStoredPurchaseOwners removeObjectForKey:transactionID];
       }
@@ -3012,6 +3017,7 @@ identityGeneration:(NSUInteger)generation
   [self.acknowledgedStoredPurchaseOwners removeObjectForKey:transactionID];
   [self.transactionPurchaseScopes removeObjectForKey:transactionID];
   [self.settlingPurchaseIDs removeObject:transactionID];
+  [self.apiClient removeAcknowledgedPurchaseOwnerForTransactionID:transactionID];
   [self updatePurchaseOptions:nil purchaseKey:[@"transaction:" stringByAppendingString:transactionID]];
   // StoreKit can restore a finished purchase later using its original transaction ID.
 }
@@ -3028,7 +3034,8 @@ identityGeneration:(NSUInteger)generation
   if ([owner isKindOfClass:NSString.class] && [owner length] > 0) {
     return owner;
   }
-  return [self.apiClient storedPurchaseOwnerForTransactionId:transactionID];
+  return [self.apiClient storedPurchaseOwnerForTransactionId:transactionID] ?:
+    [self.apiClient acknowledgedPurchaseOwnerForTransactionID:transactionID];
 }
 
 - (NSString *)recordedOwnerForRestoredTransaction:(SKPaymentTransaction *)transaction {
@@ -3090,7 +3097,9 @@ identityGeneration:(NSUInteger)generation
       }
       [self.settlingPurchaseIDs addObject:transactionID];
       [self rememberPurchaseOwner:uid transactionID:transactionID];
-      acknowledgedByReplay = [uid isEqualToString:self.acknowledgedStoredPurchaseOwners[transactionID]];
+      NSString *acknowledgedOwner = self.acknowledgedStoredPurchaseOwners[transactionID] ?:
+        [self.apiClient acknowledgedPurchaseOwnerForTransactionID:transactionID];
+      acknowledgedByReplay = [uid isEqualToString:acknowledgedOwner];
       if (acknowledgedByReplay) {
         [self.acknowledgedStoredPurchaseOwners removeObjectForKey:transactionID];
       }
