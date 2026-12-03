@@ -3140,6 +3140,7 @@ identityGeneration:(NSUInteger)generation
   BOOL tracksNativeRestore;
   BOOL acknowledgedByReplay = NO;
   NSString *uid;
+  QNStoreKitPurchaseScope *scope;
   NSString *transactionID = transaction.transactionIdentifier;
   @synchronized (self) {
     context = [self.restoredTransactionContexts objectForKey:transaction] ?: self.nativeRestoreContext;
@@ -3149,6 +3150,8 @@ identityGeneration:(NSUInteger)generation
       context.uid = [self.userInfoService obtainUserID];
     }
     uid = [self recordedOwnerForRestoredTransaction:transaction] ?: context.uid;
+    scope = [self currentPurchaseScope];
+    scope.uid = uid;
     if (![uid isEqualToString:context.uid]) {
       context.includesTransactionsFromAnotherOwner = YES;
     }
@@ -3172,6 +3175,7 @@ identityGeneration:(NSUInteger)generation
         return;
       }
       [self.settlingPurchaseIDs addObject:transactionID];
+      self.transactionPurchaseScopes[transactionID] = scope;
       [self rememberPurchaseOwner:uid transactionID:transactionID];
       NSString *acknowledgedOwner = self.acknowledgedStoredPurchaseOwners[transactionID] ?:
         [self.apiClient acknowledgedPurchaseOwnerForTransactionID:transactionID];
@@ -3189,7 +3193,7 @@ identityGeneration:(NSUInteger)generation
     dispatch_async(dispatch_get_main_queue(), ^{
       NSDictionary *acknowledged = @{@"success": @YES, @"data": @{@"uid": uid}};
       [weakSelf finishRestoredTransaction:transaction storeID:product.productIdentifier response:acknowledged error:nil
-                                   request:nil userID:uid restoreContext:context tracksNativeRestore:tracksNativeRestore];
+                                   request:nil scope:scope restoreContext:context tracksNativeRestore:tracksNativeRestore];
     });
     return;
   }
@@ -3204,7 +3208,7 @@ identityGeneration:(NSUInteger)generation
                                                               requestTrigger:QONRequestTriggerSyncHistoricalData
                                                                   completion:^(NSDictionary *response, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
-          [weakSelf finishRestoredTransaction:transaction storeID:product.productIdentifier response:response error:error request:request userID:uid
+          [weakSelf finishRestoredTransaction:transaction storeID:product.productIdentifier response:response error:error request:request scope:scope
                                     restoreContext:context tracksNativeRestore:tracksNativeRestore];
         });
       }];
@@ -3214,8 +3218,9 @@ identityGeneration:(NSUInteger)generation
 
 - (void)finishRestoredTransaction:(SKPaymentTransaction *)transaction storeID:(NSString *)storeID
                         response:(NSDictionary *)response error:(NSError *)error
-                         request:(NSURLRequest *)request userID:(NSString *)uid restoreContext:(QNStoreKitRestoreContext *)context
+                         request:(NSURLRequest *)request scope:(QNStoreKitPurchaseScope *)scope restoreContext:(QNStoreKitRestoreContext *)context
               tracksNativeRestore:(BOOL)tracksNativeRestore {
+  NSString *uid = scope.uid;
   NSError *settlementError = error;
   NSDictionary *data = [self settlementDataFromResponse:response userID:uid error:&settlementError];
   NSString *transactionID = transaction.transactionIdentifier;
@@ -3225,18 +3230,19 @@ identityGeneration:(NSUInteger)generation
   BOOL verifiedAccess = accepted && [self hasValidLaunchTimestamp:data[@"timestamp"]] &&
     [self hasCompletePermissions:data[@"permissions"]];
   BOOL finishesInSDK = self.launchMode == QONLaunchModeSubscriptionManagement;
-  if (verifiedAccess && finishesInSDK) {
+  BOOL stillQueued;
+  @synchronized (self) {
+    stillQueued = transactionID.length == 0 || self.transactionPurchaseScopes[transactionID] == scope;
+  }
+  if (stillQueued && verifiedAccess && finishesInSDK) {
     [self.storeKitService finishTransaction:transaction];
   }
   @synchronized (self) {
-    if (transactionID.length > 0) {
+    if (transactionID.length > 0 && self.transactionPurchaseScopes[transactionID] == scope) {
       if (!verifiedAccess || !finishesInSDK) {
         [self.settlingPurchaseIDs removeObject:transactionID];
       }
       if (accepted && finishesInSDK && !verifiedAccess) {
-        QNStoreKitPurchaseScope *scope = [self currentPurchaseScope];
-        scope.uid = uid;
-        self.transactionPurchaseScopes[transactionID] = scope;
         [self retainAcceptedPurchaseAwaitingAccess:transaction scope:scope storeID:storeID
                                          sequence:self.launchSequence notifyDeferred:NO];
       }

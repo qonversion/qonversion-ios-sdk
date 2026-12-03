@@ -4595,6 +4595,61 @@
   [store stopMocking];
 }
 
+- (void)testRemovedRestoreDoesNotRecreateAClaimOnUidOnlyAcknowledgment {
+  [self assertRemovedRestoreIgnoresNativeFinishWithVerifiedAccess:NO];
+}
+
+- (void)testRemovedRestoreDoesNotFinishAgainOnVerifiedAcknowledgment {
+  [self assertRemovedRestoreIgnoresNativeFinishWithVerifiedAccess:YES];
+}
+
+- (void)assertRemovedRestoreIgnoresNativeFinishWithVerifiedAccess:(BOOL)verifiedAccess {
+  _manager.launchingFinished = YES;
+  [_manager setApiClient:_mockClient];
+  [_manager setValue:@(QONLaunchModeSubscriptionManagement) forKey:@"launchMode"];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  SKPayment *payment = OCMClassMock([SKPayment class]);
+  OCMStub([payment productIdentifier]).andReturn(@"example");
+  SKPaymentTransaction *transaction = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([transaction payment]).andReturn(payment);
+  OCMStub([transaction transactionIdentifier]).andReturn(@"removed-restore");
+  OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStateRestored);
+  SKProduct *product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"example");
+  OCMStub([store productAt:@"example"]).andReturn(product);
+  __block QNAPIClientDictCompletionHandler restoreReply;
+  OCMStub([_mockClient purchaseRequestWith:product transaction:transaction receipt:@"synthetic-receipt"
+                         purchaseOptions:nil userID:@"installation_uid" requestTrigger:QONRequestTriggerSyncHistoricalData
+                             completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler reply;
+    [invocation getArgument:&reply atIndex:8];
+    restoreReply = [reply copy];
+  });
+  [_manager handlePurchasedTransaction:transaction forProduct:product];
+  [self waitForIdentityCallbacks];
+  XCTAssertNotNil(restoreReply);
+  [_manager handleRemovedTransactions:@[transaction]];
+  NSDictionary *result = verifiedAccess ?
+    @{@"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[]} : @{@"uid": @"installation_uid"};
+  if (restoreReply) {
+    restoreReply(@{@"success": @YES, @"data": result}, nil);
+  }
+  [self waitForIdentityCallbacks];
+  OCMVerify(never(), [store finishTransaction:transaction]);
+  XCTAssertNil([_manager valueForKey:@"transactionPurchaseScopes"][@"removed-restore"]);
+  XCTAssertNil([_manager valueForKey:@"purchasesAwaitingAccess"][@"removed-restore"]);
+
+  QONProduct *qonProduct = [QONProduct new];
+  qonProduct.storeID = @"example";
+  OCMExpect([store purchase:@"example" options:nil identityId:OCMOCK_ANY]).andReturn(product);
+  [_manager purchaseWithResult:qonProduct options:nil completion:^(QONPurchaseResult *result) {}];
+  OCMVerifyAll(store);
+  [store stopMocking];
+}
+
 - (void)testRestoredTransactionWithAnotherUidRemainsAvailableForRetry {
   [self assertUnconfirmedRestoreRemainsAvailableForRetry:@{@"success": @YES, @"data": @{@"uid": @"another_uid"}}];
 }
