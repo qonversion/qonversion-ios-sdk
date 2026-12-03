@@ -712,6 +712,156 @@
   OCMVerifyAll(_mockIdentityManager);
 }
 
+// MARK: - SUP3-239: a binding repair superseded by a newer identify
+
+- (NSMutableArray *)captureIdentityReplies:(NSString *)identityId {
+  NSMutableArray *replies = [NSMutableArray new];
+  OCMStub([_mockIdentityManager identify:identityId anonUserID:[OCMArg any] completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+    void (^block)(NSString *result, NSError *error);
+    [invocation getArgument:&block atIndex:4];
+    [replies addObject:[block copy]];
+  });
+  return replies;
+}
+
+- (void)testRepair_replyAfterNewerIdentifyStarted_changesNothing {
+  // Given: a repair of user_1 is in flight when identify(user_2) starts
+  [self stubUnprovenStoredIdentity:@"user_1"];
+  _manager.launchingFinished = YES;
+  NSMutableArray *repairReplies = [self captureIdentityReplies:@"user_1"];
+  NSMutableArray *newerReplies = [self captureIdentityReplies:@"user_2"];
+  __block NSUInteger repairCalls = 0;
+  __block NSError *repairError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    repairCalls += 1;
+    repairError = error;
+  }];
+  __block NSUInteger newerCalls = 0;
+  [_manager identify:@"user_2" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    newerCalls += 1;
+  }];
+
+  // Then: the superseded repair finished once with an error
+  XCTAssertEqual(repairCalls, 1);
+  XCTAssertNotNil(repairError);
+
+  // When: the repair's reply arrives while identify(user_2) is still running
+  OCMReject([_mockUserInfoService storeIdentity:[OCMArg any]]);
+  OCMReject([_mockUserInfoService storeCustomIdentityUserID:@"user_1"]);
+  void (^repairReply)(NSString *, NSError *) = repairReplies[0];
+  repairReply(@"QON_install", nil);
+
+  // Then: nothing is written, and the newer identify keeps its pending state and callbacks
+  XCTAssertEqual(repairCalls, 1);
+  XCTAssertEqual(newerCalls, 0);
+  XCTAssertEqualObjects(_manager.pendingIdentityUserID, @"user_2");
+  XCTAssertFalse([_manager isUserStable]);
+  XCTAssertEqual(newerReplies.count, 1);
+  OCMVerifyAll(_mockUserInfoService);
+}
+
+- (void)testRepair_replyAfterNewerIdentifyCompleted_changesNothing {
+  // Given: a repair of user_1 is superseded by identify(user_2), which completes
+  [self stubUnprovenStoredIdentity:@"user_1"];
+  _manager.launchingFinished = YES;
+  NSMutableArray *repairReplies = [self captureIdentityReplies:@"user_1"];
+  NSMutableArray *newerReplies = [self captureIdentityReplies:@"user_2"];
+  __block NSUInteger repairCalls = 0;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    repairCalls += 1;
+  }];
+  __block NSUInteger newerCalls = 0;
+  __block NSError *newerError;
+  [_manager identify:@"user_2" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    newerCalls += 1;
+    newerError = error;
+  }];
+  void (^newerReply)(NSString *, NSError *) = newerReplies[0];
+  newerReply(@"QON_install", nil);
+  XCTAssertEqual(newerCalls, 1);
+  XCTAssertNil(newerError);
+  OCMVerify([_mockUserInfoService storeCustomIdentityUserID:@"user_2"]);
+
+  // When: the repair's reply arrives late
+  OCMReject([_mockUserInfoService storeIdentity:[OCMArg any]]);
+  OCMReject([_mockUserInfoService storeCustomIdentityUserID:@"user_1"]);
+  void (^repairReply)(NSString *, NSError *) = repairReplies[0];
+  repairReply(@"QON_install", nil);
+
+  // Then: it does not overwrite the newer result or call anyone again
+  XCTAssertEqual(repairCalls, 1);
+  XCTAssertEqual(newerCalls, 1);
+  XCTAssertTrue([_manager isUserStable]);
+  OCMVerifyAll(_mockUserInfoService);
+}
+
+- (void)testRepair_AThenBThenA_eachCallbackCompletesOnce {
+  // Given: repair(user_1), identify(user_2), then identify(user_1) again
+  [self stubUnprovenStoredIdentity:@"user_1"];
+  _manager.launchingFinished = YES;
+  NSMutableArray *firstIdReplies = [self captureIdentityReplies:@"user_1"];
+  NSMutableArray *secondIdReplies = [self captureIdentityReplies:@"user_2"];
+  __block NSUInteger firstCalls = 0;
+  __block NSError *firstError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    firstCalls += 1;
+    firstError = error;
+  }];
+  __block NSUInteger secondCalls = 0;
+  [_manager identify:@"user_2" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    secondCalls += 1;
+  }];
+  __block NSUInteger thirdCalls = 0;
+  __block NSError *thirdError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    thirdCalls += 1;
+    thirdError = error;
+  }];
+  XCTAssertEqual(firstIdReplies.count, 2);
+
+  // When: the first repair's reply arrives late, then user_2 and the second user_1 reply
+  void (^firstReply)(NSString *, NSError *) = firstIdReplies[0];
+  firstReply(@"QON_install", nil);
+  XCTAssertEqual(thirdCalls, 0);
+  void (^secondReply)(NSString *, NSError *) = secondIdReplies[0];
+  secondReply(@"QON_install", nil);
+  void (^thirdReply)(NSString *, NSError *) = firstIdReplies[1];
+  thirdReply(@"QON_install", nil);
+
+  // Then: every callback completed exactly once, the superseded one with an error
+  XCTAssertEqual(firstCalls, 1);
+  XCTAssertNotNil(firstError);
+  XCTAssertEqual(secondCalls, 1);
+  XCTAssertEqual(thirdCalls, 1);
+  XCTAssertNil(thirdError);
+}
+
+- (void)testRepair_duplicateSameId_sharesCallbacksAsBefore {
+  // Given: the same repair is requested twice
+  [self stubUnprovenStoredIdentity:@"user_1"];
+  _manager.launchingFinished = YES;
+  NSMutableArray *replies = [self captureIdentityReplies:@"user_1"];
+  __block NSUInteger firstCalls = 0;
+  __block NSUInteger secondCalls = 0;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    firstCalls += 1;
+  }];
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    secondCalls += 1;
+  }];
+  XCTAssertEqual(replies.count, 2);
+
+  // When: both replies arrive
+  void (^firstReply)(NSString *, NSError *) = replies[0];
+  firstReply(@"QON_install", nil);
+  void (^secondReply)(NSString *, NSError *) = replies[1];
+  secondReply(@"QON_install", nil);
+
+  // Then: as before, the first reply completes both callbacks once and the second finds none
+  XCTAssertEqual(firstCalls, 1);
+  XCTAssertEqual(secondCalls, 1);
+}
+
 - (void)testLogout_deliversCancelledCallbacksAfterLogoutStateChanges {
   // Given: identify(user_1) is in flight on a switched uid
   _manager.launchingFinished = YES;
