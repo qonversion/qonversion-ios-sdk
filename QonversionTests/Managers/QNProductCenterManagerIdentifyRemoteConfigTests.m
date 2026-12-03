@@ -3907,6 +3907,82 @@
   [self assertAcceptedPurchaseWithoutPermissionsRecoversAfterRefreshFailure:YES ownerReturns:NO checksEntitlements:YES retriesPurchase:NO];
 }
 
+- (void)testStoreKitRemovalReleasesTheProductWhileAcceptedPurchaseAccessIsPending {
+  _manager.launchingFinished = YES;
+  [_manager setApiClient:_mockClient];
+  [_manager setValue:@(QONLaunchModeSubscriptionManagement) forKey:@"launchMode"];
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
+  id store = OCMClassMock([QNStoreKitService class]);
+  [_manager setValue:store forKey:@"storeKitService"];
+  SKProduct *product = OCMClassMock([SKProduct class]);
+  OCMStub([product productIdentifier]).andReturn(@"example");
+  OCMStub([store productAt:@"example"]).andReturn(product);
+  __block NSString *paymentToken;
+  OCMStub([store purchase:@"example" options:nil identityId:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSString *token;
+    [invocation getArgument:&token atIndex:4];
+    paymentToken = [token copy];
+    __unsafe_unretained SKProduct *value = product;
+    [invocation setReturnValue:&value];
+  });
+  QONProduct *qonProduct = [QONProduct new];
+  qonProduct.storeID = @"example";
+  __block NSUInteger callbacks = 0;
+  [_manager purchaseWithResult:qonProduct options:nil completion:^(QONPurchaseResult *result) {
+    XCTAssertEqual(result.error.code, NSURLErrorNotConnectedToInternet);
+    callbacks++;
+  }];
+  XCTAssertNotNil(paymentToken);
+  SKPayment *payment = OCMClassMock([SKPayment class]);
+  OCMStub([payment applicationUsername]).andReturn(paymentToken);
+  OCMStub([payment productIdentifier]).andReturn(@"example");
+  SKPaymentTransaction *transaction = OCMClassMock([SKPaymentTransaction class]);
+  OCMStub([transaction payment]).andReturn(payment);
+  OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  OCMStub([transaction transactionIdentifier]).andReturn(@"removed-payment");
+  OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
+  NSDictionary *accepted = @{@"success": @YES, @"data": @{@"uid": @"installation_uid"}};
+  OCMExpect(([_mockClient purchaseRequestWith:product transaction:transaction receipt:@"synthetic-receipt"
+                         purchaseOptions:nil userID:@"installation_uid" requestTrigger:QONRequestTriggerPurchase
+                             completion:[OCMArg invokeBlockWithArgs:accepted, [NSNull null], nil]]));
+  __block QNAPIClientDictCompletionHandler accessReply;
+  OCMStub([_mockClient launchRequest:QONRequestTriggerActualizePermissions completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QNAPIClientDictCompletionHandler reply;
+    [invocation getArgument:&reply atIndex:3];
+    accessReply = [reply copy];
+  });
+  [_manager handlePurchasedTransaction:transaction forProduct:product];
+  [self waitForIdentityCallbacks];
+  [self waitForIdentityCallbacks];
+  XCTAssertNotNil(accessReply);
+  XCTAssertEqual(callbacks, 0u);
+  XCTAssertNotNil([_manager valueForKey:@"pendingPurchaseScopes"][@"example"]);
+
+  [_manager handleRemovedTransactions:@[transaction]];
+  XCTAssertNil([_manager valueForKey:@"pendingPurchaseScopes"][@"example"]);
+  if (accessReply) {
+    accessReply(nil, [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil]);
+  }
+  [self waitForIdentityCallbacks];
+  XCTAssertEqual(callbacks, 1u);
+  XCTAssertNil([_manager valueForKey:@"purchasesAwaitingAccess"][@"removed-payment"]);
+  OCMVerify(never(), [store finishTransaction:transaction]);
+
+  accessReply = nil;
+  [_manager checkEntitlements:^(NSDictionary *entitlements, NSError *error) { XCTAssertNil(error); }];
+  XCTAssertNotNil(accessReply);
+  if (accessReply) {
+    accessReply(@{@"success": @YES, @"data": @{
+      @"uid": @"installation_uid", @"timestamp": @1, @"permissions": @[]
+    }}, nil);
+  }
+  [self waitForIdentityCallbacks];
+  [_manager purchaseWithResult:qonProduct options:nil completion:^(QONPurchaseResult *result) {}];
+  OCMVerify(times(2), [store purchase:@"example" options:nil identityId:OCMOCK_ANY]);
+  OCMVerifyAll(_mockClient);
+  [store stopMocking];
+}
+
 - (void)testDeferredPurchaseNotifiesItsListenerAfterAutomaticAccessRetry {
   id manager = OCMPartialMock(_manager);
   __block dispatch_block_t retry;

@@ -2752,6 +2752,10 @@ identityGeneration:(NSUInteger)generation
       }
       purchaseResult = [QONPurchaseResult successWithEntitlements:entitlements transaction:transaction];
     }
+    if (transactionID.length > 0 && self.transactionPurchaseScopes[transactionID] != scope) {
+      finishAfterVerification = NO;
+      finishWithPurchaseReply = NO;
+    }
     if (pendingScope == scope && !finishAfterVerification) {
       [self.pendingPurchaseScopes removeObjectForKey:storeID];
     }
@@ -2813,6 +2817,7 @@ identityGeneration:(NSUInteger)generation
   QONEntitlementsCompletionHandler completion = ^(NSDictionary *entitlements, NSError *error) {
     QNProductCenterManager *manager = weakSelf;
     QONPurchaseResult *result;
+    BOOL finishVerifiedTransaction = NO;
     @synchronized (manager) {
       BOOL current = generation == manager.identityGeneration && [scope.uid isEqual:[manager.userInfoService obtainUserID]];
       if (!current) {
@@ -2823,19 +2828,24 @@ identityGeneration:(NSUInteger)generation
       } else {
         result = [QONPurchaseResult errorWithError:error ?: [QONErrors errorWithQONErrorCode:QONErrorCodeResponseParsingFailed]];
       }
-      if (finishTransaction) {
-        if (transaction.transactionIdentifier) {
-          [manager.settlingPurchaseIDs removeObject:transaction.transactionIdentifier];
+      NSString *transactionID = transaction.transactionIdentifier;
+      BOOL stillQueued = transactionID.length == 0 || manager.transactionPurchaseScopes[transactionID] == scope;
+      if (finishTransaction && stillQueued) {
+        if (transactionID.length > 0) {
+          [manager.settlingPurchaseIDs removeObject:transactionID];
         }
-        if (result.isSuccessful && manager.pendingPurchaseScopes[storeID] == scope) {
-          [manager.pendingPurchaseScopes removeObjectForKey:storeID];
-        } else if (!result.isSuccessful) {
+        if (result.isSuccessful) {
+          finishVerifiedTransaction = YES;
+          if (manager.pendingPurchaseScopes[storeID] == scope) {
+            [manager.pendingPurchaseScopes removeObjectForKey:storeID];
+          }
+        } else {
           [manager retainAcceptedPurchaseAwaitingAccess:transaction scope:scope storeID:storeID
                                               sequence:sequence notifyDeferred:buyer == nil];
         }
       }
     }
-    if (finishTransaction && result.isSuccessful) {
+    if (finishVerifiedTransaction) {
       [manager.storeKitService finishTransaction:transaction];
     }
     if (buyer) {
@@ -2941,9 +2951,11 @@ identityGeneration:(NSUInteger)generation
   NSMutableArray<dispatch_block_t> *notifications = [NSMutableArray new];
   @synchronized (self) {
     for (SKPaymentTransaction *transaction in transactions) {
+      NSString *transactionID = transaction.transactionIdentifier;
+      BOOL settling = transactionID.length > 0 && [self.settlingPurchaseIDs containsObject:transactionID];
       QONPurchaseResultCompletionHandler buyer = [self clearRemovedPurchase:transaction];
       if (buyer) {
-        NSError *error = transaction.transactionState == SKPaymentTransactionStatePurchased ?
+        NSError *error = transaction.transactionState == SKPaymentTransactionStatePurchased && !settling ?
           [QONErrors errorWithQONErrorCode:QONErrorCodeProductNotFound] : [self identityCancellationError];
         [notifications addObject:^{ [self handlePurchaseError:error completion:buyer]; }];
       }
@@ -2963,8 +2975,7 @@ identityGeneration:(NSUInteger)generation
   SKPaymentTransactionState state = transaction.transactionState;
   BOOL ownsPendingPayment = state == SKPaymentTransactionStatePurchasing || state == SKPaymentTransactionStateDeferred ||
     state == SKPaymentTransactionStatePurchased;
-  if (!ownsPendingPayment || storeID.length == 0 ||
-      (transactionID.length > 0 && [self.settlingPurchaseIDs containsObject:transactionID])) {
+  if (!ownsPendingPayment || storeID.length == 0) {
     return nil;
   }
   QNStoreKitPurchaseScope *scope = self.pendingPurchaseScopes[storeID];
@@ -3000,6 +3011,7 @@ identityGeneration:(NSUInteger)generation
   [self.purchasesAwaitingAccess removeObjectForKey:transactionID];
   [self.acknowledgedStoredPurchaseOwners removeObjectForKey:transactionID];
   [self.transactionPurchaseScopes removeObjectForKey:transactionID];
+  [self.settlingPurchaseIDs removeObject:transactionID];
   [self updatePurchaseOptions:nil purchaseKey:[@"transaction:" stringByAppendingString:transactionID]];
   // StoreKit can restore a finished purchase later using its original transaction ID.
 }
