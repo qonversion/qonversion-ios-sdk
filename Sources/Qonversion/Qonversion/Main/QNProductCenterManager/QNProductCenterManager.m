@@ -461,7 +461,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     [self handlePendingRequests:nil];
   }
 
-  NSError *interruptionError = [QONErrors errorWithCode:QONErrorCodeUnknown message:@"Identify was interrupted by logout"];
+  NSError *interruptionError = [self identifyInterruptedByLogoutError];
   for (NSArray<QONUserInfoCompletionHandler> *completions in cancelledIdentityBlocks.allValues) {
     for (QONUserInfoCompletionHandler completion in completions) {
       run_block_on_main(completion, nil, interruptionError);
@@ -1044,17 +1044,29 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   }
 }
 
-// A launch started by identify and cancelled by logout publishes nothing. It marks
-// launching finished only if no newer launch started, and resumes queued work through
+// A launch started by identify is not started at all if logout already invalidated
+// that identify, so it cannot mark launching unfinished and block the logged-out user's
+// work. If logout lands while it runs, it publishes nothing, marks launching finished
+// only if no newer launch started, and resumes queued work through
 // handlePendingRequests, which leaves it to a newer launch or identify that owns it
 // (SUP3-239).
 - (void)launch:(QONRequestTrigger)requestTrigger
      isCurrent:(nullable BOOL (^)(void))isCurrent
     completion:(void (^)(QONLaunchResult * _Nullable result, NSError * _Nullable error))completion {
-  _launchingFinished = NO;
   NSUInteger launchSequence;
-  @synchronized (self) {
-    launchSequence = ++self.launchSequence;
+  if (isCurrent) {
+    @synchronized (self) {
+      if (!isCurrent()) {
+        return;
+      }
+      _launchingFinished = NO;
+      launchSequence = ++self.launchSequence;
+    }
+  } else {
+    _launchingFinished = NO;
+    @synchronized (self) {
+      launchSequence = ++self.launchSequence;
+    }
   }
   __block __weak QNProductCenterManager *weakSelf = self;
   [self.apiClient launchRequest:requestTrigger completion:^(NSDictionary * _Nullable dict, NSError * _Nullable error) {
@@ -1657,15 +1669,38 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     return completions;
 }
 
+- (NSError *)identifyInterruptedByLogoutError {
+    return [QONErrors errorWithCode:QONErrorCodeUnknown message:@"Identify was interrupted by logout"];
+}
+
 - (void)fireIdentitySuccess:(NSString *)identityId logoutCounter:(NSUInteger)logoutCounter {
     NSArray *completions = [self takeIdentityCompletions:identityId logoutCounter:logoutCounter];
     if (!completions) {
         return;
     }
 
+    // userInfo: can deliver later (after a launch, or after a hop to the main queue), so
+    // the attempt is checked again on the main queue right before the app sees it: after
+    // a logout the app gets the interruption error, not the previous account's user. The
+    // lock is held only for the check (SUP3-239).
+    BOOL (^isCurrent)(void) = [self isIdentifyCurrent:logoutCounter];
+    NSError *interruptionError = [self identifyInterruptedByLogoutError];
+    __block __weak QNProductCenterManager *weakSelf = self;
     [self userInfo:^(QONUser * _Nullable user, NSError * _Nullable error) {
-        for (QONUserInfoCompletionHandler completion in completions) {
-            run_block_on_main(completion, user, error);
+        void (^deliver)(void) = ^{
+            BOOL isStillCurrent = [weakSelf performIfCurrent:isCurrent writes:^{}];
+            for (QONUserInfoCompletionHandler completion in completions) {
+                if (isStillCurrent) {
+                    completion(user, error);
+                } else {
+                    completion(nil, interruptionError);
+                }
+            }
+        };
+        if ([NSThread isMainThread]) {
+            deliver();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), deliver);
         }
     }];
 }

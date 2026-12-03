@@ -599,6 +599,82 @@
   XCTAssertFalse(entitlementsDelivered);
 }
 
+- (void)testIdentify_logoutBeforePostSwitchLaunchStarts_launchIsNotStarted {
+  // Given: identify switches the uid; the logout lands after the reply was applied and
+  // before the follow-up launch starts (injected at the Remote Config notification that
+  // sits between the two)
+  _manager.launchingFinished = YES;
+  OCMStub([_mockClient shared]).andReturn(_mockClient);
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  OCMStub(([_mockIdentityManager identify:@"user_1"
+                               completion:[OCMArg invokeBlockWithArgs:@"QON_identified", [NSNull null], nil]]));
+  id mockRemoteConfigManager = OCMClassMock([QONRemoteConfigManager class]);
+  _manager.remoteConfigManager = mockRemoteConfigManager;
+  __weak QNProductCenterManager *weakManager = _manager;
+  OCMStub([mockRemoteConfigManager userHasBeenChanged]).andDo(^(NSInvocation *invocation) {
+    [weakManager logout];
+  });
+  OCMReject([_mockClient launchRequest:QONRequestTriggerIdentify completion:[OCMArg any]]);
+  __block NSUInteger identifyCalls = 0;
+  __block NSError *identifyError;
+
+  // When
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    identifyCalls += 1;
+    identifyError = error;
+  }];
+
+  // Then: the invalidated launch is not started, launching stays finished, the attempt
+  // ended once with the interruption error, and new work is served right away
+  OCMVerifyAll(_mockClient);
+  XCTAssertTrue(_manager.launchingFinished);
+  XCTAssertEqual(identifyCalls, 1);
+  XCTAssertNotNil(identifyError);
+  __block BOOL entitlementsDelivered = NO;
+  [_manager checkEntitlements:^(NSDictionary<NSString *, QONEntitlement *> * _Nonnull result, NSError * _Nullable error) {
+    entitlementsDelivered = YES;
+  }];
+  XCTAssertTrue(entitlementsDelivered);
+  [mockRemoteConfigManager stopMocking];
+}
+
+- (void)testIdentify_logoutBeforeAsyncSuccessDelivery_deliversInterruptionError {
+  // Given: the identity reply arrives on a background queue, so the success callback is
+  // delivered later on the main queue
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  __block void (^identityReply)(NSString *result, NSError *error);
+  OCMStub([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+    void (^block)(NSString *result, NSError *error);
+    [invocation getArgument:&block atIndex:3];
+    identityReply = [block copy];
+  });
+  XCTestExpectation *expectation = [self expectationWithDescription:@"identify completed"];
+  __block NSUInteger identifyCalls = 0;
+  __block QONUser *identifyUser;
+  __block NSError *identifyError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    identifyCalls += 1;
+    identifyUser = user;
+    identifyError = error;
+    [expectation fulfill];
+  }];
+  XCTAssertNotNil(identityReply);
+  dispatch_sync(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    identityReply(@"QON_install", nil);
+  });
+  XCTAssertEqual(identifyCalls, 0);
+
+  // When: the user logs out before the main queue delivers the success
+  [_manager logout];
+
+  // Then: the app gets the interruption error, once, and no user
+  [self waitForExpectationsWithTimeout:keyQNTestTimeout handler:nil];
+  XCTAssertEqual(identifyCalls, 1);
+  XCTAssertNil(identifyUser);
+  XCTAssertNotNil(identifyError);
+}
+
 - (void)testLogout_deliversCancelledCallbacksAfterLogoutStateChanges {
   // Given: identify(user_1) is in flight on a switched uid
   _manager.launchingFinished = YES;
