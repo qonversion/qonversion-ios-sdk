@@ -13,15 +13,10 @@
 @implementation QNIdentityManager
 
 - (void)identify:(NSString *)userID completion:(QNIdentityCompletionHandler)completion {
-  __block __weak QNIdentityManager *weakSelf = self;
-  
+  // The caller persists the returned uid, so a result that arrives after logout
+  // can be dropped without writing it (SUP3-239).
   NSString *anonUserID = [self.userInfoService obtainUserID];
-  [self.identityService identify:userID anonUserID:anonUserID completion:^(NSString * _Nullable result, NSError * _Nullable error) {
-    if (result.length > 0) {
-      [weakSelf.userInfoService storeIdentity:result];
-    }
-    completion(result, error);
-  }];
+  [self.identityService identify:userID anonUserID:anonUserID completion:completion];
 }
 
 - (BOOL)logoutIfNeeded {

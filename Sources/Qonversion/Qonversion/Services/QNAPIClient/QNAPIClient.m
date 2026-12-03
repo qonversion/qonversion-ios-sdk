@@ -596,8 +596,30 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       return;
     }
 
+    NSError *identityStatusError = [weakSelf identityStatusErrorForRequest:request response:response];
+    if (identityStatusError) {
+      completion(nil, identityStatusError);
+      return;
+    }
+
     completion(dict, nil);
   }] resume];
+}
+
+// An identity response counts only with a 2xx status (SUP3-239). Other endpoints keep
+// the status handling above.
+- (NSError *)identityStatusErrorForRequest:(NSURLRequest *)request response:(NSURLResponse *)response {
+  if (![request.URL.path hasSuffix:kIdentityEndpoint] || ![response isKindOfClass:[NSHTTPURLResponse class]]) {
+    return nil;
+  }
+
+  NSInteger statusCode = ((NSHTTPURLResponse *)response).statusCode;
+  if (statusCode >= 200 && statusCode < 300) {
+    return nil;
+  }
+
+  NSDictionary *userInfo = @{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"Identity request failed with HTTP status %ld", (long)statusCode]};
+  return [NSError errorWithDomain:QonversionErrorDomain code:statusCode userInfo:userInfo];
 }
 
 - (NSError *)internalErrorFromResponse:(NSURLResponse *)response {

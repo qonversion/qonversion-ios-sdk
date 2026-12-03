@@ -137,6 +137,47 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   [self waitForExpectationsWithTimeout:keyQNTestTimeout handler:nil];
 }
 
+// MARK: - SUP3-239: identity responses need a 2xx status
+
+- (void)assertResponseWithStatus:(NSInteger)statusCode
+                        endpoint:(NSString *)endpoint
+                    expectsError:(BOOL)expectsError {
+  NSURL *url = [NSURL URLWithString:[@"https://api2.qonversion.io/" stringByAppendingString:endpoint]];
+  NSURLRequest *request = [NSURLRequest requestWithURL:url];
+  NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:statusCode HTTPVersion:@"HTTP/1.1" headerFields:nil];
+  NSData *body = [NSJSONSerialization dataWithJSONObject:@{@"success": @YES, @"data": @{@"anon_id": @"QON_echo"}} options:0 error:nil];
+
+  OCMStub([self.mockRequestSerializer addTryCountToHeader:OCMOCK_ANY request:request]).andReturn(request);
+  OCMStub([_mockSession dataTaskWithRequest:request
+                          completionHandler:([OCMArg invokeBlockWithArgs:body, response, [NSNull null], nil])]);
+  XCTestExpectation *expectation = [self expectationWithDescription:@""];
+
+  [_client dataTaskWithRequest:request completion:^(NSDictionary * _Nullable dict, NSError * _Nullable error) {
+    if (expectsError) {
+      XCTAssertNil(dict);
+      XCTAssertEqual(error.code, statusCode);
+    } else {
+      XCTAssertNil(error);
+      XCTAssertEqualObjects(dict[@"data"][@"anon_id"], @"QON_echo");
+    }
+    [expectation fulfill];
+  }];
+
+  [self waitForExpectationsWithTimeout:keyQNTestTimeout handler:nil];
+}
+
+- (void)testThatIdentityResponseWithNon2xxStatusFails {
+  [self assertResponseWithStatus:422 endpoint:@"v2/identities" expectsError:YES];
+}
+
+- (void)testThatIdentityResponseWith201StatusSucceeds {
+  [self assertResponseWithStatus:201 endpoint:@"v2/identities" expectsError:NO];
+}
+
+- (void)testThatOtherEndpointKeepsNon2xxSuccessBody {
+  [self assertResponseWithStatus:422 endpoint:@"v2/users/QON_echo" expectsError:NO];
+}
+
 - (void)testThatSessionPerformsSystemServerTrustValidation {
   // A session created without a delegate cannot answer a server-trust challenge itself,
   // so URLSession applies the system trust evaluation. Guards DEV-1837: the SDK shipped

@@ -63,22 +63,22 @@
   
   OCMStub([self.mockUserInfoService obtainUserID]).andReturn(anonUserID);
   OCMStub([self.mockIdentityService identify:userID anonUserID:anonUserID completion:OCMOCK_ANY]).andDo(testBlock);
-  
-  OCMExpect([self.mockUserInfoService storeIdentity:identityID]);
-  
+
+  // SUP3-239: the caller persists the uid, so the manager must not write it
+  // (the strict mock fails on any unexpected storeIdentity: call).
+
   // when
   [self.manager identify:userID completion:^(NSString * _Nullable result, NSError * _Nullable error) {
     resultString = result;
     resultError = error;
   }];
-  
+
   // then
   XCTAssertEqual(resultString, identityID);
   XCTAssertEqual(randomError, resultError);
-  
+
   OCMVerify([self.mockUserInfoService obtainUserID]);
-  OCMVerify([self.mockUserInfoService storeIdentity:identityID]);
-  
+
   OCMVerify([self.mockIdentityService identify:userID anonUserID:anonUserID completion:OCMOCK_ANY]);
 }
 

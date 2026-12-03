@@ -240,6 +240,102 @@
   OCMVerifyAll(_mockIdentityManager);
 }
 
+- (void)testIdentify_success_storesReturnedUidAndIdentity {
+  // Given
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  OCMStub(([_mockIdentityManager identify:@"user_1"
+                               completion:[OCMArg invokeBlockWithArgs:@"QON_install", [NSNull null], nil]]));
+
+  // When
+  [_manager identify:@"user_1" completion:nil];
+
+  // Then: the manager, not QNIdentityManager, persists the result
+  OCMVerify([_mockUserInfoService storeIdentity:@"QON_install"]);
+  OCMVerify([_mockUserInfoService storeCustomIdentityUserID:@"user_1"]);
+}
+
+- (void)testIdentify_preliminaryLaunchFails_completesWithLaunchError {
+  // Given: an earlier launch failed, so identify runs a launch first, and it fails again
+  NSError *launchError = [NSError errorWithDomain:@"QonversionTests" code:42 userInfo:nil];
+  _manager.launchingFinished = YES;
+  _manager.launchError = launchError;
+  id partialManager = OCMPartialMock(_manager);
+  OCMStub([partialManager launch:QONRequestTriggerIdentify
+                      completion:([OCMArg invokeBlockWithArgs:[NSNull null], launchError, nil])]);
+  OCMReject([_mockIdentityManager identify:[OCMArg any] completion:[OCMArg any]]);
+  XCTestExpectation *expectation = [self expectationWithDescription:@"identify completed"];
+
+  // When
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    // Then: the attempt finishes with the launch error instead of staying pending
+    XCTAssertNil(user);
+    XCTAssertEqual(error, launchError);
+    [expectation fulfill];
+  }];
+
+  [self waitForExpectationsWithTimeout:keyQNTestTimeout handler:nil];
+  [partialManager stopMocking];
+}
+
+- (void)testIdentify_responseAfterLogout_isNotStored {
+  // Given: an identify request is in flight
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  __block void (^identityCompletion)(NSString *result, NSError *error);
+  OCMStub([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+    void (^block)(NSString *result, NSError *error);
+    [invocation getArgument:&block atIndex:3];
+    identityCompletion = [block copy];
+  });
+  __block NSError *resultError;
+  __block BOOL completionCalled = NO;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    completionCalled = YES;
+    resultError = error;
+  }];
+  XCTAssertNotNil(identityCompletion);
+
+  // When: the user logs out, then the identify response arrives
+  [_manager logout];
+  OCMReject([_mockUserInfoService storeIdentity:[OCMArg any]]);
+  OCMReject([_mockUserInfoService storeCustomIdentityUserID:@"user_1"]);
+  identityCompletion(@"QON_identified", nil);
+
+  // Then: nothing is written and the attempt finishes with an error
+  XCTAssertTrue(completionCalled);
+  XCTAssertNotNil(resultError);
+  OCMVerifyAll(_mockUserInfoService);
+}
+
+- (void)testIdentify_logoutDuringPreliminaryLaunch_doesNotSendIdentify {
+  // Given: identify waits for a preliminary launch
+  _manager.launchingFinished = YES;
+  _manager.launchError = [NSError errorWithDomain:@"QonversionTests" code:42 userInfo:nil];
+  id partialManager = OCMPartialMock(_manager);
+  __block void (^launchCompletion)(QONLaunchResult *result, NSError *error);
+  OCMStub([partialManager launch:QONRequestTriggerIdentify completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+    void (^block)(QONLaunchResult *result, NSError *error);
+    [invocation getArgument:&block atIndex:3];
+    launchCompletion = [block copy];
+  });
+  OCMReject([_mockIdentityManager identify:[OCMArg any] completion:[OCMArg any]]);
+  __block NSError *resultError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    resultError = error;
+  }];
+  XCTAssertNotNil(launchCompletion);
+
+  // When: the user logs out before the launch finishes
+  [_manager logout];
+  launchCompletion(nil, nil);
+
+  // Then: no identify request is sent and the attempt finishes with an error
+  XCTAssertNotNil(resultError);
+  OCMVerifyAll(_mockIdentityManager);
+  [partialManager stopMocking];
+}
+
 - (void)testLogout_onInstallUid_clearsStoredIdentity {
   // Given: logoutIfNeeded has nothing to switch back (uid is the install uid)
   OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(NO);

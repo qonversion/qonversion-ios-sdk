@@ -74,6 +74,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 @property (nonatomic, assign) BOOL awaitingRestoreResult;
 @property (nonatomic, assign) BOOL identityInProgress;
 @property (nonatomic, assign) BOOL unhandledLogoutAvailable;
+@property (nonatomic, assign) NSUInteger logoutCounter;
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QONUserInfoCompletionHandler> *> *pendingIdentityBlocks;
 
@@ -279,6 +280,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   }
   
   self.identityInProgress = YES;
+  NSUInteger logoutCounter = self.logoutCounter;
   if (self.launchError) {
     __block __weak QNProductCenterManager *weakSelf = self;
 
@@ -287,16 +289,24 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
         weakSelf.identityInProgress = NO;
         [weakSelf executeEntitlementsBlocksWithError:error];
         [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error];
+        [weakSelf fireIdentityError:error identityId:identityId];
+      } else if (logoutCounter != weakSelf.logoutCounter) {
+        weakSelf.identityInProgress = NO;
+        [weakSelf finishIdentityInterruptedByLogout:identityId];
       } else {
-        [weakSelf processIdentity:identityId];
+        [weakSelf processIdentity:identityId logoutCounter:logoutCounter];
       }
     }];
   } else {
-    [self processIdentity:identityId];
+    [self processIdentity:identityId logoutCounter:logoutCounter];
   }
 }
 
 - (void)processIdentity:(NSString *)identityId {
+  [self processIdentity:identityId logoutCounter:self.logoutCounter];
+}
+
+- (void)processIdentity:(NSString *)identityId logoutCounter:(NSUInteger)logoutCounter {
   NSString *currentUserID = [self.userInfoService obtainUserID];
   
   __block __weak QNProductCenterManager *weakSelf = self;
@@ -310,8 +320,16 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       return;
     }
     
+    // A logout happened while this identify was in flight: its result must not
+    // re-store the identity or the returned uid (SUP3-239).
+    if (logoutCounter != weakSelf.logoutCounter) {
+      [weakSelf finishIdentityInterruptedByLogout:identityId];
+      return;
+    }
+    
     weakSelf.pendingIdentityUserID = nil;
     
+    [weakSelf.userInfoService storeIdentity:result];
     [weakSelf.userInfoService storeCustomIdentityUserID:identityId];
     
     if ([currentUserID isEqualToString:result]) {
@@ -341,7 +359,14 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   }];
 }
 
+- (void)finishIdentityInterruptedByLogout:(NSString *)identityId {
+  NSError *error = [QONErrors errorWithCode:QONErrorCodeUnknown message:@"Identify was interrupted by logout"];
+  [self fireIdentityError:error identityId:identityId];
+  [self handlePendingRequests:nil];
+}
+
 - (void)logout {
+  self.logoutCounter += 1;
   self.pendingIdentityUserID = nil;
   // Clear the external identity even when the uid is still the install-time one,
   // otherwise a stale identity survives logout (SUP3-239).
