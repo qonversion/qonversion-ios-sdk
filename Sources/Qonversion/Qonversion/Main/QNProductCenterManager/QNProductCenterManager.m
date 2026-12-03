@@ -285,14 +285,16 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     __block __weak QNProductCenterManager *weakSelf = self;
 
     [weakSelf launch:QONRequestTriggerIdentify completion:^(QONLaunchResult * _Nullable result, NSError * _Nullable error) {
+      if (logoutCounter != weakSelf.logoutCounter) {
+        // Logout already finished this attempt (SUP3-239).
+        return;
+      }
+
       if (error) {
         weakSelf.identityInProgress = NO;
         [weakSelf executeEntitlementsBlocksWithError:error];
         [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error];
-        [weakSelf fireIdentityError:error identityId:identityId];
-      } else if (logoutCounter != weakSelf.logoutCounter) {
-        weakSelf.identityInProgress = NO;
-        [weakSelf finishIdentityInterruptedByLogout:identityId];
+        [weakSelf failIdentityAttempt:identityId error:error];
       } else {
         [weakSelf processIdentity:identityId logoutCounter:logoutCounter];
       }
@@ -311,19 +313,19 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   
   __block __weak QNProductCenterManager *weakSelf = self;
   [self.identityManager identify:identityId completion:^(NSString *result, NSError * _Nullable error) {
+    // A logout happened while this identify was in flight: logout already finished
+    // the attempt, so its result must not touch the identity, the uid or the state
+    // and callbacks of a newer identify (SUP3-239).
+    if (logoutCounter != weakSelf.logoutCounter) {
+      return;
+    }
+    
     weakSelf.identityInProgress = NO;
     
     if (error) {
       [weakSelf executeEntitlementsBlocksWithError:error];
       [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error];
-      [weakSelf fireIdentityError:error identityId:identityId];
-      return;
-    }
-    
-    // A logout happened while this identify was in flight: its result must not
-    // re-store the identity or the returned uid (SUP3-239).
-    if (logoutCounter != weakSelf.logoutCounter) {
-      [weakSelf finishIdentityInterruptedByLogout:identityId];
+      [weakSelf failIdentityAttempt:identityId error:error];
       return;
     }
     
@@ -349,6 +351,10 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
       [weakSelf resetActualPermissionsCache];
       [weakSelf launchWithTrigger:QONRequestTriggerIdentify completion:^(QONLaunchResult * _Nonnull result, NSError * _Nullable error) {
+        if (logoutCounter != weakSelf.logoutCounter) {
+          return;
+        }
+
         if (error) {
           [weakSelf fireIdentityError:error identityId:identityId];
         } else {
@@ -359,14 +365,26 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   }];
 }
 
-- (void)finishIdentityInterruptedByLogout:(NSString *)identityId {
-  NSError *error = [QONErrors errorWithCode:QONErrorCodeUnknown message:@"Identify was interrupted by logout"];
+// The failed attempt releases the pending identity only while it still owns it, so
+// the user does not stay unstable (SUP3-239). A newer identify keeps its own.
+- (void)failIdentityAttempt:(NSString *)identityId error:(NSError *)error {
+  if ([self.pendingIdentityUserID isEqualToString:identityId]) {
+    self.pendingIdentityUserID = nil;
+  }
   [self fireIdentityError:error identityId:identityId];
-  [self handlePendingRequests:nil];
 }
 
 - (void)logout {
+  // Invalidate identify attempts started before this logout and finish their
+  // callbacks now; their late phases return without side effects (SUP3-239).
   self.logoutCounter += 1;
+  BOOL identityWasInProgress = self.identityInProgress;
+  self.identityInProgress = NO;
+  NSError *interruptionError = [QONErrors errorWithCode:QONErrorCodeUnknown message:@"Identify was interrupted by logout"];
+  for (NSString *pendingIdentityId in [self.pendingIdentityBlocks.allKeys copy]) {
+    [self fireIdentityError:interruptionError identityId:pendingIdentityId];
+  }
+
   self.pendingIdentityUserID = nil;
   // Clear the external identity even when the uid is still the install-time one,
   // otherwise a stale identity survives logout (SUP3-239).
@@ -380,6 +398,11 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     [[QNAPIClient shared] setUserID:userID];
     
     [self resetActualPermissionsCache];
+  }
+
+  if (identityWasInProgress) {
+    // Requests queued behind the cancelled identify would otherwise wait for its reply.
+    [self handlePendingRequests:nil];
   }
 }
 

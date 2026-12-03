@@ -275,7 +275,101 @@
   }];
 
   [self waitForExpectationsWithTimeout:keyQNTestTimeout handler:nil];
+  // The failed attempt released its pending identity, so the user is stable again
+  XCTAssertTrue([_manager isUserStable]);
   [partialManager stopMocking];
+}
+
+- (void)testIdentify_requestFails_completesWithErrorAndReleasesPendingIdentity {
+  // Given
+  NSError *requestError = [NSError errorWithDomain:@"QonversionTests" code:422 userInfo:nil];
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  OCMStub(([_mockIdentityManager identify:@"user_1"
+                               completion:[OCMArg invokeBlockWithArgs:[NSNull null], requestError, nil]]));
+  __block NSError *resultError;
+
+  // When
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    resultError = error;
+  }];
+
+  // Then: the exact error is returned and the user is no longer stuck as unstable
+  XCTAssertEqual(resultError, requestError);
+  XCTAssertTrue([_manager isUserStable]);
+}
+
+- (void)testIdentify_olderAttemptFails_keepsNewerPendingIdentity {
+  // Given: identify(user_1) is in flight when identify(user_2) starts
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  __block void (^firstCompletion)(NSString *result, NSError *error);
+  OCMStub([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+    void (^block)(NSString *result, NSError *error);
+    [invocation getArgument:&block atIndex:3];
+    firstCompletion = [block copy];
+  });
+  OCMStub([_mockIdentityManager identify:@"user_2" completion:[OCMArg any]]);
+  [_manager identify:@"user_1" completion:nil];
+  [_manager identify:@"user_2" completion:nil];
+
+  // When: the older attempt fails
+  firstCompletion(nil, [NSError errorWithDomain:@"QonversionTests" code:422 userInfo:nil]);
+
+  // Then: user_2 still owns the pending identity
+  XCTAssertEqualObjects(_manager.pendingIdentityUserID, @"user_2");
+}
+
+- (void)testIdentify_logoutThenSameIdentify_oldReplyDoesNotTouchNewAttempt {
+  // Given: identify(user_1) is in flight
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  NSMutableArray *identityCompletions = [NSMutableArray new];
+  OCMStub([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+    void (^block)(NSString *result, NSError *error);
+    [invocation getArgument:&block atIndex:3];
+    [identityCompletions addObject:[block copy]];
+  });
+  __block NSUInteger firstCalls = 0;
+  __block NSError *firstError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    firstCalls += 1;
+    firstError = error;
+  }];
+
+  // When: logout, then identify with the same id again
+  [_manager logout];
+  __block NSUInteger secondCalls = 0;
+  __block QONUser *secondUser;
+  __block NSError *secondError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    secondCalls += 1;
+    secondUser = user;
+    secondError = error;
+  }];
+  XCTAssertEqual(identityCompletions.count, 2);
+
+  // Then: logout finished the first attempt
+  XCTAssertEqual(firstCalls, 1);
+  XCTAssertNotNil(firstError);
+
+  // When: the old reply arrives
+  void (^oldReply)(NSString *, NSError *) = identityCompletions[0];
+  oldReply(@"QON_install", nil);
+
+  // Then: it neither finishes the new call nor marks it as done
+  XCTAssertEqual(secondCalls, 0);
+  XCTAssertFalse([_manager isUserStable]);
+
+  // When: the new reply arrives
+  void (^newReply)(NSString *, NSError *) = identityCompletions[1];
+  newReply(@"QON_install", nil);
+
+  // Then: the new call completes successfully, once, and the first one is not called again
+  XCTAssertEqual(secondCalls, 1);
+  XCTAssertNil(secondError);
+  XCTAssertEqualObjects(secondUser.qonversionId, @"QON_install");
+  XCTAssertEqual(firstCalls, 1);
 }
 
 - (void)testIdentify_responseAfterLogout_isNotStored {
@@ -289,22 +383,28 @@
     identityCompletion = [block copy];
   });
   __block NSError *resultError;
-  __block BOOL completionCalled = NO;
+  __block NSUInteger completionCalls = 0;
   [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
-    completionCalled = YES;
+    completionCalls += 1;
     resultError = error;
   }];
   XCTAssertNotNil(identityCompletion);
 
-  // When: the user logs out, then the identify response arrives
+  // When: the user logs out
   [_manager logout];
+
+  // Then: logout finishes the attempt with an error and the user is stable
+  XCTAssertEqual(completionCalls, 1);
+  XCTAssertNotNil(resultError);
+  XCTAssertTrue([_manager isUserStable]);
+
+  // When: the identify response arrives afterwards
   OCMReject([_mockUserInfoService storeIdentity:[OCMArg any]]);
   OCMReject([_mockUserInfoService storeCustomIdentityUserID:@"user_1"]);
   identityCompletion(@"QON_identified", nil);
 
-  // Then: nothing is written and the attempt finishes with an error
-  XCTAssertTrue(completionCalled);
-  XCTAssertNotNil(resultError);
+  // Then: nothing is written and the callback is not called again
+  XCTAssertEqual(completionCalls, 1);
   OCMVerifyAll(_mockUserInfoService);
 }
 
