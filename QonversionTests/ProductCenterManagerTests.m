@@ -660,9 +660,18 @@
     [expectation fulfill];
   }];
   XCTAssertNotNil(identityReply);
-  dispatch_sync(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+  // dispatch_async plus a semaphore wait that does not pump the main run loop: the reply
+  // runs on a worker thread, and the success it queues on the main queue cannot run
+  // until the main thread returns to the run loop below.
+  dispatch_semaphore_t replyFinished = dispatch_semaphore_create(0);
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    XCTAssertFalse([NSThread isMainThread]);
     identityReply(@"QON_install", nil);
+    dispatch_semaphore_signal(replyFinished);
   });
+  long waitResult = dispatch_semaphore_wait(replyFinished, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+  XCTAssertEqual(waitResult, 0);
+  // The success is queued on the main queue but not delivered yet
   XCTAssertEqual(identifyCalls, 0);
 
   // When: the user logs out before the main queue delivers the success
