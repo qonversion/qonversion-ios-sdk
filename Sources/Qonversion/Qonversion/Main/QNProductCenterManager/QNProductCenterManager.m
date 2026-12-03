@@ -3095,6 +3095,10 @@ identityGeneration:(NSUInteger)generation
   NSString *storeID = transaction.payment.productIdentifier;
   NSString *transactionID = transaction.transactionIdentifier;
   SKPaymentTransactionState state = transaction.transactionState;
+  if (state == SKPaymentTransactionStateRestored) {
+    [self retirePaymentAliasesForRemovedRestore:transaction];
+    return nil;
+  }
   BOOL ownsPendingPayment = state == SKPaymentTransactionStatePurchasing || state == SKPaymentTransactionStateDeferred ||
     state == SKPaymentTransactionStatePurchased || state == SKPaymentTransactionStateFailed;
   if (!ownsPendingPayment || storeID.length == 0) {
@@ -3129,6 +3133,38 @@ identityGeneration:(NSUInteger)generation
   }
   [self forgetPaymentOwnerForKey:ownerKey];
   return buyer;
+}
+
+- (void)retirePaymentAliasesForRemovedRestore:(SKPaymentTransaction *)transaction {
+  NSString *owner = [self recordedOwnerForRestoredTransaction:transaction];
+  if (!owner) {
+    return;
+  }
+  [self rememberPurchaseOwner:owner transactionID:transaction.transactionIdentifier];
+
+  SKPaymentTransaction *original = transaction.originalTransaction;
+  NSString *originalID = original.transactionIdentifier;
+  BOOL originalIsOpen = originalID.length > 0 && ![originalID isEqualToString:transaction.transactionIdentifier] &&
+    [self.storeKitService unfinishedTransactionWithID:originalID] != nil;
+  NSString *originalKey = [self paymentOwnerKeyForTransaction:original storeID:original.payment.productIdentifier];
+  NSDictionary *openOriginalOwner = originalIsOpen && originalKey ? self.paymentOwners[originalKey] : nil;
+  NSArray<SKPaymentTransaction *> *candidates = original ? @[transaction, original] : @[transaction];
+
+  for (SKPaymentTransaction *candidate in candidates) {
+    NSString *storeID = candidate.payment.productIdentifier;
+    NSString *ownerKey = [self paymentOwnerKeyForTransaction:candidate storeID:storeID];
+    NSDictionary *paymentOwner = ownerKey ? self.paymentOwners[ownerKey] : nil;
+    if (![paymentOwner isKindOfClass:NSDictionary.class] || ![owner isEqual:paymentOwner[@"uid"]]) {
+      continue;
+    }
+    if (originalID.length > 0 && ![self recordedPurchaseOwnerForTransactionID:originalID]) {
+      [self rememberPurchaseOwner:owner transactionID:originalID];
+    }
+    QNStoreKitPurchaseScope *pendingScope = self.pendingPurchaseScopes[storeID];
+    if (![paymentOwner isEqual:openOriginalOwner] && ![pendingScope.paymentOwnerKeys containsObject:ownerKey]) {
+      [self forgetPaymentOwnerForKey:ownerKey];
+    }
+  }
 }
 
 - (void)clearTemporaryPurchaseDataForTransactionID:(NSString *)transactionID {

@@ -4806,14 +4806,19 @@
 }
 
 - (void)testRestoredTransactionUsesThePersistedPaymentUsernameAfterRestart {
-  [self assertRestoredTransactionUsesItsPersistedPaymentOwnerWithOriginalDiscount:NO];
+  [self assertRestoredTransactionUsesItsPersistedPaymentOwnerWithOriginalDiscount:NO originalStillOpen:NO];
 }
 
 - (void)testRestoredTransactionUsesTheOriginalPaymentsPersistedDiscountOwnerAfterRestart {
-  [self assertRestoredTransactionUsesItsPersistedPaymentOwnerWithOriginalDiscount:YES];
+  [self assertRestoredTransactionUsesItsPersistedPaymentOwnerWithOriginalDiscount:YES originalStillOpen:NO];
 }
 
-- (void)assertRestoredTransactionUsesItsPersistedPaymentOwnerWithOriginalDiscount:(BOOL)usesOriginalDiscount {
+- (void)testRemovedRestoreKeepsThePaymentAliasWhileTheOriginalIsStillOpen {
+  [self assertRestoredTransactionUsesItsPersistedPaymentOwnerWithOriginalDiscount:YES originalStillOpen:YES];
+}
+
+- (void)assertRestoredTransactionUsesItsPersistedPaymentOwnerWithOriginalDiscount:(BOOL)usesOriginalDiscount
+                                                               originalStillOpen:(BOOL)originalStillOpen {
   NSUUID *token = NSUUID.UUID;
   NSString *key = [token.UUIDString stringByAppendingString:@":example"];
   NSDictionary *paymentOwners = @{key: @{@"uid": @"original_uid", @"keys": @[key]}};
@@ -4843,6 +4848,9 @@
     OCMStub([original transactionIdentifier]).andReturn(@"original-id");
     OCMStub([original payment]).andReturn(payment);
     OCMStub([transaction originalTransaction]).andReturn(original);
+    if (originalStillOpen) {
+      OCMStub([store unfinishedTransactionWithID:@"original-id"]).andReturn(original);
+    }
   } else {
     OCMStub([payment applicationUsername]).andReturn(token.UUIDString.lowercaseString);
     OCMStub([transaction payment]).andReturn(payment);
@@ -4863,6 +4871,33 @@
 
   XCTAssertEqualObjects([manager valueForKey:@"transactionOwnerUIDs"][@"restored-id"], @"original_uid");
   XCTAssertNil(manager.launchResult);
+  [manager handleRemovedTransactions:@[transaction]];
+  XCTAssertEqualObjects([manager valueForKey:@"transactionOwnerUIDs"][@"restored-id"], @"original_uid");
+  if (usesOriginalDiscount) {
+    XCTAssertEqualObjects([manager valueForKey:@"transactionOwnerUIDs"][@"original-id"], @"original_uid");
+  }
+  if (originalStillOpen) {
+    XCTAssertNotNil([manager valueForKey:@"paymentOwners"][key]);
+  } else {
+    XCTAssertNil([manager valueForKey:@"paymentOwners"][key]);
+    SKPayment *nextPayment = OCMClassMock([SKPayment class]);
+    OCMStub([nextPayment productIdentifier]).andReturn(@"example");
+    SKPaymentTransaction *next = OCMClassMock([SKPaymentTransaction class]);
+    OCMStub([next payment]).andReturn(nextPayment);
+    OCMStub([next transactionIdentifier]).andReturn(@"later-purchase");
+    OCMStub([next transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+    NSDictionary *paid = @{@"success": @YES, @"data": @{
+      @"uid": @"replacement_uid", @"timestamp": @2, @"permissions": @[]
+    }};
+    OCMExpect(([_mockClient purchaseRequestWith:product transaction:next receipt:@"synthetic-receipt"
+                           purchaseOptions:nil userID:@"replacement_uid" requestTrigger:QONRequestTriggerPurchase
+                               completion:[OCMArg invokeBlockWithArgs:paid, [NSNull null], nil]]));
+    XCTestExpectation *finished = [[XCTestExpectation alloc] initWithDescription:@"The next account's payment reaches StoreKit finish"];
+    OCMExpect([store finishTransaction:next]).andDo(^(NSInvocation *invocation) { [finished fulfill]; });
+    [manager handlePurchasedTransaction:next forProduct:product];
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[finished] timeout:1], XCTWaiterResultCompleted);
+    XCTAssertEqualObjects([manager valueForKey:@"transactionOwnerUIDs"][@"later-purchase"], @"replacement_uid");
+  }
   OCMVerifyAll(_mockClient);
   OCMVerifyAll(store);
   [store stopMocking];
