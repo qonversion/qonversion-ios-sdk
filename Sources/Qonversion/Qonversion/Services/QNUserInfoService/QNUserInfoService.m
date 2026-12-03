@@ -38,6 +38,10 @@
   return cachedUserID;
 }
 
+- (nullable NSString *)obtainOriginalUserID {
+  return [self.localStorage loadStringForKey:kKeyQUserDefaultsOriginalUserID];
+}
+
 - (void)storeIdentity:(NSString *)userID {
   [self.localStorage setString:userID forKey:kKeyQUserDefaultsUserID];
 }

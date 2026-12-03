@@ -12,6 +12,7 @@
 #import "QONFallbackService.h"
 #import "Helpers/XCTestCase+TestJSON.h"
 #import "QONRequestTrigger.h"
+#import "QONUser.h"
 
 @interface QNProductCenterManager (Private)
 
@@ -40,6 +41,8 @@
 @interface ProductCenterManagerTests : XCTestCase
 
 @property (nonatomic) id mockClient;
+@property (nonatomic) id mockUserInfoService;
+@property (nonatomic) id mockIdentityManager;
 @property (nonatomic) QNProductCenterManager *manager;
 
 @end
@@ -48,15 +51,16 @@
 
 - (void)setUp {
   _mockClient = OCMClassMock([QNAPIClient class]);
-  id mockUserInfoService = OCMClassMock([QNUserInfoService class]);
-  id mockIdentityManager = OCMClassMock([QNIdentityManager class]);
+  _mockUserInfoService = OCMClassMock([QNUserInfoService class]);
+  _mockIdentityManager = OCMClassMock([QNIdentityManager class]);
   id mockLocalStorage = OCMProtocolMock(@protocol(QNLocalStorage));
   id mockFallbackService = OCMClassMock([QONFallbackService class]);
-  _manager = [[QNProductCenterManager alloc] initWithUserInfoService:mockUserInfoService identityManager:mockIdentityManager localStorage:mockLocalStorage fallbackService:mockFallbackService];
+  _manager = [[QNProductCenterManager alloc] initWithUserInfoService:_mockUserInfoService identityManager:_mockIdentityManager localStorage:mockLocalStorage fallbackService:mockFallbackService];
   [_manager setApiClient:_mockClient];
 }
 
 - (void)tearDown {
+  [_mockClient stopMocking];
   _manager = nil;
 }
 
@@ -178,6 +182,87 @@
   }];
 
   [self waitForExpectationsWithTimeout:keyQNTestTimeout handler:nil];
+}
+
+// MARK: - SUP3-239: stranded identity on the install-time uid
+
+- (void)testIdentify_storedIdentityOnInstallUid_sendsIdentifyRequest {
+  // Given: the stranded state — the identity is cached but the device still uses its
+  // install-time uid, so no identify was ever applied on the backend.
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(@"user_1");
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  OCMStub([_mockUserInfoService obtainOriginalUserID]).andReturn(@"QON_install");
+  OCMExpect([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]);
+
+  // When
+  [_manager identify:@"user_1" completion:nil];
+
+  // Then: POST /v2/identities is sent instead of returning the cached user
+  OCMVerifyAll(_mockIdentityManager);
+}
+
+- (void)testIdentify_storedIdentityWithoutOriginalUid_sendsIdentifyRequest {
+  // Given: the uid exists but the install-time uid was never stored, so nothing
+  // proves that an identify moved the uid
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(@"user_1");
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_current");
+  OCMStub([_mockUserInfoService obtainOriginalUserID]).andReturn(nil);
+  OCMExpect([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]);
+
+  // When
+  [_manager identify:@"user_1" completion:nil];
+
+  // Then: the cached shortcut is not taken
+  OCMVerifyAll(_mockIdentityManager);
+}
+
+- (void)testIdentify_storedIdentityOnSwitchedUid_usesCachedUser {
+  // Given: a healthy identified device — the identity moved the uid off the install uid
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(@"user_1");
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_identified");
+  OCMStub([_mockUserInfoService obtainOriginalUserID]).andReturn(@"QON_install");
+  OCMReject([_mockIdentityManager identify:[OCMArg any] completion:[OCMArg any]]);
+  XCTestExpectation *expectation = [self expectationWithDescription:@"cached user returned"];
+
+  // When
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    // Then: the cached shortcut answers without a network call
+    XCTAssertEqualObjects(user.qonversionId, @"QON_identified");
+    XCTAssertEqualObjects(user.identityId, @"user_1");
+    XCTAssertNil(error);
+    [expectation fulfill];
+  }];
+
+  [self waitForExpectationsWithTimeout:keyQNTestTimeout handler:nil];
+  OCMVerifyAll(_mockIdentityManager);
+}
+
+- (void)testLogout_onInstallUid_clearsStoredIdentity {
+  // Given: logoutIfNeeded has nothing to switch back (uid is the install uid)
+  OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(NO);
+
+  // When
+  [_manager logout];
+
+  // Then: the stale identity is still cleared, so the next identify goes to the network
+  OCMVerify([_mockUserInfoService storeCustomIdentityUserID:nil]);
+}
+
+- (void)testLogout_onSwitchedUid_clearsStoredIdentityAndRestoresUid {
+  // Given
+  OCMStub([_mockClient shared]).andReturn(_mockClient);
+  OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(YES);
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+
+  // When
+  [_manager logout];
+
+  // Then
+  OCMVerify([_mockUserInfoService storeCustomIdentityUserID:nil]);
+  OCMVerify([_mockClient setUserID:@"QON_install"]);
 }
 
 @end

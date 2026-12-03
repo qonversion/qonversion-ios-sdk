@@ -145,4 +145,69 @@
   OCMVerify([self.mockApiClient createIdentityForUserID:userID anonUserID:anonUserID completion:OCMOCK_ANY]);
 }
 
+// SUP3-239: an anon_id in the body is not enough — a request error fails the identify.
+- (void)testFailureIdentity_errorWithAnonIdInBody {
+  // given
+  NSString *userID = @"random_user_id";
+  NSString *anonUserID = @"anon_user_id";
+  NSError *requestError = [QONErrors errorWithQONErrorCode:QONErrorCodeBackendError];
+
+  __block NSString *resultString;
+  __block NSError *resultError;
+
+  NSDictionary *data = @{@"data": @{@"anon_id": anonUserID}};
+
+  TestBlock testBlock = ^(NSInvocation *invocation) {
+    void(^completioinBlock)(NSDictionary *data, NSError *error);
+
+    [invocation getArgument:&completioinBlock atIndex:4];
+
+    completioinBlock(data, requestError);
+  };
+
+  OCMStub([self.mockApiClient createIdentityForUserID:userID anonUserID:anonUserID completion:OCMOCK_ANY]).andDo(testBlock);
+
+  // when
+  [self.service identify:userID anonUserID:anonUserID completion:^(NSString * _Nullable result, NSError * _Nullable error) {
+    resultString = result;
+    resultError = error;
+  }];
+
+  // then
+  XCTAssertEqual(resultError, requestError);
+  XCTAssertNil(resultString);
+}
+
+- (void)testFailureIdentity_nonStringAnonId {
+  // given
+  NSString *userID = @"random_user_id";
+  NSString *anonUserID = @"anon_user_id";
+  NSError *expectedError = [QONErrors errorWithQONErrorCode:QONErrorCodeInternalError];
+
+  __block NSString *resultString;
+  __block NSError *resultError;
+
+  NSDictionary *data = @{@"data": @{@"anon_id": @42}};
+
+  TestBlock testBlock = ^(NSInvocation *invocation) {
+    void(^completioinBlock)(NSDictionary *data, NSError *error);
+
+    [invocation getArgument:&completioinBlock atIndex:4];
+
+    completioinBlock(data, nil);
+  };
+
+  OCMStub([self.mockApiClient createIdentityForUserID:userID anonUserID:anonUserID completion:OCMOCK_ANY]).andDo(testBlock);
+
+  // when
+  [self.service identify:userID anonUserID:anonUserID completion:^(NSString * _Nullable result, NSError * _Nullable error) {
+    resultString = result;
+    resultError = error;
+  }];
+
+  // then
+  XCTAssertEqualObjects(resultError, expectedError);
+  XCTAssertNil(resultString);
+}
+
 @end

@@ -258,7 +258,14 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   self.unhandledLogoutAvailable = NO;
   
   NSString *currentIdentityId = [self.userInfoService obtainCustomIdentityUserID];
-  if ([currentIdentityId isEqualToString:identityId]) {
+  // The cached identity only proves an applied identify when the uid moved off the
+  // install-time uid. On the install-time uid it may have been stored from a response
+  // that bound nothing (SUP3-239), so send the identify again instead of trusting it.
+  // A missing original uid is no evidence of a switch.
+  NSString *currentUserID = [self.userInfoService obtainUserID];
+  NSString *originalUserID = [self.userInfoService obtainOriginalUserID];
+  BOOL isIdentityApplied = originalUserID.length > 0 && ![currentUserID isEqualToString:originalUserID];
+  if (isIdentityApplied && [currentIdentityId isEqualToString:identityId]) {
     if (completion) {
       [self userInfo:completion];
     }
@@ -336,10 +343,12 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
 - (void)logout {
   self.pendingIdentityUserID = nil;
+  // Clear the external identity even when the uid is still the install-time one,
+  // otherwise a stale identity survives logout (SUP3-239).
+  [self.userInfoService storeCustomIdentityUserID:nil];
   BOOL isLogoutNeeded = [self.identityManager logoutIfNeeded];
   
   if (isLogoutNeeded) {
-    [self.userInfoService storeCustomIdentityUserID:nil];
     self.unhandledLogoutAvailable = YES;
     [self.remoteConfigManager userHasBeenChanged];
     NSString *userID = [self.userInfoService obtainUserID];

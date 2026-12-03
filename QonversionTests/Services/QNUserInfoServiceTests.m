@@ -87,6 +87,18 @@
   OCMVerifyAll(self.mockLocalStorage);
 }
 
+- (void)testObtainOriginalUserID {
+  // given
+  NSString *originalUserIDKey = [self originalUserIDKey];
+  OCMStub([self.mockLocalStorage loadStringForKey:originalUserIDKey]).andReturn(@"QON_install");
+
+  // when
+  NSString *result = [self.service obtainOriginalUserID];
+
+  // then
+  XCTAssertEqualObjects(result, @"QON_install");
+}
+
 #pragma mark - Helpers
 
 - (NSString *)storedUserIDKey {
