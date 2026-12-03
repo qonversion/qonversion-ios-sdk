@@ -87,6 +87,14 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @implementation QNStoreKitPurchaseScope
 @end
 
+@interface QNStoreKit2SubmissionOwner : NSObject
+@property (nonatomic, copy) NSString *uid;
+@property (nonatomic, assign) NSUInteger pendingSubmissions;
+@end
+
+@implementation QNStoreKit2SubmissionOwner
+@end
+
 @interface QNStoreKitPurchaseAwaitingAccess : NSObject
 @property (nonatomic, strong) SKPaymentTransaction *transaction;
 @property (nonatomic, strong) QNStoreKitPurchaseScope *scope;
@@ -137,6 +145,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, strong) NSMutableDictionary<NSString *, QNStoreKitPurchaseAwaitingAccess *> *purchasesAwaitingAccess;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *acknowledgedStoredPurchaseOwners;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *transactionOwnerUIDs;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, QNStoreKit2SubmissionOwner *> *storeKit2SubmissionOwners;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *paymentOwners;
 @property (nonatomic, strong) NSMutableDictionary<NSUUID *, QNStoreKitPurchaseScope *> *signedPromoScopes;
 @property (nonatomic, strong) NSMutableSet<NSString *> *settlingPurchaseIDs;
@@ -246,6 +255,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     _uncorrelatedPurchaseScopes = [NSMutableDictionary new];
     _purchasesAwaitingAccess = [NSMutableDictionary new];
     _acknowledgedStoredPurchaseOwners = [NSMutableDictionary new];
+    _storeKit2SubmissionOwners = [NSMutableDictionary new];
     id savedOwners = [_persistentStorage loadObjectForKey:kStoreKitTransactionOwners];
     _transactionOwnerUIDs = [savedOwners isKindOfClass:NSDictionary.class] ? [savedOwners mutableCopy] : [NSMutableDictionary new];
     id savedPayments = [_persistentStorage loadObjectForKey:kStoreKitPaymentOwners];
@@ -2492,31 +2502,37 @@ identityGeneration:(NSUInteger)generation
   }
   NSMutableDictionary<NSString *, NSString *> *owners = [NSMutableDictionary new];
   @synchronized (self) {
-    // Receipt callbacks can run out of order. Record ownership in submission order.
+    // Receipt callbacks can run out of order. Keep the first in-flight submission's owner until its send completes.
     for (QONStoreKit2PurchaseModel *purchaseModel in purchasesInfo) {
       NSString *transactionID = purchaseModel.transactionId;
       if (transactionID.length == 0) {
         continue;
       }
-      NSString *owner = [client storedPurchaseOwnerForTransactionId:transactionID] ?: [client acknowledgedPurchaseOwnerForTransactionID:transactionID];
-      id recordedOwner = self.transactionOwnerUIDs[transactionID];
-      if (!owner && [recordedOwner isKindOfClass:NSString.class]) {
-        owner = recordedOwner;
-      }
-      if (!owner && ![purchaseModel.originalTransactionId isEqualToString:transactionID]) {
-        owner = [self recordedPurchaseOwnerForTransactionID:purchaseModel.originalTransactionId];
-      }
-      if (!owner && purchaseModel.appAccountToken) {
+      NSString *originalID = [purchaseModel.originalTransactionId isEqualToString:transactionID] ? nil : purchaseModel.originalTransactionId;
+      NSString *confirmedOwner = [self confirmedPurchaseOwnerForTransactionID:transactionID] ?:
+        [self confirmedPurchaseOwnerForTransactionID:originalID];
+      if (!confirmedOwner && purchaseModel.appAccountToken) {
         NSString *key = QNStoreKitPaymentOwnerKey(purchaseModel.appAccountToken.UUIDString, purchaseModel.productId);
         id record = key ? self.paymentOwners[key] : nil;
         id paymentOwner = [record isKindOfClass:NSDictionary.class] ? record[@"uid"] : nil;
         if ([paymentOwner isKindOfClass:NSString.class] && [paymentOwner length] > 0) {
-          owner = paymentOwner;
+          confirmedOwner = paymentOwner;
         }
       }
-      owner = owner ?: uid;
+      NSString *archivedOwner = [client storedPurchaseOwnerForTransactionId:transactionID];
+      QNStoreKit2SubmissionOwner *submission = self.storeKit2SubmissionOwners[transactionID];
+      NSString *originalRetryOwner = originalID.length > 0 ? [client storedPurchaseOwnerForTransactionId:originalID] : nil;
+      NSString *owner = archivedOwner ?: confirmedOwner ?: originalRetryOwner ?: submission.uid ?: uid;
+      if (!submission) {
+        submission = [QNStoreKit2SubmissionOwner new];
+        submission.uid = owner;
+        self.storeKit2SubmissionOwners[transactionID] = submission;
+      }
+      submission.pendingSubmissions++;
       owners[transactionID] = owner;
-      [self rememberPurchaseOwner:owner transactionID:transactionID];
+      if ([confirmedOwner isEqualToString:owner]) {
+        [self rememberPurchaseOwner:owner transactionID:transactionID];
+      }
     }
   }
   [self.storeKitService receipt:^(NSString *receipt) {
@@ -2530,6 +2546,23 @@ identityGeneration:(NSUInteger)generation
                 requestTrigger:QONRequestTriggerHandleStoreKit2Transactions
                     completion:^(NSDictionary *response, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
+          if (transactionID.length > 0) {
+            @synchronized (self) {
+              if (!error) {
+                NSError *validationError = nil;
+                NSString *confirmedOwner = [client acknowledgedPurchaseOwnerForTransactionID:transactionID] ?:
+                  [self settlementDataFromResponse:response userID:owner error:&validationError][@"uid"];
+                [self rememberPurchaseOwner:confirmedOwner transactionID:transactionID];
+              }
+              QNStoreKit2SubmissionOwner *submission = self.storeKit2SubmissionOwners[transactionID];
+              if (submission) {
+                submission.pendingSubmissions--;
+                if (submission.pendingSubmissions == 0) {
+                  [self.storeKit2SubmissionOwners removeObjectForKey:transactionID];
+                }
+              }
+            }
+          }
           firstError = firstError ?: error;
           dispatch_group_leave(submitted);
         });
@@ -3201,6 +3234,15 @@ identityGeneration:(NSUInteger)generation
     return owner;
   }
   return [self.apiClient storedPurchaseOwnerForTransactionId:transactionID] ?:
+    [self.apiClient acknowledgedPurchaseOwnerForTransactionID:transactionID];
+}
+
+- (NSString *)confirmedPurchaseOwnerForTransactionID:(NSString *)transactionID {
+  if (transactionID.length == 0) {
+    return nil;
+  }
+  id owner = self.transactionOwnerUIDs[transactionID];
+  return [owner isKindOfClass:NSString.class] && [owner length] > 0 ? owner :
     [self.apiClient acknowledgedPurchaseOwnerForTransactionID:transactionID];
 }
 

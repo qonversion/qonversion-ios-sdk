@@ -5671,7 +5671,8 @@
   OCMVerify(never(), [store finishTransaction:transaction]);
   XCTAssertEqual(callbacks, (retriesAutomatically || restored) ? 0u : 1u);
   XCTAssertEqual(sends, 1u);
-  XCTAssertNotNil(retryDeadlines[@"paid"]);
+  NSTimeInterval deadlineDelay = MIN(retryAfter.doubleValue, [NSDate.distantFuture timeIntervalSinceDate:clock]);
+  XCTAssertEqualObjects(retryDeadlines[@"paid"], [clock dateByAddingTimeInterval:deadlineDelay]);
   XCTAssertNotNil(scheduledRetry);
   XCTAssertEqual(scheduledDelay, MIN(retryAfter.doubleValue, 24 * 60 * 60));
   NSDictionary *verifiedAccess = @{@"success": @YES, @"data": @{
@@ -5838,19 +5839,22 @@
   });
   QONStoreKit2PurchaseModel *model = [QONStoreKit2PurchaseModel new];
   model.transactionId = @"same-storekit2-transaction";
-  OCMExpect([_mockLocalStorage storeObject:@{model.transactionId: @"first_uid"} forKey:@"qonversion.storekit.transaction.owners"]);
   NSMutableArray<NSString *> *submittedOwners = [NSMutableArray new];
+  NSMutableArray<QNAPIClientDictCompletionHandler> *replies = [NSMutableArray new];
   OCMStub([_mockClient handlePurchase:model receipt:OCMOCK_ANY userID:OCMOCK_ANY
                        requestTrigger:QONRequestTriggerHandleStoreKit2Transactions completion:OCMOCK_ANY])
     .andDo(^(NSInvocation *invocation) {
       __unsafe_unretained NSString *owner;
       [invocation getArgument:&owner atIndex:4];
+      __unsafe_unretained QNAPIClientDictCompletionHandler reply;
+      [invocation getArgument:&reply atIndex:6];
       [submittedOwners addObject:owner];
+      [replies addObject:[reply copy]];
     });
   QONStoreKit2PurchaseSubmission firstSubmission = [_manager beginStoreKit2Submission];
   activeUID = @"later_uid";
   firstSubmission(@[model], nil);
-  OCMVerifyAll(_mockLocalStorage);
+  XCTAssertNil([_manager valueForKey:@"transactionOwnerUIDs"][model.transactionId]);
   [_manager handlePurchases:@[model] completion:nil];
   XCTAssertEqual(receiptReplies.count, 2u);
   if (receiptReplies.count == 2) {
@@ -5858,6 +5862,27 @@
     receiptReplies[0](@"first-receipt");
   }
   XCTAssertEqualObjects(submittedOwners, (@[@"first_uid", @"first_uid"]));
+  XCTAssertNil([_manager valueForKey:@"transactionOwnerUIDs"][model.transactionId]);
+  XCTAssertEqual(replies.count, 2u);
+  NSError *rejected = [NSError errorWithDomain:QonversionErrorDomain code:403 userInfo:nil];
+  for (QNAPIClientDictCompletionHandler reply in [replies copy]) {
+    reply(nil, rejected);
+  }
+  [self waitForIdentityCallbacks];
+  XCTAssertNil([_manager valueForKey:@"transactionOwnerUIDs"][model.transactionId]);
+
+  [_manager handlePurchases:@[model] completion:nil];
+  XCTAssertEqual(receiptReplies.count, 3u);
+  if (receiptReplies.count == 3) {
+    receiptReplies[2](@"retry-receipt");
+  }
+  XCTAssertEqual(submittedOwners.count, 3u);
+  XCTAssertEqualObjects(submittedOwners.lastObject, @"later_uid");
+  if (replies.count == 3) {
+    replies[2](@{@"success": @YES, @"data": @{@"uid": @"later_uid"}}, nil);
+  }
+  [self waitForIdentityCallbacks];
+  XCTAssertEqualObjects([_manager valueForKey:@"transactionOwnerUIDs"][model.transactionId], @"later_uid");
   [store stopMocking];
 }
 
@@ -5873,8 +5898,13 @@
   OCMStub(([store receipt:[OCMArg invokeBlockWithArgs:@"synthetic-receipt", nil]]));
   QONStoreKit2PurchaseModel *first = [QONStoreKit2PurchaseModel new];
   QONStoreKit2PurchaseModel *second = [QONStoreKit2PurchaseModel new];
-  first.transactionId = @"known-owner";
+  first.transactionId = @"retained-purchase";
   second.transactionId = @"other-transaction";
+  __block NSString *archivedOwner;
+  OCMStub([_mockClient storedPurchaseOwnerForTransactionId:first.transactionId]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSString *value = archivedOwner;
+    [invocation setReturnValue:&value];
+  });
   NSMutableArray<NSString *> *submittedOwners = [NSMutableArray new];
   NSMutableArray<QNAPIClientDictCompletionHandler> *replies = [NSMutableArray new];
   OCMStub([_mockClient handlePurchase:OCMOCK_ANY receipt:@"synthetic-receipt" userID:OCMOCK_ANY
@@ -5904,6 +5934,7 @@
   }];
   XCTAssertEqual(replies.count, 2u);
   if (replies.count == 2) {
+    archivedOwner = @"installation_uid";
     replies[0](nil, offline);
     XCTAssertEqual([XCTWaiter waitForExpectations:@[early] timeout:0.05], XCTWaiterResultCompleted);
     XCTAssertEqual(callbacks, 0u);
@@ -5912,6 +5943,8 @@
   }
   XCTAssertEqual([XCTWaiter waitForExpectations:@[completed] timeout:1], XCTWaiterResultCompleted);
   XCTAssertEqual(callbacks, 1u);
+  XCTAssertNil([_manager valueForKey:@"transactionOwnerUIDs"][first.transactionId]);
+  XCTAssertEqualObjects([_manager valueForKey:@"transactionOwnerUIDs"][second.transactionId], @"installation_uid");
   activeUID = @"replacement_uid";
   [_manager handlePurchases:@[first] completion:nil];
   XCTAssertEqual(submittedOwners.count, 3u);

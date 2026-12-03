@@ -1067,7 +1067,7 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
     if ([response isKindOfClass:NSHTTPURLResponse.class] &&
         ((NSHTTPURLResponse *)response).statusCode == 429 && [weakSelf isPurchaseRequest:request]) {
       NSError *rateLimitError = [QONErrors errorWithQONErrorCode:QONErrorCodeApiRateLimitExceeded];
-      NSMutableDictionary *userInfo = [rateLimitError.userInfo mutableCopy];
+      NSMutableDictionary *userInfo = [rateLimitError.userInfo mutableCopy] ?: [NSMutableDictionary new];
       userInfo[kPurchaseRetryDelay] = @(QNPurchaseRetryDelay((NSHTTPURLResponse *)response));
       completion(nil, [NSError errorWithDomain:rateLimitError.domain code:rateLimitError.code userInfo:userInfo]);
       return;
