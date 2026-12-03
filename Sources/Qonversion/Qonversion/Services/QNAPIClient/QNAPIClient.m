@@ -742,6 +742,9 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
     } afterDelay:retryDelay];
     return;
   }
+  if (transactionID.length > 0 && [QNUtils isConnectionError:error]) {
+    [self scheduleStoredPurchaseReplayStartingAfter:5];
+  }
   if (completion) {
     completion(response, resultError);
   }
@@ -803,6 +806,9 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
 - (void)completePurchaseRequestForTransactionID:(NSString *)transactionID response:(NSDictionary *)response
                                           error:(NSError *)error completion:(QNAPIClientDictCompletionHandler)completion {
   NSArray<QNAPIClientDictCompletionHandler> *waiters = [self takePurchaseWaitersForTransactionID:transactionID];
+  if (transactionID.length > 0 && [QNUtils isConnectionError:error]) {
+    [self scheduleStoredPurchaseReplayStartingAfter:5];
+  }
   if (completion) {
     completion(response, error);
   }
@@ -1371,7 +1377,6 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
   NSString *transactionID = [self purchaseTransactionIDFromRequest:request];
   if (transactionID) {
     [self keepPurchaseRequestIfNotStored:request transactionID:transactionID];
-    [self scheduleStoredPurchaseReplayStartingAfter:5];
     return;
   }
   NSURLComponents *components = [NSURLComponents componentsWithString:request.URL.absoluteString];

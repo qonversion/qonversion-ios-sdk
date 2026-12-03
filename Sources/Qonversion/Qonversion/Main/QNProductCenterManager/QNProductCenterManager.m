@@ -132,6 +132,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, strong) NSMutableDictionary<NSString *, QONPurchaseResultCompletionHandler> *purchasingBlocks;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, QNStoreKitPurchaseScope *> *pendingPurchaseScopes;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, QNStoreKitPurchaseScope *> *transactionPurchaseScopes;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, QNStoreKitPurchaseScope *> *uncorrelatedPurchaseScopes;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, QNStoreKitPurchaseAwaitingAccess *> *purchasesAwaitingAccess;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *acknowledgedStoredPurchaseOwners;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *transactionOwnerUIDs;
@@ -240,6 +241,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     _purchasingBlocks = [NSMutableDictionary new];
     _pendingPurchaseScopes = [NSMutableDictionary new];
     _transactionPurchaseScopes = [NSMutableDictionary new];
+    _uncorrelatedPurchaseScopes = [NSMutableDictionary new];
     _purchasesAwaitingAccess = [NSMutableDictionary new];
     _acknowledgedStoredPurchaseOwners = [NSMutableDictionary new];
     id savedOwners = [_persistentStorage loadObjectForKey:kStoreKitTransactionOwners];
@@ -1617,13 +1619,17 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     return NO;
   }
   NSUInteger boundary = self.purchaseAccessReadBoundary;
+  NSUInteger generation = self.identityGeneration;
+  NSString *owner = result.uid;
   __weak QNProductCenterManager *weakSelf = self;
   for (QNRestoreCompletionHandler completion in completions) {
     QONEntitlementsCompletionHandler verifyAccess = ^(NSDictionary *entitlements, NSError *error) {
       QNProductCenterManager *manager = weakSelf;
       NSDictionary *verifiedAccess;
       @synchronized (manager) {
-        if (!error && manager.publishedAccessSequence > boundary && !manager.hasLocallyCalculatedEntitlements) {
+        if (generation != manager.identityGeneration || ![owner isEqualToString:[manager.userInfoService obtainUserID]]) {
+          error = [manager identityCancellationError];
+        } else if (!error && manager.publishedAccessSequence > boundary && !manager.hasLocallyCalculatedEntitlements) {
           verifiedAccess = [manager getActualEntitlementsForDefaultState:NO] ?: @{};
         }
       }
@@ -2630,6 +2636,9 @@ identityGeneration:(NSUInteger)generation
     savedOwner = savedOwner ?: [self recordedPurchaseOwnerForTransactionID:transaction.originalTransaction.transactionIdentifier];
     BOOL resolvedOwner = [savedOwner isKindOfClass:NSString.class] && [savedOwner length] > 0;
     if (!transactionScope && !resolvedOwner && !matchesPendingPayment && [self hasPersistedPaymentOwnerForStoreID:storeID]) {
+      if (transactionID.length > 0 && pendingScope) {
+        self.uncorrelatedPurchaseScopes[transactionID] = pendingScope;
+      }
       QONVERSION_LOG(@"StoreKit purchase is waiting for its persisted payment owner to be resolved.");
       return;
     }
@@ -2640,6 +2649,7 @@ identityGeneration:(NSUInteger)generation
     }
     scope = transactionScope ?: (matchesPendingPayment ? pendingScope : nil) ?: [self currentPurchaseScope];
     if (transactionID) {
+      [self.uncorrelatedPurchaseScopes removeObjectForKey:transactionID];
       self.transactionPurchaseScopes[transactionID] = scope;
       [self.settlingPurchaseIDs addObject:transactionID];
       [self rememberPurchaseOwner:scope.uid transactionID:transactionID];
@@ -3034,11 +3044,19 @@ identityGeneration:(NSUInteger)generation
     for (SKPaymentTransaction *transaction in transactions) {
       NSString *transactionID = transaction.transactionIdentifier;
       BOOL settling = transactionID.length > 0 && [self.settlingPurchaseIDs containsObject:transactionID];
+      BOOL uncorrelated = transactionID.length > 0 && self.uncorrelatedPurchaseScopes[transactionID] != nil;
       QONPurchaseResultCompletionHandler buyer = [self clearRemovedPurchase:transaction];
       if (buyer) {
-        NSError *error = transaction.transactionState == SKPaymentTransactionStatePurchased && !settling ?
-          [QONErrors errorWithQONErrorCode:QONErrorCodeProductNotFound] : [self identityCancellationError];
-        [notifications addObject:^{ [self handlePurchaseError:error completion:buyer]; }];
+        SKPaymentTransactionState state = transaction.transactionState;
+        NSError *error = [self identityCancellationError];
+        if (state == SKPaymentTransactionStateFailed) {
+          error = [QONErrors errorFromTransactionError:transaction.error];
+        } else if (state == SKPaymentTransactionStatePurchased && !settling && !uncorrelated) {
+          error = [QONErrors errorWithQONErrorCode:QONErrorCodeProductNotFound];
+        }
+        QONPurchaseResult *result = error.code == QONErrorCodePurchaseCanceled ?
+          [QONPurchaseResult userCanceled] : [QONPurchaseResult errorWithError:error];
+        [notifications addObject:^{ run_block_on_main(buyer, result); }];
       }
       if (transaction.transactionIdentifier.length > 0) {
         [self clearTemporaryPurchaseDataForTransactionID:transaction.transactionIdentifier];
@@ -3055,7 +3073,7 @@ identityGeneration:(NSUInteger)generation
   NSString *transactionID = transaction.transactionIdentifier;
   SKPaymentTransactionState state = transaction.transactionState;
   BOOL ownsPendingPayment = state == SKPaymentTransactionStatePurchasing || state == SKPaymentTransactionStateDeferred ||
-    state == SKPaymentTransactionStatePurchased;
+    state == SKPaymentTransactionStatePurchased || state == SKPaymentTransactionStateFailed;
   if (!ownsPendingPayment || storeID.length == 0) {
     return nil;
   }
@@ -3063,9 +3081,14 @@ identityGeneration:(NSUInteger)generation
   NSString *ownerKey = [self paymentOwnerKeyForTransaction:transaction storeID:storeID];
   QONPurchaseResultCompletionHandler buyer;
   NSString *owner;
-  if (scope && [self transaction:transaction matchesPendingScope:scope storeID:storeID]) {
+  BOOL matchesScope = scope && [self transaction:transaction matchesPendingScope:scope storeID:storeID];
+  BOOL clearsUncorrelatedScope = scope && transactionID.length > 0 && self.uncorrelatedPurchaseScopes[transactionID] == scope &&
+    ![self.storeKitService unfinishedPaymentForProduct:storeID];
+  if (matchesScope || clearsUncorrelatedScope) {
     buyer = self.purchasingBlocks[storeID];
-    owner = scope.uid;
+    if (matchesScope) {
+      owner = scope.uid;
+    }
     ownerKey = ownerKey ?: scope.paymentOwnerKeys.firstObject;
     [self.purchasingBlocks removeObjectForKey:storeID];
     [self.pendingPurchaseScopes removeObjectForKey:storeID];
@@ -3077,7 +3100,8 @@ identityGeneration:(NSUInteger)generation
       owner = savedOwner;
     }
   }
-  if (![self recordedPurchaseOwnerForTransactionID:transactionID]) {
+  if (state != SKPaymentTransactionStateFailed && !clearsUncorrelatedScope &&
+      ![self recordedPurchaseOwnerForTransactionID:transactionID]) {
     [self rememberPurchaseOwner:owner transactionID:transactionID];
   }
   [self forgetPaymentOwnerForKey:ownerKey];
@@ -3092,6 +3116,7 @@ identityGeneration:(NSUInteger)generation
   [self.purchasesAwaitingAccess removeObjectForKey:transactionID];
   [self.acknowledgedStoredPurchaseOwners removeObjectForKey:transactionID];
   [self.transactionPurchaseScopes removeObjectForKey:transactionID];
+  [self.uncorrelatedPurchaseScopes removeObjectForKey:transactionID];
   [self.settlingPurchaseIDs removeObject:transactionID];
   [self.apiClient removeAcknowledgedPurchaseOwnerForTransactionID:transactionID];
   [self updatePurchaseOptions:nil purchaseKey:[@"transaction:" stringByAppendingString:transactionID]];

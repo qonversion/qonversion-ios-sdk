@@ -462,6 +462,7 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   OCMStub([mockClient scheduleStoredPurchaseRetry:OCMOCK_ANY afterDelay:5]).andDo(^(NSInvocation *invocation) {
     __unsafe_unretained dispatch_block_t retry;
     [invocation getArgument:&retry atIndex:2];
+    XCTAssertNil([self.client valueForKey:@"purchaseRequestWaiters"][@"transaction"]);
     scheduledConnectionRetry = [retry copy];
   });
   __block dispatch_block_t scheduledRetry;
