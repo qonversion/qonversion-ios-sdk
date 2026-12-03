@@ -427,6 +427,91 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   OCMVerifyAll(_mockSession);
 }
 
+- (void)testLegacyMigrationKeepsTheIndexedOwnerAndRetiresConflictsAfterAcknowledgement {
+  [self assertLegacyMigrationSeparatesConflictingReceiptsWithConfirmedIndexedOwner:YES accepted:YES];
+}
+
+- (void)testRejectedLegacyPurchaseDoesNotReplayAConflictingIndexedOwner {
+  [self assertLegacyMigrationSeparatesConflictingReceiptsWithConfirmedIndexedOwner:NO accepted:NO];
+}
+
+- (void)assertLegacyMigrationSeparatesConflictingReceiptsWithConfirmedIndexedOwner:(BOOL)confirmedIndexedOwner
+                                                                         accepted:(BOOL)accepted {
+  NSMutableURLRequest *indexedRequest = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://example.test/v1/user/purchase"]];
+  indexedRequest.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
+    @"q_uid": @"indexed_uid", @"receipt": @"indexed-receipt", @"purchase": @{@"transaction_id": @"transaction"}
+  } options:0 error:nil];
+  NSMutableURLRequest *legacyRequest = [indexedRequest mutableCopy];
+  legacyRequest.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
+    @"q_uid": @"legacy_uid", @"receipt": @"legacy-receipt", @"purchase": @{@"transaction_id": @"transaction"}
+  } options:0 error:nil];
+  NSString *conflictsKey = @"com.qonversion.keys.conflictingPurchaseRequests";
+  NSMutableDictionary<NSString *, id> *storageValues = [@{
+    kKeyQUserDefaultsStoredPurchasesRequests: [QNKeyedArchiver archivedDataWithObject:@{@"transaction": indexedRequest}],
+    kStoredRequestsKey: [QNKeyedArchiver archivedDataWithObject:@[legacyRequest]]
+  } mutableCopy];
+  if (confirmedIndexedOwner) {
+    storageValues[@"com.qonversion.keys.acknowledgedPurchaseOwners"] = @{@"transaction": @"indexed_uid"};
+  }
+  NSURLRequest *selectedRequest = confirmedIndexedOwner ? indexedRequest : legacyRequest;
+  NSURLRequest *conflictingRequest = confirmedIndexedOwner ? legacyRequest : indexedRequest;
+  NSString *selectedOwner = confirmedIndexedOwner ? @"indexed_uid" : @"legacy_uid";
+  id storage = OCMProtocolMock(@protocol(QNLocalStorage));
+  _client.localStorage = storage;
+  OCMStub([storage loadObjectForKey:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSString *key;
+    [invocation getArgument:&key atIndex:2];
+    __unsafe_unretained id value = storageValues[key];
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([storage storeObject:OCMOCK_ANY forKey:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained id value;
+    __unsafe_unretained NSString *key;
+    [invocation getArgument:&value atIndex:2];
+    [invocation getArgument:&key atIndex:3];
+    storageValues[key] = value;
+  });
+  id transport = OCMPartialMock(_client);
+  __block QNAPIClientDictCompletionHandler respond;
+  __block NSUInteger sends = 0;
+  OCMStub([transport dataTaskWithRequest:OCMOCK_ANY completion:OCMOCK_ANY]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSURLRequest *request;
+    __unsafe_unretained QNAPIClientDictCompletionHandler callback;
+    [invocation getArgument:&request atIndex:2];
+    [invocation getArgument:&callback atIndex:3];
+    XCTAssertEqualObjects(request.HTTPBody, selectedRequest.HTTPBody);
+    respond = [callback copy];
+    sends++;
+  });
+
+  XCTAssertEqualObjects([_client storedPurchaseOwnerForTransactionId:@"transaction"], selectedOwner);
+  [_client processStoredRequests];
+  XCTAssertEqual(sends, 1u);
+  XCTAssertNil(storageValues[kStoredRequestsKey]);
+  NSArray<NSURLRequest *> *conflicts = [QNKeyedArchiver unarchiveObjectWithData:storageValues[conflictsKey]][@"transaction"];
+  XCTAssertEqual(conflicts.count, 1u);
+  XCTAssertEqualObjects(conflicts.firstObject.HTTPBody, conflictingRequest.HTTPBody);
+  XCTAssertNotNil(respond);
+  if (respond) {
+    if (accepted) {
+      respond(@{@"success": @YES, @"data": @{@"uid": selectedOwner}}, nil);
+    } else {
+      respond(nil, [NSError errorWithDomain:QonversionErrorDomain code:403 userInfo:nil]);
+    }
+  }
+
+  [_client processStoredRequests];
+  XCTAssertEqual(sends, 1u);
+  XCTAssertNil([QNKeyedArchiver unarchiveObjectWithData:storageValues[kKeyQUserDefaultsStoredPurchasesRequests]][@"transaction"]);
+  if (accepted) {
+    XCTAssertEqualObjects([_client acknowledgedPurchaseOwnerForTransactionID:@"transaction"], selectedOwner);
+    XCTAssertNil(storageValues[conflictsKey]);
+  } else {
+    XCTAssertNotNil(storageValues[conflictsKey]);
+  }
+  [transport stopMocking];
+}
+
 - (void)testOwnerlessLegacyReceiptSurvivesAnUnconfirmedReplay {
   NSMutableURLRequest *saved = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://example.test/v1/user/purchase"]];
   saved.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{

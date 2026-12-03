@@ -394,6 +394,13 @@ NS_SWIFT_NAME(remoteConfigList(contextKeys:includeEmptyContextKey:completion:));
  */
 - (void)handlePurchases:(NSArray<QONStoreKit2PurchaseModel *> *)purchasesInfo completion:(nullable QONDefaultCompletionHandler)completion;
 
+/**
+ Captures the active SDK user before asynchronous StoreKit 2 transaction or product lookup.
+ Use the returned block in Analytics Mode to submit the mapped transactions as one batch.
+ A recorded transaction owner or a recognized StoreKit account token takes precedence over the captured user.
+ @return A submission block that accepts the mapped purchases and an optional completion block.
+ The completion runs on the main queue after the batch settles with a success flag or an error.
+ */
 - (QONStoreKit2PurchaseSubmission)beginStoreKit2Submission NS_REFINED_FOR_SWIFT;
 
 /**

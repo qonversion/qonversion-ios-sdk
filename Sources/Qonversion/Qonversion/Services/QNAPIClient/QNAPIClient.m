@@ -17,6 +17,7 @@
 NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 static NSString *const kPurchaseRetryDelay = @"QONPurchaseRetryDelay";
 static NSString *const kAcknowledgedPurchaseOwners = @"com.qonversion.keys.acknowledgedPurchaseOwners";
+static NSString *const kConflictingPurchaseRequests = @"com.qonversion.keys.conflictingPurchaseRequests";
 static NSString *const kStoredPurchaseRetryDeadlines = @"com.qonversion.keys.purchaseRetryDeadlines";
 static const NSTimeInterval kMaximumAutomaticPurchaseRetryDelay = 60;
 static const NSTimeInterval kMaximumPurchaseReplayTimerDelay = 24 * 60 * 60;
@@ -421,18 +422,43 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
         }
       }
       NSMutableArray<NSURLRequest *> *remaining = [NSMutableArray new];
+      NSDictionary *savedConflicts = [self conflictingPurchaseRequests];
+      NSMutableDictionary *conflicts = [savedConflicts mutableCopy];
       for (NSString *transactionID in legacyPurchases) {
+        NSArray<NSURLRequest *> *candidates = legacyCandidates[transactionID];
         NSURLRequest *legacy = legacyPurchases[transactionID];
         NSURLRequest *keyed = purchases[transactionID];
+        NSString *confirmedOwner = [self acknowledgedPurchaseOwnerForTransactionID:transactionID];
+        if (confirmedOwner) {
+          NSURLRequest *confirmedLegacy;
+          for (NSURLRequest *candidate in candidates) {
+            if ([confirmedOwner isEqualToString:[self purchaseOwnerFromRequest:candidate]]) {
+              confirmedLegacy = [self legacyPurchaseRequest:confirmedLegacy adding:candidate];
+            }
+          }
+          if (confirmedLegacy) {
+            legacy = confirmedLegacy;
+          }
+        }
         NSString *legacyOwner = [self purchaseOwnerFromRequest:legacy];
         NSString *keyedOwner = [self purchaseOwnerFromRequest:keyed];
-        BOOL needsLegacy = legacyOwner && (![legacyOwner isEqualToString:keyedOwner] ||
-          (![self purchaseRequestHasReceipt:keyed] && [self purchaseRequestHasReceipt:legacy]));
-        if (!keyed || needsLegacy) {
+        BOOL keyedHasConfirmedOwner = [confirmedOwner isEqualToString:keyedOwner];
+        BOOL useLegacyOwner = legacyOwner && !keyedHasConfirmedOwner && ![legacyOwner isEqualToString:keyedOwner];
+        BOOL suppliesReceiptForTheSameOwner = [legacyOwner isEqualToString:keyedOwner] &&
+          ![self purchaseRequestHasReceipt:keyed] && [self purchaseRequestHasReceipt:legacy];
+        if (![keyed isKindOfClass:NSURLRequest.class] || useLegacyOwner || suppliesReceiptForTheSameOwner) {
           purchases[transactionID] = legacy;
         }
-        [remaining addObjectsFromArray:[self alternatePurchaseReceiptsInRequests:legacyCandidates[transactionID]
-                                                                     forRequest:purchases[transactionID]]];
+        NSURLRequest *selected = purchases[transactionID];
+        [remaining addObjectsFromArray:[self alternatePurchaseReceiptsInRequests:candidates forRequest:selected]];
+        if ([keyed isKindOfClass:NSURLRequest.class]) {
+          candidates = [candidates arrayByAddingObject:keyed];
+        }
+        [self retainConflictingPurchaseRequests:candidates forTransactionID:transactionID
+                                      owner:[self purchaseOwnerFromRequest:selected] inArchive:conflicts];
+      }
+      if (![savedConflicts isEqualToDictionary:conflicts]) {
+        [self storeConflictingPurchaseRequests:conflicts];
       }
       [self storePurchaseRequests:purchases];
       for (NSURLRequest *request in genericRequests) {
@@ -497,8 +523,8 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
     return YES;
   }
   @synchronized (self) {
-    NSString *storedOwner = [self storedPurchaseOwnerForTransactionId:transactionID] ?:
-      [self acknowledgedPurchaseOwnerForTransactionID:transactionID];
+    NSString *storedOwner = [self acknowledgedPurchaseOwnerForTransactionID:transactionID] ?:
+      [self storedPurchaseOwnerForTransactionId:transactionID];
     if (storedOwner && ![storedOwner isEqualToString:owner]) {
       if (completion) {
         NSError *error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil];
@@ -608,7 +634,9 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
       [client storePurchaseReplayDeadline:nil forTransactionID:transactionID];
       pending = [client storedPurchasesRequests][transactionID];
       NSString *pendingOwner = [client purchaseOwnerFromRequest:pending];
-      if (![pending isKindOfClass:NSURLRequest.class] || (pendingOwner != owner && ![pendingOwner isEqualToString:owner])) {
+      NSString *confirmedOwner = [client acknowledgedPurchaseOwnerForTransactionID:transactionID];
+      if (![pending isKindOfClass:NSURLRequest.class] || (pendingOwner != owner && ![pendingOwner isEqualToString:owner]) ||
+          (confirmedOwner && ![confirmedOwner isEqualToString:pendingOwner])) {
         return;
       }
       client.purchaseRequestWaiters[transactionID] = [NSMutableArray new];
@@ -624,7 +652,9 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
     NSDictionary *storedRequests = [self storedPurchasesRequests];
     for (NSString *transactionID in storedRequests) {
       NSURLRequest *request = storedRequests[transactionID];
+      NSString *confirmedOwner = [self acknowledgedPurchaseOwnerForTransactionID:transactionID];
       if ([request isKindOfClass:NSURLRequest.class] && !self.purchaseRequestWaiters[transactionID] &&
+          (!confirmedOwner || [confirmedOwner isEqualToString:[self purchaseOwnerFromRequest:request]]) &&
           ![self deferPurchaseReplayIfThrottledForTransactionID:transactionID request:request]) {
         requestsToReplay[transactionID] = request;
         self.purchaseRequestWaiters[transactionID] = [NSMutableArray new];
@@ -680,6 +710,12 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
         self.storedPurchaseRetryDelay = 0;
         if (acknowledgedOwner) {
           [self storeAcknowledgedPurchaseOwner:owner transactionID:transactionID];
+          NSDictionary *conflicts = [self conflictingPurchaseRequests];
+          if (conflicts[transactionID]) {
+            NSMutableDictionary *remaining = [conflicts mutableCopy];
+            [remaining removeObjectForKey:transactionID];
+            [self storeConflictingPurchaseRequests:remaining];
+          }
         }
         [self removeStoredPurchaseRequest:request transactionId:transactionID];
       }
@@ -1238,6 +1274,41 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
   return unarchivedData;
 }
 
+- (void)retainConflictingPurchaseRequests:(NSArray<NSURLRequest *> *)candidates forTransactionID:(NSString *)transactionID
+                                    owner:(NSString *)owner inArchive:(NSMutableDictionary *)archive {
+  if (!owner) {
+    return;
+  }
+  id previouslyRetained = archive[transactionID];
+  NSMutableArray<NSURLRequest *> *retained = [previouslyRetained isKindOfClass:NSArray.class] ?
+    [previouslyRetained mutableCopy] : [NSMutableArray new];
+  for (NSURLRequest *candidate in candidates) {
+    NSString *candidateOwner = [self purchaseOwnerFromRequest:candidate];
+    if (!candidateOwner || [owner isEqualToString:candidateOwner]) {
+      continue;
+    }
+    NSUInteger match = [retained indexOfObjectPassingTest:^BOOL(NSURLRequest *stored, NSUInteger index, BOOL *stop) {
+      return [self purchaseRequest:stored matches:candidate];
+    }];
+    if (match == NSNotFound) {
+      [retained addObject:candidate];
+    }
+  }
+  if (retained.count > 0) {
+    archive[transactionID] = retained;
+  }
+}
+
+- (NSDictionary *)conflictingPurchaseRequests {
+  id saved = [QNKeyedArchiver unarchiveObjectWithData:[self.localStorage loadObjectForKey:kConflictingPurchaseRequests]];
+  return [saved isKindOfClass:NSDictionary.class] ? saved : @{};
+}
+
+- (void)storeConflictingPurchaseRequests:(NSDictionary *)requests {
+  NSData *data = requests.count > 0 ? [QNKeyedArchiver archivedDataWithObject:[requests copy]] : nil;
+  [self.localStorage storeObject:data forKey:kConflictingPurchaseRequests];
+}
+
 - (NSDictionary *)acknowledgedPurchaseOwners {
   id saved = [self.localStorage loadObjectForKey:kAcknowledgedPurchaseOwners];
   return [saved isKindOfClass:NSDictionary.class] ? saved : @{};
@@ -1278,8 +1349,10 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
     if (replayOwner) {
       return replayOwner;
     }
-    NSURLRequest *legacy = [self legacyPurchaseRequestForTransactionId:transactionId];
-    return [self purchaseOwnerFromRequest:legacy ?: [self storedPurchasesRequests][transactionId]];
+    NSString *keyedOwner = [self purchaseOwnerFromRequest:[self storedPurchasesRequests][transactionId]];
+    NSString *legacyOwner = [self purchaseOwnerFromRequest:[self legacyPurchaseRequestForTransactionId:transactionId]];
+    NSString *confirmedOwner = [self acknowledgedPurchaseOwnerForTransactionID:transactionId];
+    return [confirmedOwner isEqualToString:keyedOwner] ? keyedOwner : legacyOwner ?: keyedOwner;
   }
 }
 
@@ -1331,7 +1404,8 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
     NSURLRequest *stored = storedRequests[transactionId];
     NSString *owner = [self purchaseOwnerFromRequest:request];
     NSString *storedOwner = [self purchaseOwnerFromRequest:stored];
-    NSString *existingOwner = [self purchaseOwnerFromRequest:legacy] ?: storedOwner;
+    NSString *legacyOwner = [self purchaseOwnerFromRequest:legacy];
+    NSString *existingOwner = [self acknowledgedPurchaseOwnerForTransactionID:transactionId] ?: legacyOwner ?: storedOwner;
     if (existingOwner && ![existingOwner isEqualToString:owner]) {
       return;
     }
@@ -1339,9 +1413,14 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
       if ([storedOwner isEqualToString:owner] && [self purchaseRequestHasReceipt:stored]) {
         return;
       }
-      if ([self purchaseRequestHasReceipt:legacy]) {
+      if ([owner isEqualToString:legacyOwner] && [self purchaseRequestHasReceipt:legacy]) {
         request = legacy;
       }
+    }
+    if (storedOwner && ![storedOwner isEqualToString:owner]) {
+      NSMutableDictionary *conflicts = [[self conflictingPurchaseRequests] mutableCopy];
+      [self retainConflictingPurchaseRequests:@[stored] forTransactionID:transactionId owner:owner inArchive:conflicts];
+      [self storeConflictingPurchaseRequests:conflicts];
     }
     if ([self purchaseRequest:stored suppliesDifferentReceiptFrom:request]) {
       NSData *legacyData = [self.localStorage loadObjectForKey:kStoredRequestsKey];

@@ -79,6 +79,13 @@ typedef void (^QONUserPropertiesCompletionHandler)(QONUserProperties *_Nullable 
 typedef void (^QONDefaultCompletionHandler)(BOOL success, NSError  *_Nullable error) NS_SWIFT_NAME(Qonversion.DefaultCompletionHandler);
 
 @class QONStoreKit2PurchaseModel;
+
+/**
+ Submits a batch of StoreKit 2 purchases using the identity captured before transaction lookup.
+ @param purchases The StoreKit 2 purchase models to submit.
+ @param completion Optional completion delivered asynchronously on the main queue after all submissions finish.
+ It succeeds if every purchase is accepted and reports an error if any purchase could not be confirmed.
+ */
 typedef void (^QONStoreKit2PurchaseSubmission)(NSArray<QONStoreKit2PurchaseModel *> *purchases, QONDefaultCompletionHandler _Nullable completion);
 
 typedef void (^QONPromotionalOfferCompletionHandler)(QONPromotionalOffer * _Nullable promotionalOffer, NSError  *_Nullable error) NS_SWIFT_NAME(Qonversion.PromotionalOfferCompletionHandler);

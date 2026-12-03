@@ -18,6 +18,11 @@ NS_SWIFT_NAME(Qonversion.StoreKit2PurchaseModel)
 @property (nonatomic, copy, nonnull) NSString *currency;
 @property (nonatomic, copy, nonnull) NSString *transactionId;
 @property (nonatomic, copy, nonnull) NSString *originalTransactionId;
+/**
+ The optional account token from the StoreKit 2 transaction.
+ Copy StoreKit's `Transaction.appAccountToken` when mapping a transaction and leave this property nil if StoreKit supplies no token.
+ The SDK uses a recognized token to preserve the account associated with the original payment.
+ */
 @property (nonatomic, copy, nullable) NSUUID *appAccountToken;
 @property (nonatomic, copy, nullable) NSString *subscriptionPeriodUnit;
 @property (nonatomic, copy, nullable) NSString *subscriptionPeriodNumberOfUnits;
