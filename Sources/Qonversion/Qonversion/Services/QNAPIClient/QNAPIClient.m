@@ -497,6 +497,15 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
     return YES;
   }
   @synchronized (self) {
+    NSString *storedOwner = [self storedPurchaseOwnerForTransactionId:transactionID] ?:
+      [self acknowledgedPurchaseOwnerForTransactionID:transactionID];
+    if (storedOwner && ![storedOwner isEqualToString:owner]) {
+      if (completion) {
+        NSError *error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, error); });
+      }
+      return NO;
+    }
     NSMutableArray<QNAPIClientDictCompletionHandler> *waiters = self.purchaseRequestWaiters[transactionID];
     if (waiters) {
       BOOL preservesFreshReceipt = [self purchaseRequestHasReceipt:request] &&
@@ -644,8 +653,8 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
       allowsRateLimitRetry:(BOOL)allowsRateLimitRetry
                 completion:(QNAPIClientDictCompletionHandler)completion {
   NSString *owner = [self purchaseOwnerFromRequest:request];
-  BOOL accepted = !error && ((!owner && !completion) || [self purchaseResponse:response acknowledgesOwner:owner]);
-  BOOL acknowledgedOwner = accepted && transactionID.length > 0 && owner.length > 0;
+  BOOL accepted = !error && [self purchaseResponse:response acknowledgesOwner:owner];
+  BOOL acknowledgedOwner = accepted && transactionID.length > 0;
   BOOL acknowledgedReplay = acknowledgedOwner && !completion;
   BOOL terminal = error && ![QNUtils shouldPurchaseRequestBeRetried:error] &&
     ![error.userInfo[kPurchaseRetryRetainedErrorKey] boolValue];
@@ -738,8 +747,10 @@ static NSTimeInterval QNPurchaseRetryDelay(NSHTTPURLResponse *response) {
   if (completion) {
     completion(response, resultError);
   }
+  // A joined caller did not initiate this request and cannot publish its access snapshot.
+  NSDictionary *waiterResponse = accepted && waiters.count > 0 ? @{@"success": @YES, @"data": @{@"uid": owner}} : response;
   for (QNAPIClientDictCompletionHandler waiter in waiters) {
-    waiter(response, resultError);
+    waiter(waiterResponse, resultError);
   }
   if (acknowledgedReplay) {
     void (^acknowledged)(NSString *, NSString *) = self.storedPurchaseAcknowledged;

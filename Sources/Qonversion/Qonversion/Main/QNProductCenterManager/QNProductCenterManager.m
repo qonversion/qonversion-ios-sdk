@@ -78,7 +78,6 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, copy) NSString *uid;
 @property (nonatomic, assign) NSUInteger generation;
 @property (nonatomic, strong) QONPurchaseOptions *options;
-@property (nonatomic, assign) BOOL settlementAttemptFailed;
 @property (nonatomic, copy) NSString *paymentToken;
 @property (nonatomic, strong) NSDate *signedOfferExpiresAt;
 @property (nonatomic, copy) NSString *signedIdentityID;
@@ -94,6 +93,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, copy) NSString *storeID;
 @property (nonatomic, assign) NSUInteger sequence;
 @property (nonatomic, assign) BOOL notifyDeferred;
+@property (nonatomic, assign) BOOL retryScheduled;
 @end
 
 @implementation QNStoreKitPurchaseAwaitingAccess
@@ -105,6 +105,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, assign) NSUInteger pendingTransactionRequests;
 @property (nonatomic, strong) NSMutableSet<SKPaymentTransaction *> *transactionsAwaitingProducts;
 @property (nonatomic, assign) BOOL nativeRestoreFinished;
+@property (nonatomic, assign) BOOL nativeEnumerationCompleted;
 @property (nonatomic, assign) BOOL transactionProcessingTimedOut;
 @property (nonatomic, assign) BOOL historicalSyncStarted;
 @property (nonatomic, assign) BOOL includesTransactionsFromAnotherOwner;
@@ -175,6 +176,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 @property (nonatomic, assign) NSUInteger publishedLaunchSequence;
 @property (nonatomic, assign) NSUInteger publishedProductsSequence;
 @property (nonatomic, assign) NSUInteger publishedOfferingsSequence;
+@property (nonatomic, assign) BOOL offeringsCatalogNeedsRefresh;
 @property (nonatomic, assign) BOOL offeringsCatalogRetryAttempted;
 @property (nonatomic, assign) BOOL offeringsCatalogRetryInProgress;
 @property (nonatomic, assign) NSUInteger publishedProductRelationSequence;
@@ -844,6 +846,9 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       [self actualizeUserInfo];
       user = self.user;
     }
+    if (!anotherIdentityIsPending && ![QNUtils isAuthorizationError:error]) {
+      [self resumeRetainedPurchaseAccessRetries];
+    }
   }
 
   [self fireEntitlementsBlocks:entitlementCompletions result:@{} error:error generation:generation];
@@ -903,6 +908,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
       self.needsEntitlementRefresh = YES;
       [self.remoteConfigManager userHasBeenChanged];
       [self resetActualPermissionsCache];
+      [self resumeRetainedPurchaseAccessRetries];
     }
   }
 
@@ -944,6 +950,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     }
     self.launchResult.offerings = nil;
     self.publishedOfferingsSequence = 0;
+    self.offeringsCatalogNeedsRefresh = YES;
   }
   self.productsRetryInProgress = NO;
   self.publishedAccessSequence = 0;
@@ -1334,20 +1341,24 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
   }
   if (acceptedPurchase) {
     [self refreshEntitlementsForActiveOwner:acceptedPurchase.scope.uid];
-  } else if (transaction && transaction.transactionState == SKPaymentTransactionStatePurchased &&
-             (!transactionID.length || ![self.settlingPurchaseIDs containsObject:transactionID])) {
-    QNStoreKitPurchaseScope *scope = transactionID ? self.transactionPurchaseScopes[transactionID] : nil;
-    BOOL retriesFailedSettlement = completion && !pending && scope.settlementAttemptFailed && [scope.uid isEqualToString:activeUID];
-    if (retriesFailedSettlement) {
-      QNStoreKitPurchaseScope *retryScope = [self currentPurchaseScope];
-      retryScope.options = scope.options;
-      retryScope.settlementAttemptFailed = YES;
-      self.transactionPurchaseScopes[transactionID] = retryScope;
-      self.pendingPurchaseScopes[storeID] = retryScope;
+  } else if (transaction && transaction.transactionState == SKPaymentTransactionStatePurchased) {
+    BOOL settlementInFlight = transactionID.length > 0 && [self.settlingPurchaseIDs containsObject:transactionID];
+    QNStoreKitPurchaseScope *scope = transactionID.length > 0 ? self.transactionPurchaseScopes[transactionID] : nil;
+    QNStoreKitPurchaseScope *pendingScope = self.pendingPurchaseScopes[storeID];
+    NSString *owner = scope.uid ?: [self recordedPurchaseOwnerForTransactionID:transactionID];
+    BOOL joinsSettlement = completion && transactionID.length > 0 && [owner isEqualToString:activeUID] &&
+      !self.purchasingBlocks[storeID] && (!pendingScope || pendingScope == scope) &&
+      (!scope || scope.generation == self.identityGeneration);
+    if (joinsSettlement) {
+      scope = scope ?: [self currentPurchaseScope];
+      self.transactionPurchaseScopes[transactionID] = scope;
+      self.pendingPurchaseScopes[storeID] = scope;
       self.purchasingBlocks[storeID] = completion;
     }
-    [self.storeKitService resumeUnfinishedTransaction:transaction];
-    if (retriesFailedSettlement) {
+    if (!settlementInFlight) {
+      [self.storeKitService resumeUnfinishedTransaction:transaction];
+    }
+    if (joinsSettlement) {
       return YES;
     }
   }
@@ -1845,8 +1856,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
 }
 
 - (BOOL)refreshOfferingsAfterIdentityIfNeeded {
-  if (self.minimumIdentityAccessSequence == 0 || self.publishedOfferingsSequence > 0 ||
-      self.offeringsCatalogRetryAttempted || [self getActualOfferings]) {
+  if (!self.offeringsCatalogNeedsRefresh || self.offeringsCatalogRetryAttempted || [self getActualOfferings]) {
     return NO;
   }
   NSUInteger generation = self.identityGeneration;
@@ -2357,6 +2367,7 @@ identityGeneration:(NSUInteger)generation
   }
   if (sequence >= self.publishedOfferingsSequence && [data[@"offerings"] isKindOfClass:NSArray.class]) {
     self.publishedOfferingsSequence = sequence;
+    self.offeringsCatalogNeedsRefresh = NO;
   } else if (sameCatalogUser) {
     result.offerings = catalog.offerings;
   }
@@ -2686,7 +2697,7 @@ identityGeneration:(NSUInteger)generation
       if (acknowledgedByReplay) {
         // The archived request can predate current access. Verify fresh permissions before finishing.
         NSDictionary *acknowledged = @{@"success": @YES, @"data": @{@"uid": uid}};
-        [manager completePurchasedTransaction:transaction product:product buyer:nil response:acknowledged
+        [manager completePurchasedTransaction:transaction product:product buyer:buyer response:acknowledged
                                         error:nil request:nil scope:scope generation:generation sequence:sequence];
         return;
       }
@@ -2777,9 +2788,11 @@ identityGeneration:(NSUInteger)generation
   BOOL ownsBuyer;
   BOOL refreshAccess = NO;
   @synchronized (self) {
-    scope.settlementAttemptFailed = purchaseError != nil;
     NSString *storeID = product.productIdentifier;
     QNStoreKitPurchaseScope *pendingScope = self.pendingPurchaseScopes[storeID];
+    if (!buyer && pendingScope == scope) {
+      buyer = self.purchasingBlocks[storeID];
+    }
     ownsBuyer = buyer && self.purchasingBlocks[storeID] == buyer && (!pendingScope || pendingScope == scope);
     if (ownsBuyer) {
       [self.purchasingBlocks removeObjectForKey:storeID];
@@ -2960,12 +2973,27 @@ identityGeneration:(NSUInteger)generation
   [self retryAccessForRetainedPurchase:purchase transactionID:transactionID afterDelay:5];
 }
 
+- (void)resumeRetainedPurchaseAccessRetries {
+  NSString *uid = [self.userInfoService obtainUserID];
+  for (NSString *transactionID in self.purchasesAwaitingAccess) {
+    QNStoreKitPurchaseAwaitingAccess *purchase = self.purchasesAwaitingAccess[transactionID];
+    if ([purchase.scope.uid isEqualToString:uid]) {
+      [self retryAccessForRetainedPurchase:purchase transactionID:transactionID afterDelay:5];
+    }
+  }
+}
+
 - (void)retryAccessForRetainedPurchase:(QNStoreKitPurchaseAwaitingAccess *)purchase transactionID:(NSString *)transactionID
                           afterDelay:(NSTimeInterval)delay {
+  if (purchase.retryScheduled) {
+    return;
+  }
+  purchase.retryScheduled = YES;
   __weak QNProductCenterManager *weakSelf = self;
   [self scheduleSettlementAccessRetry:^{
     QNProductCenterManager *manager = weakSelf;
     @synchronized (manager) {
+      purchase.retryScheduled = NO;
       if (manager.purchasesAwaitingAccess[transactionID] != purchase ||
           ![purchase.scope.uid isEqualToString:[manager.userInfoService obtainUserID]]) {
         return;
@@ -3323,6 +3351,7 @@ identityGeneration:(NSUInteger)generation
     }
     self.awaitingRestoreResult = NO;
     context.nativeRestoreFinished = YES;
+    context.nativeEnumerationCompleted = YES;
     [self startHistoricalRestoreIfReady:context];
   }
 }
@@ -3379,7 +3408,7 @@ identityGeneration:(NSUInteger)generation
       error = [self identityCancellationError];
     }
     BOOL cancelled = [error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled;
-    if (error && !cancelled && [self shouldCalculateEntitlementsForError:error] &&
+    if (error && !cancelled && context.nativeEnumerationCompleted && [self shouldCalculateEntitlementsForError:error] &&
         !context.includesTransactionsFromAnotherOwner && [context.uid isEqualToString:[self.userInfoService obtainUserID]]) {
       NSMutableArray<SKProduct *> *products = [NSMutableArray new];
       for (SKPaymentTransaction *transaction in transactions) {

@@ -427,6 +427,64 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   OCMVerifyAll(_mockSession);
 }
 
+- (void)testOwnerlessLegacyReceiptSurvivesAnUnconfirmedReplay {
+  NSMutableURLRequest *saved = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://example.test/v1/user/purchase"]];
+  saved.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
+    @"receipt": @"retained-receipt", @"purchase": @{@"transaction_id": @"transaction"}
+  } options:0 error:nil];
+  NSData *legacy = [QNKeyedArchiver archivedDataWithObject:@[saved]];
+  __block NSData *archive;
+  id storage = OCMProtocolMock(@protocol(QNLocalStorage));
+  _client.localStorage = storage;
+  OCMStub([storage loadObjectForKey:kStoredRequestsKey]).andReturn(legacy);
+  OCMStub([storage loadObjectForKey:kKeyQUserDefaultsStoredPurchasesRequests]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value = archive;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([storage storeObject:OCMOCK_ANY forKey:kKeyQUserDefaultsStoredPurchasesRequests]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSData *value;
+    [invocation getArgument:&value atIndex:2];
+    archive = value;
+  });
+  id transport = OCMPartialMock(_client);
+  OCMExpect(([transport dataTaskWithRequest:OCMOCK_ANY completion:[OCMArg invokeBlockWithArgs:@{}, [NSNull null], nil]]));
+
+  [_client processStoredRequests];
+  NSURLRequest *pending = [QNKeyedArchiver unarchiveObjectWithData:archive][@"transaction"];
+  XCTAssertEqualObjects(pending.HTTPBody, saved.HTTPBody);
+  XCTAssertNil([_client acknowledgedPurchaseOwnerForTransactionID:@"transaction"]);
+  OCMVerifyAll(transport);
+  [transport stopMocking];
+}
+
+- (void)testArchivedOwnerMismatchCancelsLivePurchaseWithoutSendingAnotherReceipt {
+  [_client setBaseURL:@"https://example.test/"];
+  [_client setUserID:@"other_uid"];
+  NSMutableURLRequest *saved = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://example.test/v1/user/purchase"]];
+  saved.HTTPBody = [NSJSONSerialization dataWithJSONObject:@{
+    @"q_uid": @"original_uid", @"receipt": @"confirmed-receipt", @"purchase": @{@"transaction_id": @"transaction"}
+  } options:0 error:nil];
+  NSData *archive = [QNKeyedArchiver archivedDataWithObject:@{@"transaction": saved}];
+  id storage = OCMProtocolMock(@protocol(QNLocalStorage));
+  _client.localStorage = storage;
+  OCMStub([storage loadObjectForKey:kKeyQUserDefaultsStoredPurchasesRequests]).andReturn(archive);
+  OCMReject([storage storeObject:OCMOCK_ANY forKey:kKeyQUserDefaultsStoredPurchasesRequests]);
+  id transport = OCMPartialMock(_client);
+  OCMReject([transport processDictRequest:OCMOCK_ANY completion:OCMOCK_ANY]);
+  XCTestExpectation *cancelled = [self expectationWithDescription:@"The archive owner blocks the mismatched live request"];
+  [_client purchaseRequestWith:@{@"purchase": @{@"transaction_id": @"transaction"}, @"receipt": @"different-receipt"}
+                 requestTrigger:QONRequestTriggerPurchase
+                     completion:^(NSDictionary *response, NSError *error) {
+    XCTAssertNil(response);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    [cancelled fulfill];
+  }];
+  [self waitForExpectationsWithTimeout:1 handler:nil];
+  XCTAssertEqualObjects([_client storedPurchaseOwnerForTransactionId:@"transaction"], @"original_uid");
+  OCMVerifyAll(transport);
+  [transport stopMocking];
+}
+
 - (void)testLivePurchasePersistsAcceptedOwnerBeforeRemovingItsReceipt {
   [_client setBaseURL:@"https://example.test/"];
   [_client setUserID:@"original_uid"];
