@@ -1345,7 +1345,7 @@ typedef void (^QNTrackedLaunchCompletionHandler)(QONLaunchResult *result, NSErro
     BOOL settlementInFlight = transactionID.length > 0 && [self.settlingPurchaseIDs containsObject:transactionID];
     QNStoreKitPurchaseScope *scope = transactionID.length > 0 ? self.transactionPurchaseScopes[transactionID] : nil;
     QNStoreKitPurchaseScope *pendingScope = self.pendingPurchaseScopes[storeID];
-    NSString *owner = scope.uid ?: [self recordedPurchaseOwnerForTransactionID:transactionID];
+    NSString *owner = scope.uid ?: [self recordedOwnerForPurchasedTransaction:transaction storeID:storeID];
     BOOL joinsSettlement = completion && transactionID.length > 0 && [owner isEqualToString:activeUID] &&
       !self.purchasingBlocks[storeID] && (!pendingScope || pendingScope == scope);
     if (joinsSettlement) {
@@ -2636,24 +2636,17 @@ identityGeneration:(NSUInteger)generation
     QNStoreKitPurchaseScope *pendingScope = self.pendingPurchaseScopes[storeID];
     BOOL matchesPendingPayment = pendingScope && [self transaction:transaction matchesPendingScope:pendingScope storeID:storeID];
     QNStoreKitPurchaseScope *transactionScope = transactionID ? self.transactionPurchaseScopes[transactionID] : nil;
-    id savedOwner = transactionID ? self.transactionOwnerUIDs[transactionID] : nil;
+    NSString *savedOwner = [self recordedOwnerForPurchasedTransaction:transaction storeID:storeID];
     id ownerRecord = ownerKey ? self.paymentOwners[ownerKey] : nil;
     NSDictionary *paymentOwner = [ownerRecord isKindOfClass:NSDictionary.class] ? ownerRecord : nil;
-    savedOwner = savedOwner ?: paymentOwner[@"uid"];
-    if (transactionID.length > 0) {
-      savedOwner = savedOwner ?: [self.apiClient storedPurchaseOwnerForTransactionId:transactionID];
-      savedOwner = savedOwner ?: [self.apiClient acknowledgedPurchaseOwnerForTransactionID:transactionID];
-    }
-    savedOwner = savedOwner ?: [self recordedPurchaseOwnerForTransactionID:transaction.originalTransaction.transactionIdentifier];
-    BOOL resolvedOwner = [savedOwner isKindOfClass:NSString.class] && [savedOwner length] > 0;
-    if (!transactionScope && !resolvedOwner && !matchesPendingPayment && [self hasPersistedPaymentOwnerForStoreID:storeID]) {
+    if (!transactionScope && !savedOwner && !matchesPendingPayment && [self hasPersistedPaymentOwnerForStoreID:storeID]) {
       if (transactionID.length > 0 && pendingScope) {
         self.uncorrelatedPurchaseScopes[transactionID] = pendingScope;
       }
       QONVERSION_LOG(@"StoreKit purchase is waiting for its persisted payment owner to be resolved.");
       return;
     }
-    if (!transactionScope && resolvedOwner &&
+    if (!transactionScope && savedOwner &&
         (!matchesPendingPayment || ![savedOwner isEqual:pendingScope.uid])) {
       transactionScope = [self currentPurchaseScope];
       transactionScope.uid = savedOwner;
@@ -3211,6 +3204,19 @@ identityGeneration:(NSUInteger)generation
     [self.apiClient acknowledgedPurchaseOwnerForTransactionID:transactionID];
 }
 
+- (NSString *)recordedOwnerForPurchasedTransaction:(SKPaymentTransaction *)transaction storeID:(NSString *)storeID {
+  NSString *transactionID = transaction.transactionIdentifier;
+  id recordedOwner = transactionID.length > 0 ? self.transactionOwnerUIDs[transactionID] : nil;
+  if ([recordedOwner isKindOfClass:NSString.class] && [recordedOwner length] > 0) {
+    return recordedOwner;
+  }
+  SKPaymentTransaction *original = transaction.originalTransaction;
+  return [self recordedPaymentOwnerForTransaction:transaction storeID:storeID] ?:
+    [self recordedPurchaseOwnerForTransactionID:transactionID] ?:
+    [self recordedPurchaseOwnerForTransactionID:original.transactionIdentifier] ?:
+    [self recordedPaymentOwnerForTransaction:original storeID:original.payment.productIdentifier ?: storeID];
+}
+
 - (NSString *)recordedOwnerForRestoredTransaction:(SKPaymentTransaction *)transaction {
   NSString *transactionID = transaction.transactionIdentifier;
   NSString *owner = [self recordedPurchaseOwnerForTransactionID:transactionID];
@@ -3222,11 +3228,12 @@ identityGeneration:(NSUInteger)generation
   if (![originalID isEqualToString:transactionID]) {
     owner = [self recordedPurchaseOwnerForTransactionID:originalID];
   }
-  return owner ?: [self recordedPaymentOwnerForTransaction:transaction] ?: [self recordedPaymentOwnerForTransaction:original];
+  return owner ?: [self recordedPaymentOwnerForTransaction:transaction storeID:transaction.payment.productIdentifier] ?:
+    [self recordedPaymentOwnerForTransaction:original storeID:original.payment.productIdentifier];
 }
 
-- (NSString *)recordedPaymentOwnerForTransaction:(SKPaymentTransaction *)transaction {
-  NSString *key = [self paymentOwnerKeyForTransaction:transaction storeID:transaction.payment.productIdentifier];
+- (NSString *)recordedPaymentOwnerForTransaction:(SKPaymentTransaction *)transaction storeID:(NSString *)storeID {
+  NSString *key = [self paymentOwnerKeyForTransaction:transaction storeID:storeID];
   id record = key ? self.paymentOwners[key] : nil;
   id uid = [record isKindOfClass:NSDictionary.class] ? record[@"uid"] : nil;
   return [uid isKindOfClass:NSString.class] && [uid length] > 0 ? uid : nil;

@@ -2584,21 +2584,34 @@
 }
 
 - (void)testSameOwnerCheckoutResumesThePaidTransactionAfterRestart {
-  [self assertSameOwnerCheckoutAfterRestartJoinsSettlementAlreadyInFlight:NO acknowledged:NO];
+  [self assertSameOwnerCheckoutAfterRestartJoinsSettlementAlreadyInFlight:NO acknowledged:NO beforeFirstDelivery:NO];
 }
 
 - (void)testSameOwnerCheckoutJoinsAnInFlightPaidTransactionAfterRestart {
-  [self assertSameOwnerCheckoutAfterRestartJoinsSettlementAlreadyInFlight:YES acknowledged:NO];
+  [self assertSameOwnerCheckoutAfterRestartJoinsSettlementAlreadyInFlight:YES acknowledged:NO beforeFirstDelivery:NO];
 }
 
 - (void)testSameOwnerCheckoutResumesAnAcknowledgedPaymentWithoutResendingTheReceipt {
-  [self assertSameOwnerCheckoutAfterRestartJoinsSettlementAlreadyInFlight:NO acknowledged:YES];
+  [self assertSameOwnerCheckoutAfterRestartJoinsSettlementAlreadyInFlight:NO acknowledged:YES beforeFirstDelivery:NO];
 }
 
-- (void)assertSameOwnerCheckoutAfterRestartJoinsSettlementAlreadyInFlight:(BOOL)inFlight acknowledged:(BOOL)acknowledged {
+- (void)testSameOwnerCheckoutJoinsThePaymentBeforeItsFirstStoreKitDeliveryAfterRestart {
+  [self assertSameOwnerCheckoutAfterRestartJoinsSettlementAlreadyInFlight:NO acknowledged:NO beforeFirstDelivery:YES];
+}
+
+- (void)assertSameOwnerCheckoutAfterRestartJoinsSettlementAlreadyInFlight:(BOOL)inFlight acknowledged:(BOOL)acknowledged
+                                                      beforeFirstDelivery:(BOOL)beforeFirstDelivery {
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"installation_uid");
-  OCMStub([_mockLocalStorage loadObjectForKey:@"qonversion.storekit.transaction.owners"])
-    .andReturn(@{@"restarted-payment": @"installation_uid"});
+  NSString *token;
+  if (beforeFirstDelivery) {
+    token = NSUUID.UUID.UUIDString;
+    NSString *key = [token stringByAppendingString:@":example"];
+    OCMStub([_mockLocalStorage loadObjectForKey:@"qonversion.storekit.payment.owners"])
+      .andReturn((@{key: @{@"uid": @"installation_uid", @"keys": @[key]}}));
+  } else {
+    OCMStub([_mockLocalStorage loadObjectForKey:@"qonversion.storekit.transaction.owners"])
+      .andReturn(@{@"restarted-payment": @"installation_uid"});
+  }
   QNProductCenterManager *manager = [[QNProductCenterManager alloc] initWithUserInfoService:_mockUserInfoService
                              identityManager:_mockIdentityManager localStorage:_mockLocalStorage fallbackService:nil];
   manager.launchingFinished = YES;
@@ -2609,6 +2622,13 @@
   SKPaymentTransaction *transaction = OCMClassMock([SKPaymentTransaction class]);
   OCMStub([transaction transactionIdentifier]).andReturn(@"restarted-payment");
   OCMStub([transaction transactionState]).andReturn(SKPaymentTransactionStatePurchased);
+  if (beforeFirstDelivery) {
+    SKPayment *payment = OCMClassMock([SKPayment class]);
+    OCMStub([payment applicationUsername]).andReturn(token.lowercaseString);
+    OCMStub([payment productIdentifier]).andReturn(@"example");
+    OCMStub([transaction payment]).andReturn(payment);
+    XCTAssertNil([manager valueForKey:@"transactionOwnerUIDs"][@"restarted-payment"]);
+  }
   SKProduct *product = OCMClassMock([SKProduct class]);
   OCMStub([product productIdentifier]).andReturn(@"example");
   OCMStub([store unfinishedPaymentForProduct:@"example"]).andReturn(transaction);
