@@ -75,6 +75,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 @property (nonatomic, assign) BOOL identityInProgress;
 @property (nonatomic, assign) BOOL unhandledLogoutAvailable;
 @property (nonatomic, assign) NSUInteger logoutCounter;
+@property (nonatomic, assign) NSUInteger launchSequence;
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QONUserInfoCompletionHandler> *> *pendingIdentityBlocks;
 
@@ -228,13 +229,27 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 }
 
 - (void)launchWithTrigger:(QONRequestTrigger)requestTrigger completion:(nullable QONLaunchCompletionHandler)completion {
+  [self launchWithTrigger:requestTrigger isCurrent:nil completion:completion];
+}
+
+// isCurrent is set only for launches started by identify (SUP3-239); nil keeps the
+// behaviour of every other launch.
+- (void)launchWithTrigger:(QONRequestTrigger)requestTrigger
+                isCurrent:(nullable BOOL (^)(void))isCurrent
+               completion:(nullable QONLaunchCompletionHandler)completion {
   __block __weak QNProductCenterManager *weakSelf = self;
   
-  [self launch:requestTrigger completion:^(QONLaunchResult * _Nonnull result, NSError * _Nullable error) {
-    [weakSelf storeLaunchResultIfNeeded:result];
-    
-    weakSelf.launchResult = result;
-    weakSelf.launchError = error;
+  [self launch:requestTrigger isCurrent:isCurrent completion:^(QONLaunchResult * _Nonnull result, NSError * _Nullable error) {
+    BOOL isPublished = [weakSelf performIfCurrent:isCurrent writes:^{
+      [weakSelf storeLaunchResultIfNeeded:result];
+
+      weakSelf.launchResult = result;
+      weakSelf.launchError = error;
+    }];
+    if (!isPublished) {
+      [weakSelf handlePendingRequests:nil];
+      return;
+    }
 
     [weakSelf executeUserBlocks];
     
@@ -266,28 +281,42 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     return;
   }
   
-  [self addIdentityCompletion:identityId completion:completion];
-  self.pendingIdentityUserID = identityId;
-  if (!self.launchingFinished || self.restoreInProgress) {
-    return;
+  // Identify state is shared with logout, which can run on another thread: every check
+  // of the logout counter runs under the lock together with the writes it guards, and
+  // callbacks and external helpers run outside it (SUP3-239).
+  NSUInteger logoutCounter;
+  BOOL shouldLaunchFirst;
+  @synchronized (self) {
+    [self addIdentityCompletion:identityId completion:completion];
+    self.pendingIdentityUserID = identityId;
+    if (!self.launchingFinished || self.restoreInProgress) {
+      return;
+    }
+
+    self.identityInProgress = YES;
+    logoutCounter = self.logoutCounter;
+    shouldLaunchFirst = self.launchError != nil;
   }
-  
-  self.identityInProgress = YES;
-  NSUInteger logoutCounter = self.logoutCounter;
-  if (self.launchError) {
+
+  if (shouldLaunchFirst) {
     __block __weak QNProductCenterManager *weakSelf = self;
 
-    [weakSelf launch:QONRequestTriggerIdentify completion:^(QONLaunchResult * _Nullable result, NSError * _Nullable error) {
-      if (logoutCounter != weakSelf.logoutCounter) {
-        // Logout already finished this attempt (SUP3-239).
+    [weakSelf launch:QONRequestTriggerIdentify isCurrent:[self isIdentifyCurrent:logoutCounter] completion:^(QONLaunchResult * _Nullable result, NSError * _Nullable error) {
+      BOOL isCurrent = [weakSelf performIfCurrent:[weakSelf isIdentifyCurrent:logoutCounter] writes:^{
+        if (error) {
+          weakSelf.identityInProgress = NO;
+        }
+      }];
+      if (!isCurrent) {
+        // Logout already finished this attempt.
+        [weakSelf handlePendingRequests:nil];
         return;
       }
 
       if (error) {
-        weakSelf.identityInProgress = NO;
         [weakSelf executeEntitlementsBlocksWithError:error];
         [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error];
-        [weakSelf failIdentityAttempt:identityId error:error];
+        [weakSelf failIdentityAttempt:identityId error:error logoutCounter:logoutCounter];
       } else {
         [weakSelf processIdentity:identityId logoutCounter:logoutCounter];
       }
@@ -295,6 +324,13 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   } else {
     [self processIdentity:identityId logoutCounter:logoutCounter];
   }
+}
+
+- (BOOL (^)(void))isIdentifyCurrent:(NSUInteger)logoutCounter {
+  __block __weak QNProductCenterManager *weakSelf = self;
+  return ^BOOL{
+    return weakSelf.logoutCounter == logoutCounter;
+  };
 }
 
 - (void)processIdentity:(NSString *)identityId {
@@ -309,25 +345,33 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     // A logout happened while this identify was in flight: logout already finished
     // the attempt, so its result must not touch the identity, the uid or the state
     // and callbacks of a newer identify (SUP3-239).
-    if (logoutCounter != weakSelf.logoutCounter) {
+    BOOL isUserSwitched = !error && ![currentUserID isEqualToString:result];
+    BOOL isCurrent = [weakSelf performIfCurrent:[weakSelf isIdentifyCurrent:logoutCounter] writes:^{
+      weakSelf.identityInProgress = NO;
+      if (error) {
+        return;
+      }
+
+      weakSelf.pendingIdentityUserID = nil;
+      [weakSelf.userInfoService storeIdentity:result];
+      [weakSelf.userInfoService storeCustomIdentityUserID:identityId];
+      if (isUserSwitched) {
+        [[QNAPIClient shared] setUserID:result];
+        [weakSelf resetActualPermissionsCache];
+      }
+    }];
+    if (!isCurrent) {
       return;
     }
 
-    weakSelf.identityInProgress = NO;
-    
     if (error) {
       [weakSelf executeEntitlementsBlocksWithError:error];
       [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error];
-      [weakSelf failIdentityAttempt:identityId error:error];
+      [weakSelf failIdentityAttempt:identityId error:error logoutCounter:logoutCounter];
       return;
     }
-    
-    weakSelf.pendingIdentityUserID = nil;
-    
-    [weakSelf.userInfoService storeIdentity:result];
-    [weakSelf.userInfoService storeCustomIdentityUserID:identityId];
-    
-    if ([currentUserID isEqualToString:result]) {
+
+    if (!isUserSwitched) {
       // The uid did not change, but the identity did — user properties and the
       // external identity are now attached, so cached configs may no longer
       // reflect the server-side targeting evaluation. Drop them
@@ -337,21 +381,16 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       // pre-identify evaluation and orphaned by the cache-hit path.
       [weakSelf.remoteConfigManager invalidateRemoteConfigsCache];
       [weakSelf handlePendingRequests:nil];
-      [weakSelf fireIdentitySuccess:identityId];
+      [weakSelf fireIdentitySuccess:identityId logoutCounter:logoutCounter];
     } else {
-      [[QNAPIClient shared] setUserID:result];
       [weakSelf.remoteConfigManager userHasBeenChanged];
 
-      [weakSelf resetActualPermissionsCache];
-      [weakSelf launchWithTrigger:QONRequestTriggerIdentify completion:^(QONLaunchResult * _Nonnull result, NSError * _Nullable error) {
-        if (logoutCounter != weakSelf.logoutCounter) {
-          return;
-        }
-
+      // A logout during this launch keeps it from publishing the identified user.
+      [weakSelf launchWithTrigger:QONRequestTriggerIdentify isCurrent:[weakSelf isIdentifyCurrent:logoutCounter] completion:^(QONLaunchResult * _Nonnull result, NSError * _Nullable error) {
         if (error) {
-          [weakSelf fireIdentityError:error identityId:identityId];
+          [weakSelf fireIdentityError:error identityId:identityId logoutCounter:logoutCounter];
         } else {
-          [weakSelf fireIdentitySuccess:identityId];
+          [weakSelf fireIdentitySuccess:identityId logoutCounter:logoutCounter];
         }
       }];
     }
@@ -372,13 +411,15 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 // A failed repair of an unproven stored identity (the formerly cached case, SUP3-239)
 // releases its pending identity while it still owns it, so the user does not stay
 // unstable. Other identify failures keep the pending identity for the existing replay.
-- (void)failIdentityAttempt:(NSString *)identityId error:(NSError *)error {
-  NSString *storedIdentityId = [self.userInfoService obtainCustomIdentityUserID];
-  BOOL isBindingRepair = [storedIdentityId isEqualToString:identityId] && ![self isStoredIdentityApplied];
-  if (isBindingRepair && [self.pendingIdentityUserID isEqualToString:identityId]) {
-    self.pendingIdentityUserID = nil;
-  }
-  [self fireIdentityError:error identityId:identityId];
+- (void)failIdentityAttempt:(NSString *)identityId error:(NSError *)error logoutCounter:(NSUInteger)logoutCounter {
+  [self performIfCurrent:[self isIdentifyCurrent:logoutCounter] writes:^{
+    NSString *storedIdentityId = [self.userInfoService obtainCustomIdentityUserID];
+    BOOL isBindingRepair = [storedIdentityId isEqualToString:identityId] && ![self isStoredIdentityApplied];
+    if (isBindingRepair && [self.pendingIdentityUserID isEqualToString:identityId]) {
+      self.pendingIdentityUserID = nil;
+    }
+  }];
+  [self fireIdentityError:error identityId:identityId logoutCounter:logoutCounter];
 }
 
 - (void)logout {
@@ -386,25 +427,33 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   // detached now and delivered after the logout state changes, so a callback that
   // starts a new identify is not undone by the rest of logout. Late phases of the
   // invalidated attempts return without side effects (SUP3-239).
-  self.logoutCounter += 1;
-  BOOL identityWasInProgress = self.identityInProgress;
-  self.identityInProgress = NO;
-  NSDictionary<NSString *, NSArray<QONUserInfoCompletionHandler> *> *cancelledIdentityBlocks = [self.pendingIdentityBlocks copy];
-  [self.pendingIdentityBlocks removeAllObjects];
+  BOOL identityWasInProgress;
+  BOOL isLogoutNeeded;
+  NSDictionary<NSString *, NSArray<QONUserInfoCompletionHandler> *> *cancelledIdentityBlocks;
+  @synchronized (self) {
+    self.logoutCounter += 1;
+    identityWasInProgress = self.identityInProgress;
+    self.identityInProgress = NO;
+    cancelledIdentityBlocks = [self.pendingIdentityBlocks copy];
+    [self.pendingIdentityBlocks removeAllObjects];
 
-  self.pendingIdentityUserID = nil;
-  // Clear the external identity even when the uid is still the install-time one,
-  // otherwise a stale identity survives logout (SUP3-239).
-  [self.userInfoService storeCustomIdentityUserID:nil];
-  BOOL isLogoutNeeded = [self.identityManager logoutIfNeeded];
-  
+    self.pendingIdentityUserID = nil;
+    // Clear the external identity even when the uid is still the install-time one,
+    // otherwise a stale identity survives logout (SUP3-239).
+    [self.userInfoService storeCustomIdentityUserID:nil];
+    isLogoutNeeded = [self.identityManager logoutIfNeeded];
+
+    if (isLogoutNeeded) {
+      self.unhandledLogoutAvailable = YES;
+      NSString *userID = [self.userInfoService obtainUserID];
+      [[QNAPIClient shared] setUserID:userID];
+
+      [self resetActualPermissionsCache];
+    }
+  }
+
   if (isLogoutNeeded) {
-    self.unhandledLogoutAvailable = YES;
     [self.remoteConfigManager userHasBeenChanged];
-    NSString *userID = [self.userInfoService obtainUserID];
-    [[QNAPIClient shared] setUserID:userID];
-    
-    [self resetActualPermissionsCache];
   }
 
   if (identityWasInProgress) {
@@ -975,13 +1024,52 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
 - (void)launch:(QONRequestTrigger)requestTrigger
     completion:(void (^)(QONLaunchResult * _Nullable result, NSError * _Nullable error))completion {
+  [self launch:requestTrigger isCurrent:nil completion:completion];
+}
+
+// Runs writes atomically with the isCurrent check, so a logout cannot land between them.
+// Without isCurrent (every launch not started by identify) the writes run as before.
+- (BOOL)performIfCurrent:(nullable BOOL (^)(void))isCurrent writes:(void (^)(void))writes {
+  if (!isCurrent) {
+    writes();
+    return YES;
+  }
+
+  @synchronized (self) {
+    if (!isCurrent()) {
+      return NO;
+    }
+    writes();
+    return YES;
+  }
+}
+
+// A launch started by identify and cancelled by logout publishes nothing. It marks
+// launching finished only if no newer launch started, and resumes queued work through
+// handlePendingRequests, which leaves it to a newer launch or identify that owns it
+// (SUP3-239).
+- (void)launch:(QONRequestTrigger)requestTrigger
+     isCurrent:(nullable BOOL (^)(void))isCurrent
+    completion:(void (^)(QONLaunchResult * _Nullable result, NSError * _Nullable error))completion {
   _launchingFinished = NO;
+  NSUInteger launchSequence;
+  @synchronized (self) {
+    launchSequence = ++self.launchSequence;
+  }
   __block __weak QNProductCenterManager *weakSelf = self;
   [self.apiClient launchRequest:requestTrigger completion:^(NSDictionary * _Nullable dict, NSError * _Nullable error) {
+    BOOL isLaunchCurrent;
     @synchronized (weakSelf) {
-      weakSelf.launchingFinished = YES;
-      NSNotification *notification = [NSNotification notificationWithName:kLaunchIsFinishedNotification object:self];
-      [[NSNotificationCenter defaultCenter] postNotification:notification];
+      isLaunchCurrent = !isCurrent || isCurrent();
+      if (isLaunchCurrent || launchSequence == weakSelf.launchSequence) {
+        weakSelf.launchingFinished = YES;
+        NSNotification *notification = [NSNotification notificationWithName:kLaunchIsFinishedNotification object:self];
+        [[NSNotificationCenter defaultCenter] postNotification:notification];
+      }
+    }
+    if (!isLaunchCurrent) {
+      [weakSelf handlePendingRequests:nil];
+      return;
     }
     if (!completion) {
       return;
@@ -1008,11 +1096,17 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       return;
     }
 
-    QONUser *user = [QNMapper fillUser:result.data];
-    weakSelf.user = user;
+    BOOL isPublished = [weakSelf performIfCurrent:isCurrent writes:^{
+      QONUser *user = [QNMapper fillUser:result.data];
+      weakSelf.user = user;
 
-    weakSelf.productsEntitlementsRelation = [QNMapper mapProductsEntitlementsRelation:result.data];
-    [weakSelf.persistentStorage storeObject:weakSelf.productsEntitlementsRelation forKey:kKeyQUserDefaultsProductsPermissionsRelation];
+      weakSelf.productsEntitlementsRelation = [QNMapper mapProductsEntitlementsRelation:result.data];
+      [weakSelf.persistentStorage storeObject:weakSelf.productsEntitlementsRelation forKey:kKeyQUserDefaultsProductsPermissionsRelation];
+    }];
+    if (!isPublished) {
+      [weakSelf handlePendingRequests:nil];
+      return;
+    }
 
     QONLaunchResult *launchResult = [QNMapper fillLaunchResult:result.data];
     completion(launchResult, nil);
@@ -1552,12 +1646,22 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     [completions addObject:completion];
 }
 
-- (void)fireIdentitySuccess:(NSString *)identityId {
-    NSMutableArray *completions = self.pendingIdentityBlocks[identityId];
+// Takes the callbacks of an identify attempt only while no logout invalidated it, so a
+// late phase cannot take the callbacks of a newer identify with the same id (SUP3-239).
+- (NSArray<QONUserInfoCompletionHandler> *)takeIdentityCompletions:(NSString *)identityId logoutCounter:(NSUInteger)logoutCounter {
+    __block NSArray<QONUserInfoCompletionHandler> *completions;
+    [self performIfCurrent:[self isIdentifyCurrent:logoutCounter] writes:^{
+        completions = self.pendingIdentityBlocks[identityId];
+        self.pendingIdentityBlocks[identityId] = nil;
+    }];
+    return completions;
+}
+
+- (void)fireIdentitySuccess:(NSString *)identityId logoutCounter:(NSUInteger)logoutCounter {
+    NSArray *completions = [self takeIdentityCompletions:identityId logoutCounter:logoutCounter];
     if (!completions) {
         return;
     }
-    self.pendingIdentityBlocks[identityId] = nil;
 
     [self userInfo:^(QONUser * _Nullable user, NSError * _Nullable error) {
         for (QONUserInfoCompletionHandler completion in completions) {
@@ -1566,12 +1670,11 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     }];
 }
 
-- (void)fireIdentityError:(NSError * _Nullable)error identityId:(NSString *)identityId {
-    NSMutableArray *completions = self.pendingIdentityBlocks[identityId];
+- (void)fireIdentityError:(NSError * _Nullable)error identityId:(NSString *)identityId logoutCounter:(NSUInteger)logoutCounter {
+    NSArray *completions = [self takeIdentityCompletions:identityId logoutCounter:logoutCounter];
     if (!completions) {
         return;
     }
-    self.pendingIdentityBlocks[identityId] = nil;
     for (QONUserInfoCompletionHandler completion in completions) {
         run_block_on_main(completion, nil, error);
     }

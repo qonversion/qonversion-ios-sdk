@@ -32,9 +32,13 @@
 @property (nonatomic, assign) BOOL productsLoaded;
 
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
+@property (nonatomic, strong) QONUser *user;
 
 - (void)checkEntitlements:(QONEntitlementsCompletionHandler)result;
 - (void)actualizeEntitlements:(QONEntitlementsCompletionHandler)completion;
+- (void)launch:(QONRequestTrigger)requestTrigger
+     isCurrent:(BOOL (^)(void))isCurrent
+    completion:(void (^)(QONLaunchResult * _Nullable result, NSError * _Nullable error))completion;
 
 @end
 
@@ -43,6 +47,7 @@
 @property (nonatomic) id mockClient;
 @property (nonatomic) id mockUserInfoService;
 @property (nonatomic) id mockIdentityManager;
+@property (nonatomic) id mockLocalStorage;
 @property (nonatomic) QNProductCenterManager *manager;
 
 @end
@@ -53,9 +58,9 @@
   _mockClient = OCMClassMock([QNAPIClient class]);
   _mockUserInfoService = OCMClassMock([QNUserInfoService class]);
   _mockIdentityManager = OCMClassMock([QNIdentityManager class]);
-  id mockLocalStorage = OCMProtocolMock(@protocol(QNLocalStorage));
+  _mockLocalStorage = OCMProtocolMock(@protocol(QNLocalStorage));
   id mockFallbackService = OCMClassMock([QONFallbackService class]);
-  _manager = [[QNProductCenterManager alloc] initWithUserInfoService:_mockUserInfoService identityManager:_mockIdentityManager localStorage:mockLocalStorage fallbackService:mockFallbackService];
+  _manager = [[QNProductCenterManager alloc] initWithUserInfoService:_mockUserInfoService identityManager:_mockIdentityManager localStorage:_mockLocalStorage fallbackService:mockFallbackService];
   [_manager setApiClient:_mockClient];
 }
 
@@ -271,6 +276,7 @@
   _manager.launchError = launchError;
   id partialManager = OCMPartialMock(_manager);
   OCMStub([partialManager launch:QONRequestTriggerIdentify
+                       isCurrent:[OCMArg any]
                       completion:([OCMArg invokeBlockWithArgs:[NSNull null], launchError, nil])]);
   OCMReject([_mockIdentityManager identify:[OCMArg any] completion:[OCMArg any]]);
   XCTestExpectation *expectation = [self expectationWithDescription:@"identify completed"];
@@ -469,9 +475,9 @@
   _manager.launchError = [NSError errorWithDomain:@"QonversionTests" code:42 userInfo:nil];
   id partialManager = OCMPartialMock(_manager);
   __block void (^launchCompletion)(QONLaunchResult *result, NSError *error);
-  OCMStub([partialManager launch:QONRequestTriggerIdentify completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+  OCMStub([partialManager launch:QONRequestTriggerIdentify isCurrent:[OCMArg any] completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
     void (^block)(QONLaunchResult *result, NSError *error);
-    [invocation getArgument:&block atIndex:3];
+    [invocation getArgument:&block atIndex:4];
     launchCompletion = [block copy];
   });
   OCMReject([_mockIdentityManager identify:[OCMArg any] completion:[OCMArg any]]);
@@ -489,6 +495,133 @@
   XCTAssertNotNil(resultError);
   OCMVerifyAll(_mockIdentityManager);
   [partialManager stopMocking];
+}
+
+// MARK: - SUP3-239: launches started by identify, cancelled by logout
+
+- (NSMutableArray *)captureLaunchRequests:(QONRequestTrigger)trigger {
+  NSMutableArray *completions = [NSMutableArray new];
+  OCMStub([_mockClient launchRequest:trigger completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+    void (^block)(NSDictionary *dict, NSError *error);
+    [invocation getArgument:&block atIndex:3];
+    [completions addObject:[block copy]];
+  });
+  return completions;
+}
+
+- (void)testIdentify_logoutDuringPostSwitchLaunch_publishesNothingAndResumesQueuedWork {
+  // Given: identify switched the uid and started its launch
+  _manager.launchingFinished = YES;
+  OCMStub([_mockClient shared]).andReturn(_mockClient);
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  OCMStub(([_mockIdentityManager identify:@"user_1"
+                               completion:[OCMArg invokeBlockWithArgs:@"QON_identified", [NSNull null], nil]]));
+  NSMutableArray *launchCompletions = [self captureLaunchRequests:QONRequestTriggerIdentify];
+  __block NSUInteger identifyCalls = 0;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    identifyCalls += 1;
+  }];
+  XCTAssertEqual(launchCompletions.count, 1);
+
+  // When: the user logs out, an entitlements check queues behind the running launch,
+  // and then the launch returns the previous account
+  [_manager logout];
+  __block BOOL entitlementsDelivered = NO;
+  [_manager checkEntitlements:^(NSDictionary<NSString *, QONEntitlement *> * _Nonnull result, NSError * _Nullable error) {
+    entitlementsDelivered = YES;
+  }];
+  XCTAssertFalse(entitlementsDelivered);
+  OCMReject([_mockLocalStorage storeObject:[OCMArg any] forKey:@"qonversion.launch.result"]);
+  OCMReject([_mockLocalStorage storeObject:[OCMArg any] forKey:@"com.qonversion.keys.products.permissions.relation"]);
+  void (^launchCompletion)(NSDictionary *, NSError *) = launchCompletions[0];
+  launchCompletion([self JSONObjectFromContentsOfFile:keyQNInitFullSuccessJSON], nil);
+
+  // Then: no user, launch result or relation of the previous account is published, the
+  // identify callback is not called again, and the queued work is delivered
+  XCTAssertNil(_manager.user);
+  XCTAssertNil(_manager.launchResult);
+  XCTAssertEqual(identifyCalls, 1);
+  XCTAssertTrue(_manager.launchingFinished);
+  XCTAssertTrue(entitlementsDelivered);
+  OCMVerifyAll(_mockLocalStorage);
+}
+
+- (void)testIdentify_logoutDuringPreliminaryLaunch_resumesQueuedWork {
+  // Given: identify waits for its preliminary launch, and an entitlements check is queued
+  NSError *launchError = [NSError errorWithDomain:@"QonversionTests" code:42 userInfo:nil];
+  _manager.launchingFinished = YES;
+  _manager.launchError = launchError;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  NSMutableArray *launchCompletions = [self captureLaunchRequests:QONRequestTriggerIdentify];
+  OCMStub([_mockClient launchRequest:QONRequestTriggerActualizePermissions
+                          completion:([OCMArg invokeBlockWithArgs:[self JSONObjectFromContentsOfFile:keyQNInitFullSuccessJSON], [NSNull null], nil])]);
+  OCMReject([_mockIdentityManager identify:[OCMArg any] completion:[OCMArg any]]);
+  [_manager identify:@"user_1" completion:nil];
+  __block BOOL entitlementsDelivered = NO;
+  [_manager checkEntitlements:^(NSDictionary<NSString *, QONEntitlement *> * _Nonnull result, NSError * _Nullable error) {
+    entitlementsDelivered = YES;
+  }];
+
+  // When: the user logs out while the launch runs (logout cannot drain the queue yet)
+  [_manager logout];
+  XCTAssertFalse(entitlementsDelivered);
+  void (^launchCompletion)(NSDictionary *, NSError *) = launchCompletions[0];
+  launchCompletion(nil, launchError);
+
+  // Then: the cancelled launch finishes launching and the queued work is delivered,
+  // without sending the identify request
+  XCTAssertTrue(_manager.launchingFinished);
+  XCTAssertTrue(entitlementsDelivered);
+  OCMVerifyAll(_mockIdentityManager);
+}
+
+- (void)testIdentify_cancelledPreliminaryLaunch_doesNotFinishNewerLaunch {
+  // Given: identify's preliminary launch is cancelled by logout, and a newer launch starts
+  NSError *launchError = [NSError errorWithDomain:@"QonversionTests" code:42 userInfo:nil];
+  _manager.launchingFinished = YES;
+  _manager.launchError = launchError;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  NSMutableArray *launchCompletions = [self captureLaunchRequests:QONRequestTriggerIdentify];
+  [_manager identify:@"user_1" completion:nil];
+  [_manager logout];
+  [_manager launch:QONRequestTriggerInit completion:nil];
+  __block BOOL entitlementsDelivered = NO;
+  [_manager checkEntitlements:^(NSDictionary<NSString *, QONEntitlement *> * _Nonnull result, NSError * _Nullable error) {
+    entitlementsDelivered = YES;
+  }];
+
+  // When: the older, cancelled launch returns
+  void (^launchCompletion)(NSDictionary *, NSError *) = launchCompletions[0];
+  launchCompletion(nil, launchError);
+
+  // Then: the newer launch still owns the launching state and the queued work
+  XCTAssertFalse(_manager.launchingFinished);
+  XCTAssertFalse(entitlementsDelivered);
+}
+
+- (void)testLogout_deliversCancelledCallbacksAfterLogoutStateChanges {
+  // Given: identify(user_1) is in flight on a switched uid
+  _manager.launchingFinished = YES;
+  OCMStub([_mockClient shared]).andReturn(_mockClient);
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  OCMStub([_mockIdentityManager identify:@"user_1" completion:[OCMArg any]]);
+  OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(YES);
+  NSMutableArray<NSString *> *events = [NSMutableArray new];
+  OCMStub([_mockUserInfoService storeCustomIdentityUserID:nil]).andDo(^(NSInvocation *invocation) {
+    [events addObject:@"clearIdentity"];
+  });
+  OCMStub([_mockClient setUserID:@"QON_install"]).andDo(^(NSInvocation *invocation) {
+    [events addObject:@"restoreUid"];
+  });
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    [events addObject:@"callback"];
+  }];
+
+  // When
+  [_manager logout];
+
+  // Then: the cancelled callback runs once, after the identity is cleared and the uid restored
+  XCTAssertEqualObjects(events, (@[@"clearIdentity", @"restoreUid", @"callback"]));
 }
 
 - (void)testLogout_onInstallUid_clearsStoredIdentity {
