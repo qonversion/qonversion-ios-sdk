@@ -1058,6 +1058,98 @@
   [mockUserPropertiesManager stopMocking];
 }
 
+- (void)testLogout_remoteConfigResetRunsBeforeNewerIdentifyCanRegister {
+  // Given: a real logout (the uid is restored); from inside its Remote Config reset a
+  // newer identify is started on a worker thread
+  _manager.launchingFinished = YES;
+  OCMStub([_mockClient shared]).andReturn(_mockClient);
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(YES);
+  id mockRemoteConfigManager = OCMClassMock([QONRemoteConfigManager class]);
+  _manager.remoteConfigManager = mockRemoteConfigManager;
+  QNProductCenterManager *manager = _manager;
+  __block BOOL isIdentifyBlocked = NO;
+  dispatch_semaphore_t identifyFinished = dispatch_semaphore_create(0);
+  OCMStub([mockRemoteConfigManager userHasBeenChanged]).andDo(^(NSInvocation *invocation) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+      [manager identify:@"user_2" completion:nil];
+      dispatch_semaphore_signal(identifyFinished);
+    });
+    isIdentifyBlocked = dispatch_semaphore_wait(identifyFinished, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC))) != 0;
+  });
+
+  // When
+  [_manager logout];
+  if (isIdentifyBlocked) {
+    dispatch_semaphore_wait(identifyFinished, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+  }
+
+  // Then: the newer identify could not register (and queue Remote Config work) until
+  // the reset was done, because the reset runs inside logout's lock section
+  XCTAssertTrue(isIdentifyBlocked);
+  [mockRemoteConfigManager stopMocking];
+}
+
+- (void)testIdentify_logoutBeforeAsyncErrorDelivery_deliversInterruptionError {
+  // Given: the identity reply fails on a worker thread, so the error is queued on the
+  // main queue
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  NSMutableArray *replies = [self captureIdentityReplies:@"user_1"];
+  XCTestExpectation *expectation = [self expectationWithDescription:@"identify completed"];
+  __block NSUInteger identifyCalls = 0;
+  __block NSError *identifyError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    identifyCalls += 1;
+    identifyError = error;
+    [expectation fulfill];
+  }];
+  void (^reply)(NSString *, NSError *) = replies[0];
+  NSError *requestError = [NSError errorWithDomain:@"QonversionTests" code:422 userInfo:nil];
+  dispatch_semaphore_t replyFinished = dispatch_semaphore_create(0);
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    XCTAssertFalse([NSThread isMainThread]);
+    reply(nil, requestError);
+    dispatch_semaphore_signal(replyFinished);
+  });
+  XCTAssertEqual(dispatch_semaphore_wait(replyFinished, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC))), 0);
+  XCTAssertEqual(identifyCalls, 0);
+
+  // When: the user logs out before the main queue delivers the error
+  [_manager logout];
+
+  // Then: the app gets the interruption error once, not the old request error
+  [self waitForExpectationsWithTimeout:keyQNTestTimeout handler:nil];
+  XCTAssertEqual(identifyCalls, 1);
+  XCTAssertEqualObjects(identifyError.localizedDescription, @"Identify was interrupted by logout");
+}
+
+- (void)testIdentifyError_callbackLogsOut_laterCallbackGetsInterruption {
+  // Given: two callbacks wait for the same identify; the first one logs out
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  NSMutableArray *replies = [self captureIdentityReplies:@"user_1"];
+  __weak QNProductCenterManager *weakManager = _manager;
+  NSError *requestError = [NSError errorWithDomain:@"QonversionTests" code:422 userInfo:nil];
+  __block NSError *firstError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    firstError = error;
+    [weakManager logout];
+  }];
+  __block NSError *secondError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    secondError = error;
+  }];
+
+  // When: the request fails on the main thread
+  void (^reply)(NSString *, NSError *) = replies[0];
+  reply(nil, requestError);
+
+  // Then: the first callback gets the request error, the second the interruption error
+  XCTAssertEqual(firstError, requestError);
+  XCTAssertEqualObjects(secondError.localizedDescription, @"Identify was interrupted by logout");
+}
+
 - (void)testIdentifyFailure_staleReplyDoesNotFailNewerQueuedEntitlements {
   // Given: identify(user_1) is in flight; after a logout, identify(user_2) runs and an
   // entitlements check queues behind it

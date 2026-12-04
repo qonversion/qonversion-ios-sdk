@@ -573,11 +573,10 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       [[QNAPIClient shared] setUserID:userID];
 
       [self resetActualPermissionsCache];
+      // Callback-free; inside the lock so a newer identify cannot register and queue
+      // Remote Config calls before this reset erases them (SUP3-239).
+      [self.remoteConfigManager userHasBeenChanged];
     }
-  }
-
-  if (isLogoutNeeded) {
-    [self.remoteConfigManager userHasBeenChanged];
   }
 
   if (identityWasInProgress) {
@@ -1829,34 +1828,10 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
         return;
     }
 
-    // userInfo: can deliver later (after a launch, or after a hop to the main queue), so
-    // the attempt is checked again on the main queue right before each callback, since an
-    // earlier callback may log out: after a logout the app gets the interruption error,
-    // not the previous account's user, and a binding repair superseded by a newer identify
-    // gets the superseded error instead of the newer account's user. The lock is held
-    // only for the check (SUP3-239).
-    BOOL (^isLoggedIn)(void) = [self isIdentifyCurrent:logoutCounter];
-    BOOL (^isCurrent)(void) = [self isIdentifyCurrent:logoutCounter repairToken:repairToken];
-    NSError *interruptionError = [self identifyInterruptedByLogoutError];
-    NSError *supersededError = [self identifySupersededError];
+    // userInfo: can deliver later (after a launch, or after a hop to the main queue).
     __block __weak QNProductCenterManager *weakSelf = self;
     [self userInfo:^(QONUser * _Nullable user, NSError * _Nullable error) {
-        void (^deliver)(void) = ^{
-            for (QONUserInfoCompletionHandler completion in completions) {
-                BOOL isStillCurrent = [weakSelf performIfCurrent:isCurrent writes:^{}];
-                BOOL isStillLoggedIn = isStillCurrent || [weakSelf performIfCurrent:isLoggedIn writes:^{}];
-                if (isStillCurrent) {
-                    completion(user, error);
-                } else {
-                    completion(nil, isStillLoggedIn ? supersededError : interruptionError);
-                }
-            }
-        };
-        if ([NSThread isMainThread]) {
-            deliver();
-        } else {
-            dispatch_async(dispatch_get_main_queue(), deliver);
-        }
+        [weakSelf deliverIdentityCompletions:completions user:user error:error logoutCounter:logoutCounter repairToken:repairToken];
     }];
 }
 
@@ -1865,8 +1840,39 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     if (!completions) {
         return;
     }
-    for (QONUserInfoCompletionHandler completion in completions) {
-        run_block_on_main(completion, nil, error);
+    [self deliverIdentityCompletions:completions user:nil error:error logoutCounter:logoutCounter repairToken:repairToken];
+}
+
+// Delivers an identify result on the main queue (right away when already on it), checking
+// the attempt again right before each callback, since a reply can be delivered after a hop
+// and an earlier callback may log out: after a logout the app gets the interruption error,
+// not the old account's result, and a binding repair superseded by a newer identify gets
+// the superseded error. The lock is held only for the check (SUP3-239).
+- (void)deliverIdentityCompletions:(NSArray<QONUserInfoCompletionHandler> *)completions
+                              user:(QONUser * _Nullable)user
+                             error:(NSError * _Nullable)error
+                     logoutCounter:(NSUInteger)logoutCounter
+                       repairToken:(NSUInteger)repairToken {
+    BOOL (^isLoggedIn)(void) = [self isIdentifyCurrent:logoutCounter];
+    BOOL (^isCurrent)(void) = [self isIdentifyCurrent:logoutCounter repairToken:repairToken];
+    NSError *interruptionError = [self identifyInterruptedByLogoutError];
+    NSError *supersededError = [self identifySupersededError];
+    __block __weak QNProductCenterManager *weakSelf = self;
+    void (^deliver)(void) = ^{
+        for (QONUserInfoCompletionHandler completion in completions) {
+            BOOL isStillCurrent = [weakSelf performIfCurrent:isCurrent writes:^{}];
+            BOOL isStillLoggedIn = isStillCurrent || [weakSelf performIfCurrent:isLoggedIn writes:^{}];
+            if (isStillCurrent) {
+                completion(user, error);
+            } else {
+                completion(nil, isStillLoggedIn ? supersededError : interruptionError);
+            }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        deliver();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), deliver);
     }
 }
 

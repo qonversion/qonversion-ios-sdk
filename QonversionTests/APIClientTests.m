@@ -224,6 +224,23 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   XCTAssertEqualObjects(error.localizedDescription, @"Identity is already bound");
 }
 
+- (void)testThatIdentityNon2xxWithEmptyDataKeepsHTTPStatus {
+  NSData *body = [self jsonData:@{@"data": @{}}];
+  XCTAssertEqual([self errorForStatus:422 endpoint:@"v2/identities" body:body].code, 422);
+}
+
+- (void)testThatIdentityNon2xxWithEmptyErrorKeepsHTTPStatus {
+  NSData *body = [self jsonData:@{@"error": @{}}];
+  XCTAssertEqual([self errorForStatus:422 endpoint:@"v2/identities" body:body].code, 422);
+}
+
+- (void)testThatIdentityNon2xxWithBackendErrorCodeKeepsMappedError {
+  NSData *body = [self jsonData:@{@"data": @{@"code": @10003, @"message": @"Invalid access token"}}];
+  NSError *error = [self errorForStatus:422 endpoint:@"v2/identities" body:body];
+  XCTAssertEqual(error.code, QONErrorCodeInvalidCredentials);
+  XCTAssertEqualObjects(error.localizedDescription, @"Invalid access token");
+}
+
 - (void)testThatOtherEndpointNon2xxWithoutBodyKeepsExistingError {
   // Unchanged generic error (internal error; the HTTP status is not used for this endpoint)
   XCTAssertEqual([self errorForStatus:422 endpoint:@"v2/users/QON_echo" body:nil].code, QONErrorCodeInternalError);

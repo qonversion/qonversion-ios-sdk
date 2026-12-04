@@ -630,8 +630,11 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
   return [NSError errorWithDomain:QonversionErrorDomain code:statusCode userInfo:userInfo];
 }
 
-// Whether QNErrorsMapper can read the body without failing on a value of the wrong type:
-// it reads data.success/code/message first, else error.message (SUP3-239).
+// Whether the body carries a backend error worth mapping instead of the HTTP status, in
+// the shape QNErrorsMapper reads without failing on a value of the wrong type: on the
+// data path a numeric code (success, if present, numeric; message, if present, a
+// string), else a non-empty top-level error message. An empty or code-less body would
+// only map to a generic backend error and lose the status (SUP3-239).
 - (BOOL)isWellFormedErrorEnvelope:(id)body {
   if (![body isKindOfClass:[NSDictionary class]]) {
     return NO;
@@ -643,14 +646,14 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     id code = data[@"code"];
     id message = data[@"message"];
     return (!success || [success isKindOfClass:[NSNumber class]])
-        && (!code || [code isKindOfClass:[NSNumber class]])
+        && [code isKindOfClass:[NSNumber class]]
         && (!message || [message isKindOfClass:[NSString class]]);
   }
 
   id error = body[@"error"];
   if ([error isKindOfClass:[NSDictionary class]]) {
     id message = error[@"message"];
-    return !message || [message isKindOfClass:[NSString class]];
+    return [message isKindOfClass:[NSString class]] && [message length] > 0;
   }
 
   return NO;
