@@ -374,7 +374,14 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       __block void (^failRemoteConfigs)(void);
       __block NSArray<QONUserInfoCompletionHandler> *failedCompletions;
       BOOL isCurrent = [weakSelf performIfCurrent:[weakSelf isIdentifyCurrent:logoutCounter repairToken:repairToken] writes:^{
-        if (error) {
+        if (error && repairToken > 0) {
+          // A failed repair keeps the account: retired first, so its entitlements get
+          // the current uid's cache, and its Remote Config calls are replayed after
+          // unlock (cache or bundled fallback) instead of failed (SUP3-239).
+          weakSelf.identityInProgress = NO;
+          failedCompletions = [weakSelf retireFailedIdentityAttempt:identityId repairToken:repairToken];
+          failEntitlements = [weakSelf takeEntitlementsBlocksFailingWithError:error];
+        } else if (error) {
           weakSelf.identityInProgress = NO;
           failEntitlements = [weakSelf takeEntitlementsBlocksFailingWithError:error];
           failRemoteConfigs = [weakSelf.remoteConfigManager takeCompletionsFailingUserChangeWithError:error];
@@ -391,7 +398,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
         if (failEntitlements) {
           failEntitlements();
         }
-        if (failRemoteConfigs) {
+        if (repairToken > 0) {
+          [weakSelf.remoteConfigManager handlePendingRequests];
+        } else if (failRemoteConfigs) {
           failRemoteConfigs();
         }
         if (failedCompletions) {
@@ -446,6 +455,12 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     BOOL isCurrent = [weakSelf performIfCurrent:[weakSelf isIdentifyCurrent:logoutCounter repairToken:repairToken] writes:^{
       weakSelf.identityInProgress = NO;
       if (error) {
+        if (repairToken > 0) {
+          // A failed repair keeps the account (see the preliminary-launch failure above).
+          failedCompletions = [weakSelf retireFailedIdentityAttempt:identityId repairToken:repairToken];
+          failEntitlements = [weakSelf takeEntitlementsBlocksFailingWithError:error];
+          return;
+        }
         failEntitlements = [weakSelf takeEntitlementsBlocksFailingWithError:error];
         failRemoteConfigs = [weakSelf.remoteConfigManager takeCompletionsFailingUserChangeWithError:error];
         failedCompletions = [weakSelf retireFailedIdentityAttempt:identityId repairToken:repairToken];
@@ -471,7 +486,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       if (failEntitlements) {
         failEntitlements();
       }
-      if (failRemoteConfigs) {
+      if (repairToken > 0) {
+        [weakSelf.remoteConfigManager handlePendingRequests];
+      } else if (failRemoteConfigs) {
         failRemoteConfigs();
       }
       if (failedCompletions) {

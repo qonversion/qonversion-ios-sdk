@@ -15,6 +15,12 @@
 #import "QONUser.h"
 #import "QNUserPropertiesManager.h"
 #import "QONRemoteConfigService.h"
+#import "QONRemoteConfig.h"
+#import "QONRemoteConfigList+Protected.h"
+#import "QONRemoteConfigurationSource.h"
+#import "QONFallbackObject.h"
+#import "QONEntitlement.h"
+#import "QONErrors.h"
 
 @interface QNProductCenterManager (Private)
 
@@ -36,6 +42,7 @@
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
 @property (nonatomic, strong) QONUser *user;
 @property (nonatomic, assign) BOOL unhandledLogoutAvailable;
+@property (nonatomic, copy) NSDictionary<NSString *, QONEntitlement *> *entitlements;
 
 - (void)checkEntitlements:(QONEntitlementsCompletionHandler)result;
 - (void)actualizeEntitlements:(QONEntitlementsCompletionHandler)completion;
@@ -1254,6 +1261,106 @@
   // Then: the logout ran first, and the identify registered after it clears its launch
   XCTAssertTrue(didLogout);
   XCTAssertFalse(_manager.unhandledLogoutAvailable);
+}
+
+// A real Remote Config manager whose loads are rate limited, so a replayed load serves the
+// bundled fallback config for "ctx" (the same setup as the Remote Config fallback tests).
+- (QONRemoteConfig *)attachRemoteConfigManagerServingFallback {
+  QONRemoteConfig *fallbackConfig = OCMClassMock([QONRemoteConfig class]);
+  QONRemoteConfigurationSource *fallbackSource = OCMClassMock([QONRemoteConfigurationSource class]);
+  OCMStub([fallbackConfig source]).andReturn(fallbackSource);
+  OCMStub([fallbackSource contextKey]).andReturn(@"ctx");
+  QONFallbackObject *fallbackObject = [QONFallbackObject new];
+  fallbackObject.remoteConfigList = [[QONRemoteConfigList alloc] initWithRemoteConfigs:@[fallbackConfig]];
+  id mockFallbackService = OCMClassMock([QONFallbackService class]);
+  OCMStub([mockFallbackService obtainFallbackData]).andReturn(fallbackObject);
+  id mockUserPropertiesManager = OCMClassMock([QNUserPropertiesManager class]);
+  OCMStub([mockUserPropertiesManager forceSendProperties:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QONUserPropertiesEmptyCompletionHandler flushCompletion = nil;
+    [invocation getArgument:&flushCompletion atIndex:2];
+    if (flushCompletion) {
+      flushCompletion();
+    }
+  });
+  NSError *rateLimitError = [NSError errorWithDomain:QonversionErrorDomain code:QONErrorCodeApiRateLimitExceeded userInfo:nil];
+  id mockRemoteConfigService = OCMClassMock([QONRemoteConfigService class]);
+  OCMStub([mockRemoteConfigService loadRemoteConfig:[OCMArg any]
+                                         completion:([OCMArg invokeBlockWithArgs:[NSNull null], rateLimitError, nil])]);
+
+  QONRemoteConfigManager *remoteConfigManager = [QONRemoteConfigManager new];
+  remoteConfigManager.remoteConfigService = mockRemoteConfigService;
+  remoteConfigManager.fallbackService = mockFallbackService;
+  remoteConfigManager.userPropertiesManager = mockUserPropertiesManager;
+  remoteConfigManager.productCenterManager = _manager;
+  _manager.remoteConfigManager = remoteConfigManager;
+  return fallbackConfig;
+}
+
+- (void)assertFailedIdentifyDelivers:(BOOL)isRepair {
+  // Given: cached entitlements for the current uid; an entitlements check and a Remote
+  // Config call queued behind identify(user_1)
+  if (isRepair) {
+    [self stubUnprovenStoredIdentity:@"user_1"];
+  } else {
+    OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  }
+  _manager.launchingFinished = YES;
+  QONRemoteConfig *fallbackConfig = [self attachRemoteConfigManagerServingFallback];
+  QONEntitlement *premium = OCMClassMock([QONEntitlement class]);
+  _manager.entitlements = @{@"premium": premium};
+  NSMutableArray *replies = [self captureIdentityReplies:@"user_1"];
+  __block NSError *identifyError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    identifyError = error;
+  }];
+  __block NSDictionary *entitlementsResult;
+  __block NSError *entitlementsError;
+  [_manager checkEntitlements:^(NSDictionary<NSString *, QONEntitlement *> * _Nonnull result, NSError * _Nullable error) {
+    entitlementsResult = result;
+    entitlementsError = error;
+  }];
+  __block NSUInteger configCalls = 0;
+  __block QONRemoteConfig *configResult;
+  __block NSError *configError;
+  [_manager.remoteConfigManager obtainRemoteConfigWithContextKey:@"ctx" completion:^(QONRemoteConfig * _Nullable remoteConfig, NSError * _Nullable error) {
+    configCalls += 1;
+    configResult = remoteConfig;
+    configError = error;
+  }];
+  XCTAssertEqual(configCalls, 0);
+
+  // When: the identity request fails offline
+  NSError *offlineError = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil];
+  void (^reply)(NSString *, NSError *) = replies[0];
+  reply(nil, offlineError);
+
+  // Then: the identify callback gets the original error either way
+  XCTAssertEqual(identifyError, offlineError);
+  XCTAssertEqual(entitlementsError, offlineError);
+  XCTAssertEqual(configCalls, 1);
+  if (isRepair) {
+    // A failed repair keeps the account: cached entitlements and the replayed Remote
+    // Config load (bundled fallback)
+    XCTAssertEqual(entitlementsResult.count, 1);
+    XCTAssertEqual(entitlementsResult[@"premium"], premium);
+    XCTAssertEqual(configResult, fallbackConfig);
+    XCTAssertNil(configError);
+  } else {
+    // An ordinary failure keeps its established result
+    XCTAssertNotNil(entitlementsResult);
+    XCTAssertEqual(entitlementsResult.count, 0);
+    XCTAssertNil(configResult);
+    XCTAssertEqual(configError, offlineError);
+  }
+  _manager.remoteConfigManager.productCenterManager = nil;
+}
+
+- (void)testRepairFailure_deliversCachedEntitlementsAndRemoteConfigFallback {
+  [self assertFailedIdentifyDelivers:YES];
+}
+
+- (void)testOrdinaryFailure_keepsEmptyEntitlementsAndRemoteConfigError {
+  [self assertFailedIdentifyDelivers:NO];
 }
 
 - (void)testIdentifyFailure_staleReplyDoesNotFailNewerQueuedEntitlements {
