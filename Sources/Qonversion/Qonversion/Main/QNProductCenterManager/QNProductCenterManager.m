@@ -407,7 +407,8 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
           failRemoteConfigs();
         }
         if (failedCompletions) {
-          [weakSelf deliverIdentityCompletions:failedCompletions user:nil error:error logoutCounter:logoutCounter repairToken:repairToken];
+          // The terminal error was chosen under the guard; only a logout replaces it.
+          [weakSelf deliverIdentityCompletions:failedCompletions user:nil error:error logoutCounter:logoutCounter repairToken:0];
         }
       } else {
         [weakSelf processIdentity:identityId logoutCounter:logoutCounter repairToken:repairToken];
@@ -509,7 +510,8 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
         failRemoteConfigs();
       }
       if (failedCompletions) {
-        [weakSelf deliverIdentityCompletions:failedCompletions user:nil error:error logoutCounter:logoutCounter repairToken:repairToken];
+        // The terminal error was chosen under the guard; only a logout replaces it.
+        [weakSelf deliverIdentityCompletions:failedCompletions user:nil error:error logoutCounter:logoutCounter repairToken:0];
       }
       return;
     }

@@ -801,6 +801,31 @@
   XCTAssertEqual(newerReplies.count, 0);
 }
 
+- (void)testRepairFailure_callbackStartsDistinctIdentify_repairKeepsItsError {
+  // Given: a failing repair of user_1, and an entitlements check queued behind it that
+  // starts identify(user_2) when the failure delivers it
+  [self stubUnprovenStoredIdentity:@"user_1"];
+  _manager.launchingFinished = YES;
+  NSMutableArray *replies = [self captureIdentityReplies:@"user_1"];
+  [self captureIdentityReplies:@"user_2"];
+  __block NSError *repairError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    repairError = error;
+  }];
+  __weak QNProductCenterManager *weakManager = _manager;
+  [_manager checkEntitlements:^(NSDictionary<NSString *, QONEntitlement *> * _Nonnull result, NSError * _Nullable error) {
+    [weakManager identify:@"user_2" completion:nil];
+  }];
+
+  // When
+  NSError *requestError = [NSError errorWithDomain:@"QonversionTests" code:422 userInfo:nil];
+  void (^reply)(NSString *, NSError *) = replies[0];
+  reply(nil, requestError);
+
+  // Then: the repair's callback gets its real error, not the superseded error
+  XCTAssertEqual(repairError, requestError);
+}
+
 - (void)testRepair_replyAfterNewerIdentifyCompleted_changesNothing {
   // Given: a repair of user_1 is superseded by identify(user_2), which completes
   [self stubUnprovenStoredIdentity:@"user_1"];
