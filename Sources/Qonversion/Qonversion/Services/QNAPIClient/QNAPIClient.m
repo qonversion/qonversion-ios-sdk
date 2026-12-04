@@ -636,8 +636,9 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
 
 // The part of a non-2xx identity body worth mapping instead of the HTTP status, in the
 // shape QNErrorsMapper reads without failing on a value of the wrong type, or nil for the
-// HTTP status error (SUP3-239). A data-path error with a numeric code (success, if
-// present, numeric; message, if present, a string) keeps priority and is returned as is.
+// HTTP status error (SUP3-239). A data-path error with a numeric code (success absent or
+// numeric false, since the mapper reads success:true as no error; message, if present, a
+// string) keeps priority and is returned as is.
 // Otherwise a non-empty top-level error message is returned alone, so the mapper does not
 // take an empty or invalid data dictionary first.
 - (nullable NSDictionary *)mappableIdentityErrorBody:(id)body {
@@ -650,7 +651,7 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     id success = body[@"success"];
     id code = data[@"code"];
     id message = data[@"message"];
-    if ((!success || [success isKindOfClass:[NSNumber class]])
+    if ((!success || ([success isKindOfClass:[NSNumber class]] && ![success boolValue]))
         && [code isKindOfClass:[NSNumber class]]
         && (!message || [message isKindOfClass:[NSString class]])) {
       return body;
