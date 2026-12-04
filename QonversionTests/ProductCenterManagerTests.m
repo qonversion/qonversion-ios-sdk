@@ -35,6 +35,7 @@
 
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
 @property (nonatomic, strong) QONUser *user;
+@property (nonatomic, assign) BOOL unhandledLogoutAvailable;
 
 - (void)checkEntitlements:(QONEntitlementsCompletionHandler)result;
 - (void)actualizeEntitlements:(QONEntitlementsCompletionHandler)completion;
@@ -343,7 +344,7 @@
   _manager.launchingFinished = YES;
   __block void (^firstCompletion)(NSString *result, NSError *error);
   OCMStub([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any] completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
-    void (^block)(NSString *result, NSError *error);
+    __unsafe_unretained void (^block)(NSString *result, NSError *error) = nil;
     [invocation getArgument:&block atIndex:4];
     firstCompletion = [block copy];
   });
@@ -366,7 +367,7 @@
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
   NSMutableArray *identityCompletions = [NSMutableArray new];
   OCMStub([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any] completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
-    void (^block)(NSString *result, NSError *error);
+    __unsafe_unretained void (^block)(NSString *result, NSError *error) = nil;
     [invocation getArgument:&block atIndex:4];
     [identityCompletions addObject:[block copy]];
   });
@@ -442,7 +443,7 @@
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
   __block void (^identityCompletion)(NSString *result, NSError *error);
   OCMStub([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any] completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
-    void (^block)(NSString *result, NSError *error);
+    __unsafe_unretained void (^block)(NSString *result, NSError *error) = nil;
     [invocation getArgument:&block atIndex:4];
     identityCompletion = [block copy];
   });
@@ -479,7 +480,7 @@
   id partialManager = OCMPartialMock(_manager);
   __block void (^launchCompletion)(QONLaunchResult *result, NSError *error);
   OCMStub([partialManager launch:QONRequestTriggerIdentify isCurrent:[OCMArg any] completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
-    void (^block)(QONLaunchResult *result, NSError *error);
+    __unsafe_unretained void (^block)(QONLaunchResult *result, NSError *error) = nil;
     [invocation getArgument:&block atIndex:4];
     launchCompletion = [block copy];
   });
@@ -505,7 +506,7 @@
 - (NSMutableArray *)captureLaunchRequests:(QONRequestTrigger)trigger {
   NSMutableArray *completions = [NSMutableArray new];
   OCMStub([_mockClient launchRequest:trigger completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
-    void (^block)(NSDictionary *dict, NSError *error);
+    __unsafe_unretained void (^block)(NSDictionary *dict, NSError *error) = nil;
     [invocation getArgument:&block atIndex:3];
     [completions addObject:[block copy]];
   });
@@ -648,7 +649,7 @@
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
   __block void (^identityReply)(NSString *result, NSError *error);
   OCMStub([_mockIdentityManager identify:@"user_1" anonUserID:[OCMArg any] completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
-    void (^block)(NSString *result, NSError *error);
+    __unsafe_unretained void (^block)(NSString *result, NSError *error) = nil;
     [invocation getArgument:&block atIndex:4];
     identityReply = [block copy];
   });
@@ -719,7 +720,7 @@
 - (NSMutableArray *)captureIdentityReplies:(NSString *)identityId {
   NSMutableArray *replies = [NSMutableArray new];
   OCMStub([_mockIdentityManager identify:identityId anonUserID:[OCMArg any] completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
-    void (^block)(NSString *result, NSError *error);
+    __unsafe_unretained void (^block)(NSString *result, NSError *error) = nil;
     [invocation getArgument:&block atIndex:4];
     [replies addObject:[block copy]];
   });
@@ -1148,6 +1149,111 @@
   // Then: the first callback gets the request error, the second the interruption error
   XCTAssertEqual(firstError, requestError);
   XCTAssertEqualObjects(secondError.localizedDescription, @"Identify was interrupted by logout");
+}
+
+- (void)testRepairFailure_callbackRetryingSameId_sendsNewRequest {
+  // Given: a repair of user_1 is in flight and an entitlements check is queued behind it;
+  // when the failure delivers that check, it identifies user_1 again
+  [self stubUnprovenStoredIdentity:@"user_1"];
+  _manager.launchingFinished = YES;
+  NSMutableArray *replies = [self captureIdentityReplies:@"user_1"];
+  __block NSUInteger firstCalls = 0;
+  __block NSError *firstError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    firstCalls += 1;
+    firstError = error;
+  }];
+  __weak QNProductCenterManager *weakManager = _manager;
+  __block NSUInteger retryCalls = 0;
+  __block NSError *retryError;
+  [_manager checkEntitlements:^(NSDictionary<NSString *, QONEntitlement *> * _Nonnull result, NSError * _Nullable error) {
+    [weakManager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+      retryCalls += 1;
+      retryError = error;
+    }];
+  }];
+
+  // When: the repair fails
+  NSError *requestError = [NSError errorWithDomain:@"QonversionTests" code:422 userInfo:nil];
+  void (^firstReply)(NSString *, NSError *) = replies[0];
+  firstReply(nil, requestError);
+
+  // Then: the retry sent its own request instead of joining the failed repair, and only
+  // the failed repair's callback got the error
+  XCTAssertEqual(replies.count, 2);
+  XCTAssertEqual(firstCalls, 1);
+  XCTAssertEqual(firstError, requestError);
+  XCTAssertEqual(retryCalls, 0);
+
+  // When: the retry succeeds
+  void (^retryReply)(NSString *, NSError *) = replies[1];
+  retryReply(@"QON_install", nil);
+
+  // Then
+  XCTAssertEqual(retryCalls, 1);
+  XCTAssertNil(retryError);
+}
+
+- (void)testIdentify_cachedResultQueuedThenLogout_deliversInterruptionError {
+  // Given: a proven identity, identified again from a worker thread, so the cached
+  // result is queued on the main queue
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andReturn(@"user_1");
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_identified");
+  OCMStub([_mockUserInfoService obtainOriginalUserID]).andReturn(@"QON_install");
+  OCMReject([_mockIdentityManager identify:[OCMArg any] anonUserID:[OCMArg any] completion:[OCMArg any]]);
+  XCTestExpectation *expectation = [self expectationWithDescription:@"identify completed"];
+  __block NSUInteger identifyCalls = 0;
+  __block QONUser *identifyUser;
+  __block NSError *identifyError;
+  QNProductCenterManager *manager = _manager;
+  dispatch_semaphore_t identifyReturned = dispatch_semaphore_create(0);
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+    [manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+      identifyCalls += 1;
+      identifyUser = user;
+      identifyError = error;
+      [expectation fulfill];
+    }];
+    dispatch_semaphore_signal(identifyReturned);
+  });
+  XCTAssertEqual(dispatch_semaphore_wait(identifyReturned, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC))), 0);
+  XCTAssertEqual(identifyCalls, 0);
+
+  // When: the user logs out before the main queue delivers the cached result
+  [_manager logout];
+
+  // Then: no request was sent, and the app gets the interruption error, not the old user
+  [self waitForExpectationsWithTimeout:keyQNTestTimeout handler:nil];
+  XCTAssertEqual(identifyCalls, 1);
+  XCTAssertNil(identifyUser);
+  XCTAssertEqualObjects(identifyError.localizedDescription, @"Identify was interrupted by logout");
+  OCMVerifyAll(_mockIdentityManager);
+}
+
+- (void)testIdentify_logoutBeforeRegistration_leavesNoStaleLogoutLaunch {
+  // Given: a logout lands after identify started but before it registers (injected
+  // where identify reads the stored identity, inside its first lock section)
+  _manager.launchingFinished = YES;
+  OCMStub([_mockClient shared]).andReturn(_mockClient);
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(YES);
+  [self captureIdentityReplies:@"user_1"];
+  __weak QNProductCenterManager *weakManager = _manager;
+  __block BOOL didLogout = NO;
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andDo(^(NSInvocation *invocation) {
+    if (!didLogout) {
+      didLogout = YES;
+      [weakManager logout];
+    }
+  });
+
+  // When
+  [_manager identify:@"user_1" completion:nil];
+
+  // Then: the logout ran first, and the identify registered after it clears its launch
+  XCTAssertTrue(didLogout);
+  XCTAssertFalse(_manager.unhandledLogoutAvailable);
 }
 
 - (void)testIdentifyFailure_staleReplyDoesNotFailNewerQueuedEntitlements {

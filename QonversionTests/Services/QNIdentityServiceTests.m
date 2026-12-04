@@ -158,7 +158,7 @@
   NSDictionary *data = @{@"data": @{@"anon_id": anonUserID}};
 
   TestBlock testBlock = ^(NSInvocation *invocation) {
-    void(^completioinBlock)(NSDictionary *data, NSError *error);
+    __unsafe_unretained void(^completioinBlock)(NSDictionary *data, NSError *error) = nil;
 
     [invocation getArgument:&completioinBlock atIndex:4];
 
@@ -190,7 +190,7 @@
   NSDictionary *data = @{@"data": @{@"anon_id": @42}};
 
   TestBlock testBlock = ^(NSInvocation *invocation) {
-    void(^completioinBlock)(NSDictionary *data, NSError *error);
+    __unsafe_unretained void(^completioinBlock)(NSDictionary *data, NSError *error) = nil;
 
     [invocation getArgument:&completioinBlock atIndex:4];
 
