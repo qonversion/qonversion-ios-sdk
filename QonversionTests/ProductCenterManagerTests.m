@@ -866,6 +866,34 @@
   XCTAssertEqual(secondError, requestError);
 }
 
+- (void)testRepair_simultaneousRepeats_sendOneRequestAndCompleteEveryCaller {
+  // Given: the same repair is requested from many threads at once
+  [self stubUnprovenStoredIdentity:@"user_1"];
+  _manager.launchingFinished = YES;
+  NSMutableArray *replies = [self captureIdentityReplies:@"user_1"];
+  const size_t callCount = 16;
+  NSObject *counterLock = [NSObject new];
+  __block NSUInteger completionCalls = 0;
+  QNProductCenterManager *manager = _manager;
+  dispatch_apply(callCount, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t index) {
+    [manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+      @synchronized (counterLock) {
+        completionCalls += 1;
+      }
+    }];
+  });
+
+  // Then: one identity request; every other call joined it
+  XCTAssertEqual(replies.count, 1);
+
+  // When: its reply arrives
+  void (^reply)(NSString *, NSError *) = replies[0];
+  reply(@"QON_install", nil);
+
+  // Then: every caller completes exactly once
+  XCTAssertEqual(completionCalls, callCount);
+}
+
 - (void)testRepair_repeatDuringFollowUpLaunch_staysAttachedAndLogoutCancelsIt {
   // Given: a repair's reply switched the uid and its follow-up launch is running
   [self stubUnprovenStoredIdentity:@"user_1"];

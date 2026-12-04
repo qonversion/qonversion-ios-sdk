@@ -278,16 +278,19 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   
   // A repeat of a binding repair still in flight (including its follow-up launch) joins
   // it: no second request and no cached shortcut, and it shares the repair's result and
-  // cancellation (SUP3-239).
+  // cancellation (SUP3-239). The cached-shortcut decision is made in the same lock
+  // section as the join check, and the registration below checks the join again.
+  BOOL shouldUseCachedUser;
   @synchronized (self) {
     if (self.isRepairInFlight && [self.activeRepairIdentityId isEqualToString:identityId]) {
       [self addIdentityCompletion:identityId completion:completion];
       return;
     }
+    NSString *currentIdentityId = [self.userInfoService obtainCustomIdentityUserID];
+    shouldUseCachedUser = [currentIdentityId isEqualToString:identityId] && [self isStoredIdentityApplied];
   }
 
-  NSString *currentIdentityId = [self.userInfoService obtainCustomIdentityUserID];
-  if ([currentIdentityId isEqualToString:identityId] && [self isStoredIdentityApplied]) {
+  if (shouldUseCachedUser) {
     if (completion) {
       [self userInfo:completion];
     }
@@ -303,6 +306,12 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   BOOL shouldLaunchFirst = NO;
   NSArray<QONUserInfoCompletionHandler> *supersededCompletions;
   @synchronized (self) {
+    // A simultaneous call may have started the same repair since the check above.
+    if (self.isRepairInFlight && [self.activeRepairIdentityId isEqualToString:identityId]) {
+      [self addIdentityCompletion:identityId completion:completion];
+      return;
+    }
+
     // A distinct identify supersedes a binding repair in flight: the repair's callbacks
     // finish with an error now, and its late phases return without touching the uid,
     // the identity or this newer identify. Identify for any other ids keeps its usual
