@@ -145,6 +145,40 @@
   [self assertInvalidatedForEntryPoint:@"invalidateRemoteConfigsCache"];
 }
 
+// SUP3-239: the identify failure path takes the completions under its own lock and fails
+// them after releasing it.
+- (void)testTakeCompletionsFailingUserChange_detachesThenFailsInOrder {
+  // given - completions queued on two keys, one with a retry baseline
+  NSMutableArray<NSString *> *calls = [NSMutableArray new];
+  NSError *failure = [NSError errorWithDomain:@"test" code:1 userInfo:nil];
+  QONRemoteConfigLoadingState *state = [QONRemoteConfigLoadingState new];
+  state.retryBaseline = OCMClassMock([QONRemoteConfig class]);
+  [state.completions addObject:^(QONRemoteConfig * _Nullable config, NSError * _Nullable error) {
+    XCTAssertNil(config);
+    XCTAssertEqual(error, failure);
+    [calls addObject:@"first"];
+  }];
+  [state.completions addObject:^(QONRemoteConfig * _Nullable config, NSError * _Nullable error) {
+    [calls addObject:@"second"];
+  }];
+  self.manager.loadingStates[@"ctx"] = state;
+
+  // when
+  void (^failCompletions)(void) = [self.manager takeCompletionsFailingUserChangeWithError:failure];
+
+  // then - detached and baseline cleared, nothing invoked yet
+  XCTAssertEqual(state.completions.count, 0);
+  XCTAssertNil(state.retryBaseline);
+  XCTAssertEqual(calls.count, 0);
+  XCTAssertNil([self.manager takeCompletionsFailingUserChangeWithError:failure]);
+
+  // when - the caller runs them
+  failCompletions();
+
+  // then - each fails once, in queue order
+  XCTAssertEqualObjects(calls, (@[@"first", @"second"]));
+}
+
 - (void)testInvalidateMidFlightReissuesLoadAndDeliversFreshEvaluation {
   // given - the user is stable and a single-key load is in flight
   [self stubUserStableAndImmediatePropertiesFlush];

@@ -149,8 +149,9 @@
   // When
   [_manager processIdentity:identityId];
 
-  // Then - the error is propagated to the RC manager without cache changes
-  OCMVerify([_mockRemoteConfigManager userChangingRequestFailedWithError:identityError]);
+  // Then - the error is propagated to the RC manager without cache changes (its
+  // completions are taken in the guarded section and failed after it, SUP3-239)
+  OCMVerify([_mockRemoteConfigManager takeCompletionsFailingUserChangeWithError:identityError]);
   OCMVerifyAll(_mockRemoteConfigManager);
 }
 

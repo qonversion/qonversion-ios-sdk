@@ -22,6 +22,14 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong) QNUserPropertiesManager *userPropertiesManager;
 
 - (void)userChangingRequestFailedWithError:(NSError *)error;
+
+/**
+ Detaches the completions userChangingRequestFailedWithError: would fail (clearing the
+ same retry baselines) without invoking them, and returns a block that fails them with
+ the error in the same order, or nil if there are none. Calls nothing while detaching, so
+ the caller can take them under its own lock and run the block after releasing it.
+ */
+- (void (^ _Nullable)(void))takeCompletionsFailingUserChangeWithError:(NSError *)error;
 - (void)handlePendingRequests;
 - (void)obtainRemoteConfigWithContextKey:(NSString * _Nullable)contextKey completion:(QONRemoteConfigCompletionHandler)completion;
 - (void)obtainRemoteConfigListWithContextKeys:(NSArray<NSString *> *)contextKeys includeEmptyContextKey:(BOOL)includeEmptyContextKey completion:(QONRemoteConfigListCompletionHandler)completion;

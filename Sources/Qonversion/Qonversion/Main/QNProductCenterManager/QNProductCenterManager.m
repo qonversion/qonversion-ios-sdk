@@ -359,10 +359,12 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
     [weakSelf launch:QONRequestTriggerIdentify isCurrent:[self isIdentifyCurrent:logoutCounter repairToken:repairToken] completion:^(QONLaunchResult * _Nullable result, NSError * _Nullable error) {
       __block void (^failEntitlements)(void);
+      __block void (^failRemoteConfigs)(void);
       BOOL isCurrent = [weakSelf performIfCurrent:[weakSelf isIdentifyCurrent:logoutCounter repairToken:repairToken] writes:^{
         if (error) {
           weakSelf.identityInProgress = NO;
           failEntitlements = [weakSelf takeEntitlementsBlocksFailingWithError:error];
+          failRemoteConfigs = [weakSelf.remoteConfigManager takeCompletionsFailingUserChangeWithError:error];
         }
       }];
       if (!isCurrent) {
@@ -375,7 +377,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
         if (failEntitlements) {
           failEntitlements();
         }
-        [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error];
+        if (failRemoteConfigs) {
+          failRemoteConfigs();
+        }
         [weakSelf failIdentityAttempt:identityId error:error logoutCounter:logoutCounter repairToken:repairToken];
       } else {
         [weakSelf processIdentity:identityId logoutCounter:logoutCounter repairToken:repairToken];
@@ -416,14 +420,17 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     // and callbacks of a newer identify (SUP3-239).
     BOOL isUserSwitched = !error && ![currentUserID isEqualToString:result];
     // The callback-free Remote Config reset/invalidation and the taking of the failed
-    // attempt's entitlements callbacks happen in the same guarded section as the writes,
-    // so a logout or newer identify after it cannot have its own queued work erased or
-    // failed by this reply. Callbacks are delivered after the lock is released.
+    // attempt's entitlements and Remote Config callbacks happen in the same guarded
+    // section as the writes, so a logout or newer identify after it cannot have its own
+    // queued work erased or failed by this reply. Callbacks are delivered after the lock
+    // is released.
     __block void (^failEntitlements)(void);
+    __block void (^failRemoteConfigs)(void);
     BOOL isCurrent = [weakSelf performIfCurrent:[weakSelf isIdentifyCurrent:logoutCounter repairToken:repairToken] writes:^{
       weakSelf.identityInProgress = NO;
       if (error) {
         failEntitlements = [weakSelf takeEntitlementsBlocksFailingWithError:error];
+        failRemoteConfigs = [weakSelf.remoteConfigManager takeCompletionsFailingUserChangeWithError:error];
         return;
       }
 
@@ -446,7 +453,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       if (failEntitlements) {
         failEntitlements();
       }
-      [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error];
+      if (failRemoteConfigs) {
+        failRemoteConfigs();
+      }
       [weakSelf failIdentityAttempt:identityId error:error logoutCounter:logoutCounter repairToken:repairToken];
       return;
     }

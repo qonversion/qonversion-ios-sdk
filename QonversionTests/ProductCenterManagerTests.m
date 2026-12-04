@@ -13,6 +13,8 @@
 #import "Helpers/XCTestCase+TestJSON.h"
 #import "QONRequestTrigger.h"
 #import "QONUser.h"
+#import "QNUserPropertiesManager.h"
+#import "QONRemoteConfigService.h"
 
 @interface QNProductCenterManager (Private)
 
@@ -1002,6 +1004,58 @@
   OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
 
   XCTAssertTrue([self isManagerLockHeldDuringRemoteConfigCall:@selector(invalidateRemoteConfigsCache)]);
+}
+
+- (void)testIdentifyFailure_oldErrorDoesNotFailNewerRemoteConfigCalls {
+  // Given: a real Remote Config manager that queues calls while identify runs
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  QONRemoteConfigManager *remoteConfigManager = [QONRemoteConfigManager new];
+  id mockRemoteConfigService = OCMClassMock([QONRemoteConfigService class]);
+  id mockUserPropertiesManager = OCMClassMock([QNUserPropertiesManager class]);
+  remoteConfigManager.remoteConfigService = mockRemoteConfigService;
+  remoteConfigManager.userPropertiesManager = mockUserPropertiesManager;
+  remoteConfigManager.productCenterManager = _manager;
+  _manager.remoteConfigManager = remoteConfigManager;
+  NSMutableArray *oldReplies = [self captureIdentityReplies:@"user_1"];
+  [self captureIdentityReplies:@"user_2"];
+  [_manager identify:@"user_1" completion:nil];
+
+  // A Remote Config call queued behind the old identify
+  __block NSUInteger oldConfigCalls = 0;
+  __block NSError *oldConfigError;
+  [remoteConfigManager obtainRemoteConfigWithContextKey:@"old" completion:^(QONRemoteConfig * _Nullable remoteConfig, NSError * _Nullable error) {
+    oldConfigCalls += 1;
+    oldConfigError = error;
+  }];
+
+  // An entitlements check queued behind it too; when the old failure delivers it (after
+  // the old attempt's guarded section), the user logs out, identifies again and the newer
+  // identify queues its own Remote Config call
+  __weak QNProductCenterManager *weakManager = _manager;
+  __block NSUInteger newConfigCalls = 0;
+  [_manager checkEntitlements:^(NSDictionary<NSString *, QONEntitlement *> * _Nonnull result, NSError * _Nullable error) {
+    [weakManager logout];
+    [weakManager identify:@"user_2" completion:nil];
+    [remoteConfigManager obtainRemoteConfigWithContextKey:@"new" completion:^(QONRemoteConfig * _Nullable remoteConfig, NSError * _Nullable error) {
+      newConfigCalls += 1;
+    }];
+  }];
+
+  // When: the old identify fails
+  NSError *oldError = [NSError errorWithDomain:@"QonversionTests" code:500 userInfo:nil];
+  void (^oldReply)(NSString *, NSError *) = oldReplies[0];
+  oldReply(nil, oldError);
+
+  // Then: the old error reaches only the old call; the newer call stays queued
+  XCTAssertEqual(oldConfigCalls, 1);
+  XCTAssertEqual(oldConfigError, oldError);
+  XCTAssertEqual(newConfigCalls, 0);
+  XCTAssertFalse([_manager isUserStable]);
+
+  remoteConfigManager.productCenterManager = nil;
+  [mockRemoteConfigService stopMocking];
+  [mockUserPropertiesManager stopMocking];
 }
 
 - (void)testIdentifyFailure_staleReplyDoesNotFailNewerQueuedEntitlements {

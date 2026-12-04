@@ -86,6 +86,27 @@ static NSString *const kEmptyContextKey = @"";
   }
 }
 
+- (void (^ _Nullable)(void))takeCompletionsFailingUserChangeWithError:(NSError *)error {
+  NSMutableArray<QONRemoteConfigCompletionHandler> *completions = [NSMutableArray new];
+  for (NSString *contextKey in self.loadingStates) {
+    QONRemoteConfigLoadingState *loadingState = [self loadingStateForContextKey:contextKey];
+    if (loadingState) {
+      loadingState.retryBaseline = nil;
+      [completions addObjectsFromArray:loadingState.completions];
+      [loadingState.completions removeAllObjects];
+    }
+  }
+  if (completions.count == 0) {
+    return nil;
+  }
+
+  return ^{
+    for (QONRemoteConfigCompletionHandler completion in completions) {
+      completion(nil, error);
+    }
+  };
+}
+
 // Public cache invalidation seam (DEV-1236 B4). Deliberately synchronous on
 // the caller thread: handlePendingRequests is synchronous too, and the
 // same-uid identify path relies on the invalidate-then-replay order — hopping
