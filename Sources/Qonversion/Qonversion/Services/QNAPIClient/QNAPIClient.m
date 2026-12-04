@@ -592,12 +592,16 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
       return;
     }
 
-    if (identityStatusError && ![weakSelf isWellFormedErrorEnvelope:dict]) {
-      completion(nil, identityStatusError);
-      return;
+    NSDictionary *errorBody = dict;
+    if (identityStatusError) {
+      errorBody = [weakSelf mappableIdentityErrorBody:dict];
+      if (!errorBody) {
+        completion(nil, identityStatusError);
+        return;
+      }
     }
 
-    NSError *apiError = [weakSelf.errorsMapper errorFromRequestResult:dict];
+    NSError *apiError = [weakSelf.errorsMapper errorFromRequestResult:errorBody];
 
     if (apiError) {
       QONVERSION_LOG(@"❌ Request failed: %@, error: %@", request.URL, apiError);
@@ -630,14 +634,15 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
   return [NSError errorWithDomain:QonversionErrorDomain code:statusCode userInfo:userInfo];
 }
 
-// Whether the body carries a backend error worth mapping instead of the HTTP status, in
-// the shape QNErrorsMapper reads without failing on a value of the wrong type: on the
-// data path a numeric code (success, if present, numeric; message, if present, a
-// string), else a non-empty top-level error message. An empty or code-less body would
-// only map to a generic backend error and lose the status (SUP3-239).
-- (BOOL)isWellFormedErrorEnvelope:(id)body {
+// The part of a non-2xx identity body worth mapping instead of the HTTP status, in the
+// shape QNErrorsMapper reads without failing on a value of the wrong type, or nil for the
+// HTTP status error (SUP3-239). A data-path error with a numeric code (success, if
+// present, numeric; message, if present, a string) keeps priority and is returned as is.
+// Otherwise a non-empty top-level error message is returned alone, so the mapper does not
+// take an empty or invalid data dictionary first.
+- (nullable NSDictionary *)mappableIdentityErrorBody:(id)body {
   if (![body isKindOfClass:[NSDictionary class]]) {
-    return NO;
+    return nil;
   }
 
   id data = body[@"data"];
@@ -645,18 +650,22 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     id success = body[@"success"];
     id code = data[@"code"];
     id message = data[@"message"];
-    return (!success || [success isKindOfClass:[NSNumber class]])
+    if ((!success || [success isKindOfClass:[NSNumber class]])
         && [code isKindOfClass:[NSNumber class]]
-        && (!message || [message isKindOfClass:[NSString class]]);
+        && (!message || [message isKindOfClass:[NSString class]])) {
+      return body;
+    }
   }
 
   id error = body[@"error"];
   if ([error isKindOfClass:[NSDictionary class]]) {
     id message = error[@"message"];
-    return [message isKindOfClass:[NSString class]] && [message length] > 0;
+    if ([message isKindOfClass:[NSString class]] && [message length] > 0) {
+      return @{@"error": error};
+    }
   }
 
-  return NO;
+  return nil;
 }
 
 - (NSError *)internalErrorFromResponse:(NSURLResponse *)response {
