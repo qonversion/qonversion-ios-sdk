@@ -770,6 +770,37 @@
   OCMVerifyAll(_mockUserInfoService);
 }
 
+- (void)testRepair_supersededCallbackLogsOut_laterCallbackGetsInterruption {
+  // Given: a repair of user_1 with two callbacks (the second joined it); the first one
+  // logs out when it is told the repair was superseded
+  [self stubUnprovenStoredIdentity:@"user_1"];
+  _manager.launchingFinished = YES;
+  [self captureIdentityReplies:@"user_1"];
+  NSMutableArray *newerReplies = [self captureIdentityReplies:@"user_2"];
+  __weak QNProductCenterManager *weakManager = _manager;
+  __block NSError *firstError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    firstError = error;
+    [weakManager logout];
+  }];
+  __block NSUInteger secondCalls = 0;
+  __block NSError *secondError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    secondCalls += 1;
+    secondError = error;
+  }];
+
+  // When: a distinct identify supersedes the repair
+  [_manager identify:@"user_2" completion:nil];
+
+  // Then: the first callback gets the superseded error; after its logout the second gets
+  // the interruption error, once; the superseding identify sends no request after logout
+  XCTAssertEqualObjects(firstError.localizedDescription, @"Identify was superseded by a newer identify");
+  XCTAssertEqual(secondCalls, 1);
+  XCTAssertEqualObjects(secondError.localizedDescription, @"Identify was interrupted by logout");
+  XCTAssertEqual(newerReplies.count, 0);
+}
+
 - (void)testRepair_replyAfterNewerIdentifyCompleted_changesNothing {
   // Given: a repair of user_1 is superseded by identify(user_2), which completes
   [self stubUnprovenStoredIdentity:@"user_1"];

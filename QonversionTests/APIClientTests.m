@@ -248,6 +248,11 @@ NSString *const kTestAPIKey = @"QNAPIClient_test_api_key";
   XCTAssertEqualObjects(error.localizedDescription, @"Identity is already bound");
 }
 
+- (void)testThatIdentityNon2xxWithBooleanCodeKeepsHTTPStatus {
+  NSData *body = [self jsonData:@{@"data": @{@"code": @YES}}];
+  XCTAssertEqual([self errorForStatus:429 endpoint:@"v2/identities" body:body].code, 429);
+}
+
 - (void)testThatIdentityNon2xxWithBackendErrorCodeKeepsMappedError {
   NSData *body = [self jsonData:@{@"data": @{@"code": @10003, @"message": @"Invalid access token"}}];
   NSError *error = [self errorForStatus:422 endpoint:@"v2/identities" body:body];

@@ -316,6 +316,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   BOOL shouldStart = NO;
   BOOL shouldLaunchFirst = NO;
   NSArray<QONUserInfoCompletionHandler> *supersededCompletions;
+  NSUInteger supersededLogoutCounter = 0;
   @synchronized (self) {
     self.unhandledLogoutAvailable = NO;
     // A simultaneous call may have started the same repair since the check above.
@@ -331,6 +332,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     NSString *repairIdentityId = self.activeRepairIdentityId;
     if (repairIdentityId && ![repairIdentityId isEqualToString:identityId]) {
       supersededCompletions = self.pendingIdentityBlocks[repairIdentityId];
+      supersededLogoutCounter = self.logoutCounter;
       self.pendingIdentityBlocks[repairIdentityId] = nil;
       self.activeRepairIdentityId = nil;
       self.isRepairInFlight = NO;
@@ -358,9 +360,10 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     }
   }
 
-  NSError *supersededError = [self identifySupersededError];
-  for (QONUserInfoCompletionHandler supersededCompletion in supersededCompletions) {
-    run_block_on_main(supersededCompletion, nil, supersededError);
+  if (supersededCompletions) {
+    // Rechecked per callback, so a callback that logs out turns the rest into the
+    // interruption error.
+    [self deliverIdentityCompletions:supersededCompletions user:nil error:[self identifySupersededError] logoutCounter:supersededLogoutCounter repairToken:0];
   }
   if (!shouldStart) {
     return;

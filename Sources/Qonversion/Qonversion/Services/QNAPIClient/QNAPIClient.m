@@ -651,8 +651,10 @@ NSUInteger const kUnableToParseEmptyDataDefaultCode = 3840;
     id success = body[@"success"];
     id code = data[@"code"];
     id message = data[@"message"];
+    // A JSON boolean is an NSNumber too, but not a backend error code.
+    BOOL isNumericCode = [code isKindOfClass:[NSNumber class]] && CFGetTypeID((__bridge CFTypeRef)code) != CFBooleanGetTypeID();
     if ((!success || ([success isKindOfClass:[NSNumber class]] && ![success boolValue]))
-        && [code isKindOfClass:[NSNumber class]]
+        && isNumericCode
         && (!message || [message isKindOfClass:[NSString class]])) {
       return body;
     }
