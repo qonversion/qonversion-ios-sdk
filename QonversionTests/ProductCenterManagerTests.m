@@ -1363,6 +1363,77 @@
   [self assertFailedIdentifyDelivers:NO];
 }
 
+- (void)assertLateOrdinaryReplyLeavesSameIdRepair:(BOOL)isLateReplySuccess {
+  // Given: a stored identity that changes when identify succeeds, on the install uid
+  _manager.launchingFinished = YES;
+  OCMStub([_mockUserInfoService obtainUserID]).andReturn(@"QON_install");
+  OCMStub([_mockUserInfoService obtainOriginalUserID]).andReturn(@"QON_install");
+  __block NSString *storedIdentityId = nil;
+  OCMStub([_mockUserInfoService storeCustomIdentityUserID:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSString *value = nil;
+    [invocation getArgument:&value atIndex:2];
+    storedIdentityId = value;
+  });
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andDo(^(NSInvocation *invocation) {
+    NSString *value = storedIdentityId;
+    [invocation setReturnValue:&value];
+  });
+  NSMutableArray *replies = [self captureIdentityReplies:@"user_1"];
+
+  // Two ordinary identify(user_1) calls before either replies
+  __block NSUInteger ordinaryCalls = 0;
+  for (NSUInteger index = 0; index < 2; index++) {
+    [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+      ordinaryCalls += 1;
+    }];
+  }
+  XCTAssertEqual(replies.count, 2);
+
+  // The first succeeds on the install uid and stores user_1 (both ordinary callbacks done)
+  void (^firstReply)(NSString *, NSError *) = replies[0];
+  firstReply(@"QON_install", nil);
+  XCTAssertEqualObjects(storedIdentityId, @"user_1");
+  XCTAssertEqual(ordinaryCalls, 2);
+
+  // A later identify(user_1) is a binding repair
+  __block NSUInteger repairCalls = 0;
+  __block NSError *repairError;
+  [_manager identify:@"user_1" completion:^(QONUser * _Nullable user, NSError * _Nullable error) {
+    repairCalls += 1;
+    repairError = error;
+  }];
+  XCTAssertEqual(replies.count, 3);
+
+  // When: the second, older ordinary request replies late
+  void (^lateReply)(NSString *, NSError *) = replies[1];
+  if (isLateReplySuccess) {
+    lateReply(@"QON_install", nil);
+  } else {
+    lateReply(nil, [NSError errorWithDomain:@"QonversionTests" code:500 userInfo:nil]);
+  }
+
+  // Then: it does not take the repair's callback, and the repair is still running
+  XCTAssertEqual(repairCalls, 0);
+  XCTAssertFalse([_manager isUserStable]);
+
+  // When: the repair's own reply arrives
+  void (^repairReply)(NSString *, NSError *) = replies[2];
+  repairReply(@"QON_install", nil);
+
+  // Then: the repair's callback gets that result exactly once
+  XCTAssertEqual(repairCalls, 1);
+  XCTAssertNil(repairError);
+  XCTAssertEqual(ordinaryCalls, 2);
+}
+
+- (void)testRepair_lateOlderOrdinaryErrorDoesNotTakeRepairCallback {
+  [self assertLateOrdinaryReplyLeavesSameIdRepair:NO];
+}
+
+- (void)testRepair_lateOlderOrdinarySuccessDoesNotTakeRepairCallback {
+  [self assertLateOrdinaryReplyLeavesSameIdRepair:YES];
+}
+
 - (void)testIdentifyFailure_staleReplyDoesNotFailNewerQueuedEntitlements {
   // Given: identify(user_1) is in flight; after a logout, identify(user_2) runs and an
   // entitlements check queues behind it
