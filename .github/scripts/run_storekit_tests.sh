@@ -19,7 +19,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-EXPECTED_TEST_COUNT=7
+EXPECTED_TEST_COUNT=9
 SOURCE=Tests/QonversionUnitTests/StoreKitSessionTests.swift
 RESULT_BUNDLE="${STOREKIT_RESULT_BUNDLE:-build/StoreKitTests.xcresult}"
 

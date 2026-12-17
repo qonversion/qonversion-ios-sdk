@@ -540,6 +540,85 @@ final class StoreKitSessionTests: XCTestCase {
         let unfinished: [Qonversion.Transaction] = await facade.unfinishedTransactions()
         XCTAssertFalse(unfinished.contains { $0.id == outOfBandId })
     }
+    func testAskToBuyGrantsAccessOnlyAfterApproval() async throws {
+        try requireStoreKit()
+        world.stubEmptyRemoteEntitlements()
+        world.purchasesManager.startObservingTransactions()
+        let deferred = world.purchasesManager.deferredPurchases()
+        let lifetime = try await loadProduct(QonversionIds.lifetime)
+        session.askToBuyEnabled = true
+        defer { session.askToBuyEnabled = false }
+
+        do {
+            _ = try await world.purchasesManager.purchase(lifetime, options: nil)
+            XCTFail("Ask to Buy must remain pending until the parent approves it.")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .purchasePending)
+        }
+
+        let pending = try XCTUnwrap(session.allTransactions().first {
+            $0.productIdentifier == StoreIds.lifetime && $0.pendingAskToBuyConfirmation
+        })
+        let beforeApproval = try await world.entitlementsManager.entitlements()
+        XCTAssertNil(beforeApproval[QonversionIds.forever])
+        let storeBeforeApproval = await world.storeKitFacade.currentEntitlements()
+        XCTAssertFalse(storeBeforeApproval.contains { $0.productId == StoreIds.lifetime })
+        XCTAssertTrue(world.network.recordedRequests("POST", "/v4/users/*/purchases").isEmpty)
+
+        // The backend grants access only when it receives the approved purchase report.
+        let network = world.network
+        network.stub("POST", "/v4/users/*/purchases", body: #"{"object":"purchase"}"#) { _ in
+            network.stub("GET", "/v4/users/*/entitlements", body: #"{"object":"list","data":[{"id":"forever","is_active":true}]}"#)
+        }
+        try session.approveAskToBuyTransaction(identifier: pending.identifier)
+        let event = await firstEvent(from: deferred)
+        let approved = try XCTUnwrap(event, "The approval must reach the deferred purchase stream.")
+        XCTAssertEqual(approved.transaction.productId, StoreIds.lifetime)
+        XCTAssertEqual(approved.entitlements[QonversionIds.forever]?.active, true)
+        let id = try XCTUnwrap(approved.transaction.id)
+        let signed = try XCTUnwrap(approved.transaction.jws.flatMap(Self.jwsPayload))
+        XCTAssertEqual(signed["transactionId"] as? String, id)
+        let afterApproval = try await world.entitlementsManager.entitlements()
+        XCTAssertEqual(afterApproval[QonversionIds.forever]?.active, true)
+        let reports = network.recordedRequests("POST", "/v4/users/*/purchases")
+        XCTAssertEqual(reports.compactMap(Self.reportedTransactionId), [id])
+        XCTAssertEqual(reports.count, 1)
+    }
+
+    func testRefundWithdrawsTheLocalGrantWhileBackendIsUnreachable() async throws {
+        try requireStoreKit()
+        world.stubEmptyRemoteEntitlements()
+        world.purchasesManager.startObservingTransactions()
+        try await world.warmCatalog()
+        // The separate subscription must survive the lifetime product's refund.
+        let monthly = try await loadProduct(QonversionIds.monthly)
+        _ = try await world.purchasesManager.purchase(monthly, options: nil)
+
+        world.network.stub("GET", "/v4/users/*/entitlements", transportError: URLError(.notConnectedToInternet))
+        let lifetime = try await loadProduct(QonversionIds.lifetime)
+        let purchase = try await world.purchasesManager.purchase(lifetime, options: nil)
+        XCTAssertEqual(purchase.entitlementsSource, .localCalculation)
+        XCTAssertEqual(purchase.entitlements[QonversionIds.forever]?.active, true)
+        XCTAssertEqual(purchase.entitlements[QonversionIds.premium]?.active, true)
+        let id = try XCTUnwrap(purchase.transaction.id)
+        let storeId = try XCTUnwrap(UInt(id))
+
+        let updates = world.purchasesManager.entitlementsUpdates()
+        try session.refundTransaction(identifier: storeId)
+        let event = await firstEvent(from: updates)
+        let refreshed = try XCTUnwrap(event, "The refund must publish recalculated entitlements.")
+        XCTAssertNil(refreshed[QonversionIds.forever])
+        XCTAssertEqual(refreshed[QonversionIds.premium]?.active, true)
+        let revoked = await world.storeKitFacade.revokedTransactions()
+        XCTAssertTrue(revoked.contains { $0.id == id && $0.revocationDate != nil })
+        let offline = try await world.entitlementsManager.resolvedEntitlements()
+        XCTAssertEqual(offline.source, .localCalculation)
+        XCTAssertNil(offline.entitlements[QonversionIds.forever])
+        XCTAssertEqual(offline.entitlements[QonversionIds.premium]?.active, true)
+        let reports = world.network.recordedRequests("POST", "/v4/users/*/purchases")
+        XCTAssertEqual(reports.compactMap(Self.reportedTransactionId).filter { $0 == id }.count, 1)
+    }
+
 }
 
 // MARK: - Environment probe
@@ -689,6 +768,23 @@ private extension StoreKitSessionTests {
         let decoded: Any? = try? JSONSerialization.jsonObject(with: data)
 
         return decoded as? [String: Any]
+    }
+
+    /// Wait for delivery, with a deadline so a missing StoreKit update fails the test.
+    func firstEvent<Element: Sendable>(from stream: AsyncStream<Element>) async -> Element? {
+        await withTaskGroup(of: Element?.self) { group in
+            group.addTask {
+                var iterator = stream.makeAsyncIterator()
+                return await iterator.next()
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                return nil
+            }
+            let event = await group.next()
+            group.cancelAll()
+            return event ?? nil
+        }
     }
 
     /// Polls until the condition holds; a timeout is reported as a failure at

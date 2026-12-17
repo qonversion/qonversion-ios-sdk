@@ -41,11 +41,11 @@ def results(cases):
 
 class DeclaredTests(unittest.TestCase):
 
-    def test_the_real_source_declares_seven_tests(self):
+    def test_the_real_source_declares_nine_tests(self):
         with open(SOURCE, encoding="utf-8") as handle:
             names = storekit_lane.declared_tests(handle.read())
-        self.assertEqual(len(names), 7, names)
-        self.assertEqual(len(set(names)), 7)
+        self.assertEqual(len(names), 9, names)
+        self.assertEqual(len(set(names)), 9)
 
 
 class CheckResults(unittest.TestCase):
