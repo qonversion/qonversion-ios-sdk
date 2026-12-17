@@ -316,7 +316,13 @@ private extension EntitlementsManager {
         let products = productsDataSource.cachedProducts()
         let access = transactionAccess.snapshot()
         let userId = userIdProvider.getUserId()
-        let allowed = transactions.filter { access.allows($0, userId: userId) }
+        var allowed: [Qonversion.Transaction] = []
+        var allExcluded = !transactions.isEmpty
+        for transaction in transactions {
+            let decision = access.decision(for: transaction, userId: userId)
+            if decision == .allowed { allowed.append(transaction) }
+            if decision != .excluded { allExcluded = false }
+        }
         // The calculator returns the winning transaction ID per permission.
         // Keep its subscription chain so a later transfer of the original
         // purchase also governs cached renewals, even without StoreKit data.
@@ -378,7 +384,7 @@ private extension EntitlementsManager {
             return localFallbackEntitlements(for: transactions, context: context, generation: generation, retryOnAccessChange: false)
         }
 
-        return (servable(merged), !transactions.isEmpty && excluded.count == transactions.count)
+        return (servable(merged), allExcluded)
     }
 
     /// Keep the dictionary readable as [String: Entitlement] by migration code.
@@ -529,19 +535,31 @@ struct TransactionAccess {
             return denials.contains(id) || owners[id].map { $0 != userId } == true
         }
 
+        fileprivate enum Decision { case allowed, excluded, unresolved }
+
         func allows(_ transaction: Qonversion.Transaction, userId: String) -> Bool {
-            allows(id: transaction.id, originalId: transaction.originalId, userId: userId)
+            decision(for: transaction, userId: userId) == .allowed
         }
 
-        private func allows(id: String?, originalId: String?, userId: String) -> Bool {
-            if excludes(id, userId: userId) { return false }
-            if let id, owners[id] != nil, !queued.contains(id) { return true }
+        fileprivate func decision(for transaction: Qonversion.Transaction, userId: String) -> Decision {
+            decision(id: transaction.id, originalId: transaction.originalId, userId: userId)
+        }
+
+        private func decision(id: String?, originalId: String?, userId: String) -> Decision {
+            if let id, denials.contains(id) { return .excluded }
+            let pending = id.map(queued.contains) ?? false
+            if let id, let owner = owners[id] {
+                if !pending { return owner == userId ? .allowed : .excluded }
+                // A reservation routes replay but cannot settle access.
+                if owner != userId { return .unresolved }
+            }
             if let originalId, !queued.contains(originalId), let owner = owners[originalId] {
-                return owner == userId && !denials.contains(originalId)
+                if owner == userId && !denials.contains(originalId) { return .allowed }
+                return pending ? .unresolved : .excluded
             }
             // An unassigned StoreKit purchase is not evidence that the SDK
             // account selected after a switch owns it.
-            return !userChanged
+            return userChanged ? .unresolved : .allowed
         }
 
         fileprivate func allows(_ grant: Qonversion.Entitlement, localSources: [String: LocalGrantSource]?, userId: String) -> Bool {
@@ -550,7 +568,7 @@ struct TransactionAccess {
             // StoreKit. Only independent sources can be reused in that case.
             guard let localSources else { return false }
             if let source = localSources[grant.id] {
-                return allows(id: source.id, originalId: source.originalId, userId: userId)
+                return decision(id: source.id, originalId: source.originalId, userId: userId) == .allowed
             }
             let ids = grant.transactions.compactMap(\.transactionId)
             return ids.isEmpty || ids.contains { !excludes($0, userId: userId) }

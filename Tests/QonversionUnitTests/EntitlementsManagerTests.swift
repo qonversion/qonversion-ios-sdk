@@ -146,6 +146,65 @@ final class EntitlementsManagerTests: XCTestCase {
         XCTAssertEqual(excluded.source, .localCalculation)
     }
 
+    func testOfflineRenewalInheritsKnownExclusionUnlessItHasItsOwnOwner() async throws {
+        setupLocalCalculationContext()
+        service.error = QonversionError(type: .internal)
+        let access = TransactionAccess(localStorage: storage)
+        access.confirm("original", ownerId: "other")
+        facade.currentEntitlementsResult = [
+            Qonversion.Transaction(id: "renewal", originalId: "original", productId: "com.app.pro", purchaseDate: Date())
+        ]
+
+        let excluded = try await manager.resolvedEntitlements()
+        XCTAssertTrue(excluded.entitlements.isEmpty)
+        XCTAssertEqual(excluded.source, .localCalculation)
+
+        access.confirm("renewal", ownerId: uid)
+        let owned = try await manager.resolvedEntitlements()
+        XCTAssertEqual(owned.entitlements["premium"]?.active, true)
+    }
+
+    func testOfflineForeignRenewalDoesNotResolveUnknownOrQueuedTransactions() async {
+        service.error = QonversionError(type: .internal)
+        let access = TransactionAccess(localStorage: storage)
+        access.userDidChange()
+        access.confirm("original", ownerId: "other")
+        let foreign = Qonversion.Transaction(id: "renewal", originalId: "original", productId: "store.foreign", purchaseDate: Date())
+        let unresolved = Qonversion.Transaction(id: "pending", productId: "store.pending", purchaseDate: Date())
+        facade.currentEntitlementsResult = [foreign, unresolved]
+        await assertNothingServed(.internal)
+        access.bindIfUnknown("pending", to: uid)
+        await assertNothingServed(.internal)
+
+        access.bindIfUnknown("renewal", to: uid)
+        facade.currentEntitlementsResult = [foreign]
+        await assertNothingServed(.internal)
+
+        // A replay reservation for another UID is not an ownership verdict.
+        access.bindIfUnknown("reserved", to: "other")
+        facade.currentEntitlementsResult = [
+            Qonversion.Transaction(id: "reserved", productId: "store.pending", purchaseDate: Date())
+        ]
+        await assertNothingServed(.internal)
+    }
+
+    func testOfflineForeignRenewalPreservesIndependentCachedAccess() async throws {
+        setupLocalCalculationContext()
+        service.entitlementsResult = [webEntitlement(id: "premium"), serverEntitlement(id: "independent")]
+        _ = try await manager.entitlements()
+        manager.invalidateFreshBackendCache()
+        service.error = QonversionError(type: .internal)
+        TransactionAccess(localStorage: storage).confirm("original", ownerId: "other")
+        facade.currentEntitlementsResult = [
+            Qonversion.Transaction(id: "renewal", originalId: "original", productId: "com.app.pro", purchaseDate: Date())
+        ]
+
+        let served = try await manager.resolvedEntitlements()
+        XCTAssertEqual(served.source, .localCalculation)
+        XCTAssertEqual(served.entitlements["premium"]?.source, .stripe)
+        XCTAssertEqual(served.entitlements["independent"]?.active, true)
+    }
+
     func testEvictedRejectionCannotResurrectAnOfflineGrant() async throws {
         setupLocalCalculationContext()
         let access = TransactionAccess(localStorage: storage)
