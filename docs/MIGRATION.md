@@ -357,3 +357,16 @@ preserves those archives. Their requests use the 6.x purchase API and are
 not replayed against v4. The SDK reports unfinished StoreKit transactions
 at launch. In Analytics mode, the host may already have finished a purchase;
 its archived report remains available for reconciliation.
+
+## Maintainer workflow for a 7.x alpha
+
+Preview the version of both Swift modules from the package root:
+
+```sh
+ruby fastlane/prepare_alpha.rb 7.0.0-alpha.1
+```
+
+On the release branch based on `major/base`, apply the same change with
+`fastlane bump version:7.0.0-alpha.1` and review the diff of the two
+`SDKVersion.swift` files. The lane only prepares those local files. Publishing
+an SPM version is a separate release decision after the alpha acceptance checks.
