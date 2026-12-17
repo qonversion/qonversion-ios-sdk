@@ -102,6 +102,37 @@
           "referenceName" : "Yearly no trial",
           "subscriptionGroupID" : "20000001",
           "type" : "RecurringSubscription"
+        },
+        {
+          "adHocOffers" : [
+
+          ],
+          "codeOffers" : [
+
+          ],
+          "displayPrice" : "19.99",
+          "familyShareable" : false,
+          "groupNumber" : 3,
+          "internalID" : "30000003",
+          "introductoryOffer" : {
+            "displayPrice" : "2.99",
+            "internalID" : "40000002",
+            "numberOfPeriods" : 3,
+            "paymentMode" : "payAsYouGo",
+            "subscriptionPeriod" : "P1M"
+          },
+          "localizations" : [
+            {
+              "description" : "Monthly subscription discounted for three months",
+              "displayName" : "Monthly introductory subscription",
+              "locale" : "en_US"
+            }
+          ],
+          "productID" : "test.monthly.paid-intro",
+          "recurringSubscriptionPeriod" : "P1M",
+          "referenceName" : "Monthly with paid intro",
+          "subscriptionGroupID" : "20000001",
+          "type" : "RecurringSubscription"
         }
       ]
     }

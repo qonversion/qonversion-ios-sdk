@@ -44,15 +44,17 @@ import StoreKitTest
 
 private enum StoreIds {
     static let monthly: String = "test.monthly"
+    static let paidIntro: String = "test.monthly.paid-intro"
     static let yearly: String = "test.yearly"
     static let consumable: String = "test.consumable"
     static let lifetime: String = "test.lifetime"
 
-    static let all: Set<String> = [monthly, yearly, consumable, lifetime]
+    static let all: Set<String> = [monthly, paidIntro, yearly, consumable, lifetime]
 }
 
 private enum QonversionIds {
     static let monthly: String = "monthly"
+    static let paidIntro: String = "monthly-paid-intro"
     static let yearly: String = "yearly"
     static let consumable: String = "consumable"
     static let lifetime: String = "lifetime"
@@ -123,6 +125,7 @@ private final class StoreWorld {
         let productsBody: String = """
         {"object": "list", "data": [
             {"id": "\(QonversionIds.monthly)", "apple_product_id": "\(StoreIds.monthly)"},
+            {"id": "\(QonversionIds.paidIntro)", "apple_product_id": "\(StoreIds.paidIntro)"},
             {"id": "\(QonversionIds.yearly)", "apple_product_id": "\(StoreIds.yearly)"},
             {"id": "\(QonversionIds.consumable)", "apple_product_id": "\(StoreIds.consumable)"},
             {"id": "\(QonversionIds.lifetime)", "apple_product_id": "\(StoreIds.lifetime)"}
@@ -220,7 +223,7 @@ final class StoreKitSessionTests: XCTestCase {
 
         let products: [Qonversion.Product] = try await world.productsManager.products()
 
-        XCTAssertEqual(products.count, 4)
+        XCTAssertEqual(products.count, 5)
         XCTAssertEqual(world.network.recordedRequests("GET", "/v4/products").count, 1)
 
         let monthly: Qonversion.Product = try XCTUnwrap(products.first { $0.qonversionId == QonversionIds.monthly })
@@ -237,6 +240,8 @@ final class StoreKitSessionTests: XCTestCase {
         XCTAssertEqual(monthlySubscription.subscriptionPeriod.value, 1)
         let intro: Qonversion.Product.SubscriptionOffer = try XCTUnwrap(monthlySubscription.introductoryOffer, "the configured free trial must survive the enrichment")
         XCTAssertEqual(intro.type, .introductory)
+        XCTAssertEqual(intro.price, 0)
+        XCTAssertEqual(intro.periodCount, 1)
         XCTAssertEqual(intro.paymentMode, .freeTrial)
         XCTAssertEqual(intro.period.unit, .week)
         XCTAssertEqual(intro.period.value, 1)
@@ -257,6 +262,35 @@ final class StoreKitSessionTests: XCTestCase {
     }
 
     // MARK: - b. purchase end to end
+
+    func testPayAsYouGoPurchaseReportsThePriceOfOneDiscountedPeriod() async throws {
+        try requireStoreKit()
+        world.purchasesManager.startObservingTransactions()
+        let product = try await loadProduct(QonversionIds.paidIntro)
+        let intro = try XCTUnwrap(product.subscription?.introductoryOffer)
+        let discountedPrice = try XCTUnwrap(Decimal(string: "2.99"))
+        XCTAssertEqual(product.price, Decimal(string: "19.99"))
+        XCTAssertEqual(intro.type, .introductory)
+        XCTAssertEqual(intro.price, discountedPrice)
+        XCTAssertEqual(intro.paymentMode, .payAsYouGo)
+        XCTAssertEqual(intro.period.unit, .month)
+        XCTAssertEqual(intro.period.value, 1)
+        XCTAssertEqual(intro.periodCount, 3)
+
+        let purchase = try await world.purchasesManager.purchase(product, options: nil)
+        XCTAssertEqual(purchase.transaction.price, discountedPrice)
+        let id = try XCTUnwrap(purchase.transaction.id)
+        let requests = world.network.recordedRequests("POST", "/v4/users/*/purchases")
+        let report = try XCTUnwrap(Self.report(for: id, in: requests))
+        let data = try XCTUnwrap(report.httpBody)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(body["price"] as? String, "2.99")
+        XCTAssertEqual(body["currency"] as? String, "USD")
+        let storeData = try XCTUnwrap(body["store_data"] as? [String: Any])
+        let jws = try XCTUnwrap(storeData["receipt"] as? String)
+        XCTAssertEqual(jws, purchase.transaction.jws)
+        XCTAssertEqual(Self.jwsPayload(jws)?["transactionId"] as? String, id)
+    }
 
     func testPurchaseReportsTheSignedJwsAndFinishesTheTransaction() async throws {
         try requireStoreKit()
@@ -292,6 +326,9 @@ final class StoreKitSessionTests: XCTestCase {
         XCTAssertEqual(report.value(forHTTPHeaderField: "Trigger"), "Purchase")
         let body: [String: Any] = try XCTUnwrap(report.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
         let storeData: [String: Any] = try XCTUnwrap(body["store_data"] as? [String: Any])
+        XCTAssertEqual(transaction.price, 0, "the free trial must be applied to this transaction")
+        XCTAssertEqual(body["price"] as? String, "0")
+        XCTAssertEqual(body["currency"] as? String, "USD")
         XCTAssertEqual(storeData["receipt"] as? String, jws, "the signed transaction must travel in the receipt slot")
         XCTAssertEqual(storeData["transaction_id"] as? String, transactionId)
         XCTAssertEqual(storeData["product_id"] as? String, StoreIds.monthly)
