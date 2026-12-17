@@ -149,6 +149,49 @@ final class RequestsStorageTests: XCTestCase {
         XCTAssertEqual(storage.fetchRequests(), [purchase])
     }
 
+    private func payment(attempt: Int = 1, cold: Bool = false, proof: String = "proof") -> StoredRequest {
+        StoredRequest(url: "https://api/v4/users/buyer/purchases", method: "POST", body: Data(proof.utf8),
+                      dedupKey: "createPurchase-buyer-tx", trigger: "Purchase", attempt: attempt,
+                      transactionId: "tx", requiresUserCreation: cold)
+    }
+
+    func testAcknowledgementRemovesPaymentUpgradedToRequireUserCreationDuringReplay() {
+        let defaults = TestDefaults.makeIsolated()
+        let storage = makeStorage(defaults)
+        let sent = payment()
+        storage.append(sent)
+        storage.append(payment(cold: true, proof: "duplicate"))
+        XCTAssertEqual(storage.fetchRequests(), [payment(cold: true)])
+
+        storage.remove(sent)
+        XCTAssertTrue(makeStorage(defaults).fetchRequests().isEmpty)
+    }
+
+    func testReplayFailureUpdatesAttemptWithoutUndoingConcurrentUserCreationPrerequisite() {
+        let defaults = TestDefaults.makeIsolated()
+        let storage = makeStorage(defaults)
+        let sent = payment()
+        storage.append(sent)
+        storage.append(payment(cold: true, proof: "duplicate"))
+        storage.replace(sent, with: payment(attempt: 2), ifGenerationIs: storage.cleanGeneration)
+
+        XCTAssertEqual(makeStorage(defaults).fetchRequests(), [payment(attempt: 2, cold: true)])
+    }
+
+    func testStaleReplayDoesNotRemoveOrReplaceAnotherPayloadOrAttemptWithTheSameIdentity() {
+        for newer in [payment(cold: true, proof: "new"), payment(attempt: 2, cold: true)] {
+            let storage = makeStorage(TestDefaults.makeIsolated())
+            let sent = payment()
+            storage.append(sent)
+            storage.remove(sent)
+            storage.append(newer)
+
+            storage.replace(sent, with: payment(attempt: 3), ifGenerationIs: storage.cleanGeneration)
+            storage.remove(sent)
+            XCTAssertEqual(storage.fetchRequests(), [newer])
+        }
+    }
+
     func testRequeuedPaymentKeepsOriginalProofAndAddsUserCreationPrerequisite() {
         let defaults = TestDefaults.makeIsolated()
         let storage = makeStorage(defaults)

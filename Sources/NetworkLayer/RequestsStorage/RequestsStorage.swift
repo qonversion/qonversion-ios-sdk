@@ -101,9 +101,9 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
         guard request.isPurchaseReport || _cleanGeneration == generation else { return }
 
         var requests: [StoredRequest] = fetchStoredRequests()
-        guard let index = requests.firstIndex(of: request) else { return }
+        guard let index = requests.firstIndex(where: { $0.matchesReplay(request) }) else { return }
 
-        requests[index] = replacement
+        requests[index] = replacement.addingPrerequisites(from: requests[index]) ?? replacement
         persist(requests)
     }
 
@@ -112,7 +112,7 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
         defer { lock.unlock() }
 
         var requests: [StoredRequest] = fetchStoredRequests()
-        guard let index = requests.firstIndex(of: request) else { return }
+        guard let index = requests.firstIndex(where: { $0.matchesReplay(request) }) else { return }
 
         requests.remove(at: index)
         persist(requests)
@@ -154,6 +154,13 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
 }
 
 extension StoredRequest {
+    /// Only a new user-creation prerequisite can change the stored copy
+    /// while this send is in flight. Never match a different payload, UID,
+    /// trigger or a later attempt, even under the same transaction key.
+    fileprivate func matchesReplay(_ sent: StoredRequest) -> Bool {
+        self == sent || (sent.isPurchaseReport && sent.addingPrerequisites(from: self) == self)
+    }
+
     /// A duplicate may establish a missing user dependency, but cannot
     /// replace the original proof, attribution or delivery attempt.
     func addingPrerequisites(from duplicate: StoredRequest) -> StoredRequest? {
