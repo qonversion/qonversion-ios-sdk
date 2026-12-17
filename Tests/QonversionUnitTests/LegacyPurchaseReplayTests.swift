@@ -136,9 +136,9 @@ private func verifiedPurchase(_ id: String) -> Qonversion.Transaction {
 private final class ParkedHistory: StoreKitWrapperInterface, @unchecked Sendable {
     let history = CacheTestGate()
 
-    func fetchAll() async -> [Qonversion.Transaction] {
+    func fetchAll() async -> StoreTransactionBatch {
         await history.wait()
-        return ["shared", "new", "new"].map(verifiedPurchase)
+        return StoreTransactionBatch(verified: ["shared", "new", "new"].map(verifiedPurchase), hadUnverifiedTransactions: false)
     }
 
     func fetchUnfinished() async -> [Qonversion.Transaction] { [verifiedPurchase("shared")] }

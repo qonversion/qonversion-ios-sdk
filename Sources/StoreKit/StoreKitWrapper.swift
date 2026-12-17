@@ -47,12 +47,12 @@ final class StoreKitWrapper: StoreKitWrapperInterface, @unchecked Sendable {
     }
 
     func currentEntitlements() async -> [Qonversion.Transaction] {
-        return await fetchTransactions(for: StoreKit.Transaction.currentEntitlements)
+        return await fetchTransactions(for: StoreKit.Transaction.currentEntitlements).verified
     }
 
     func restore() async throws -> [Qonversion.Transaction] {
         return try await Self.restoreTransactions(
-            localTransactions: { await self.fetchTransactions(for: StoreKit.Transaction.all) },
+            localTransactions: { await self.fetchTransactions(for: StoreKit.Transaction.all).verified },
             sync: { try await AppStore.sync() }
         )
     }
@@ -105,12 +105,12 @@ final class StoreKitWrapper: StoreKitWrapperInterface, @unchecked Sendable {
         return purchaseOptions
     }
 
-    func fetchAll() async -> [Qonversion.Transaction] {
+    func fetchAll() async -> StoreTransactionBatch {
         return await fetchTransactions(for: StoreKit.Transaction.all)
     }
 
     func fetchUnfinished() async -> [Qonversion.Transaction] {
-        return await fetchTransactions(for: StoreKit.Transaction.unfinished)
+        return await fetchTransactions(for: StoreKit.Transaction.unfinished).verified
     }
 
     func finish(_ transaction: Qonversion.Transaction) async {
@@ -248,17 +248,19 @@ final class StoreKitWrapper: StoreKitWrapperInterface, @unchecked Sendable {
     }
     #endif
 
-    private func fetchTransactions(for type: StoreKit.Transaction.Transactions) async -> [Qonversion.Transaction] {
-        var transasctions: [Qonversion.Transaction] = []
+    private func fetchTransactions(for type: StoreKit.Transaction.Transactions) async -> StoreTransactionBatch {
+        var transactions: [Qonversion.Transaction] = []
+        var hadUnverifiedTransactions = false
         for await transaction in type {
             switch transaction {
             case .verified(let verifiedTransaction):
-                transasctions.append(mapper.map(verifiedTransaction, jws: transaction.jwsRepresentation))
+                transactions.append(mapper.map(verifiedTransaction, jws: transaction.jwsRepresentation))
             case .unverified(_, let error):
+                hadUnverifiedTransactions = true
                 unverifiedReporter?.reportUnverifiedTransaction(error, source: "a store transactions query")
             }
         }
 
-        return transasctions
+        return StoreTransactionBatch(verified: transactions, hadUnverifiedTransactions: hadUnverifiedTransactions)
     }
 }

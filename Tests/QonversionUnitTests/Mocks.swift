@@ -435,6 +435,7 @@ final class MockStoreKitFacade: StoreKitFacadeInterface {
     var currentEntitlementsResult: [Qonversion.Transaction] = []
     var restoreResult: [Qonversion.Transaction] = []
     var restoreError: Error?
+    var historyHadUnverifiedTransactions = false
     var historicalDataResult: [Qonversion.Transaction] = []
     var historicalDataError: Error?
     var unverifiedTransactionsCount: Int = 0
@@ -560,13 +561,13 @@ final class MockStoreKitFacade: StoreKitFacadeInterface {
         return restoreResult
     }
 
-    func historicalData() async throws -> [Qonversion.Transaction] {
+    func historicalData() async throws -> StoreTransactionBatch {
         facadeStateLock.lock()
         _historicalDataCallsCount += 1
         facadeStateLock.unlock()
         await onHistoricalData?()
         if let historicalDataError { throw historicalDataError }
-        return historicalDataResult
+        return StoreTransactionBatch(verified: historicalDataResult, hadUnverifiedTransactions: historyHadUnverifiedTransactions)
     }
 
     func unfinishedTransactions() async -> [Qonversion.Transaction] {
@@ -615,6 +616,7 @@ final class MockStoreKit2Wrapper: StoreKitWrapperInterface {
     var currentEntitlementsResult: [Qonversion.Transaction] = []
     var restoreResult: [Qonversion.Transaction] = []
     var restoreError: Error?
+    var fetchAllHadUnverifiedTransactions = false
     var fetchAllResult: [Qonversion.Transaction] = []
     var fetchUnfinishedResult: [Qonversion.Transaction] = []
 
@@ -685,7 +687,9 @@ final class MockStoreKit2Wrapper: StoreKitWrapperInterface {
         return restoreResult
     }
 
-    func fetchAll() async -> [Qonversion.Transaction] { fetchAllResult }
+    func fetchAll() async -> StoreTransactionBatch {
+        StoreTransactionBatch(verified: fetchAllResult, hadUnverifiedTransactions: fetchAllHadUnverifiedTransactions)
+    }
 
     func fetchUnfinished() async -> [Qonversion.Transaction] { fetchUnfinishedResult }
 

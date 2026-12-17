@@ -3314,11 +3314,47 @@ final class PurchasesManagerTests: XCTestCase {
                       "the history must not be re-posted on the next launch")
     }
 
+    func testUnrelatedVerificationFailureDoesNotRepeatVerifiedHistory() async {
+        facade.historicalDataResult = [makeTransaction(id: "verified")]
+        // An unrelated Transaction.updates event while Transaction.all is suspended.
+        facade.onHistoricalData = { self.facade.unverifiedTransactionsCount += 1 }
+
+        let first = await manager.syncHistoricalData()
+        facade.onHistoricalData = nil
+        let second = await manager.syncHistoricalData()
+
+        XCTAssertTrue(first)
+        XCTAssertTrue(second)
+        XCTAssertEqual(facade.unverifiedTransactionsCount, 1)
+        XCTAssertEqual(facade.historicalDataCallsCount, 1)
+        XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["verified"])
+    }
+
+    func testPartialHistoryRetriesUntilStoreKitVerifiesTheMissingTransaction() async {
+        let first = makeTransaction(id: "first", productId: "first.product")
+        facade.historicalDataResult = [first]
+        facade.historyHadUnverifiedTransactions = true
+
+        let partial = await manager.syncHistoricalData()
+        XCTAssertFalse(partial)
+        XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["first"])
+
+        facade.historicalDataResult = [first, makeTransaction(id: "recovered", productId: "second.product")]
+        facade.historyHadUnverifiedTransactions = false
+        let complete = await manager.syncHistoricalData()
+        let repeated = await manager.syncHistoricalData()
+
+        XCTAssertTrue(complete)
+        XCTAssertTrue(repeated)
+        XCTAssertEqual(facade.historicalDataCallsCount, 2)
+        XCTAssertEqual(service.sentTransactions.filter { $0.transaction.id == "recovered" }.count, 1)
+    }
+
     func testSyncHistoricalDataIsIncompleteWhenTheStoreDroppedTransactionsAsUnverified() async {
         // A rolled clock rejects every transaction locally: the fetch comes
         // back empty, and an empty history is not a synced history.
         facade.historicalDataResult = []
-        facade.onHistoricalData = { self.facade.unverifiedTransactionsCount += 1 }
+        facade.historyHadUnverifiedTransactions = true
 
         let synced = await manager.syncHistoricalData()
 

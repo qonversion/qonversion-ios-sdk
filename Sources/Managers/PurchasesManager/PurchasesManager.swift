@@ -956,11 +956,10 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         let gateSession = reportsGate.currentSession
         let reportSession = await userManager.identitySnapshot
         let userId = reportSession.userId
-        let unverifiedBeforeFetch: Int = storeKitFacade.unverifiedTransactionsCount
 
         // Transaction.all, deliberately WITHOUT AppStore.sync(): a background
         // sync must never trigger the App Store sign-in prompt.
-        let history: [Qonversion.Transaction]
+        let history: StoreTransactionBatch
         do {
             history = try await storeKitFacade.historicalData()
         } catch {
@@ -972,13 +971,13 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
 
         // A revocation is not a purchase, and it must not take its product's
         // slot away from the transaction that paid for it.
-        let purchased: [Qonversion.Transaction] = history.filter { $0.revocationDate == nil }
+        let purchased: [Qonversion.Transaction] = history.verified.filter { $0.revocationDate == nil }
         let latest: [Qonversion.Transaction] = EntitlementsCalculator.latestTransactionsPerProduct(purchased)
 
         // The local verification drops transactions for honest, temporary
         // reasons too (a rolled clock, a certificate rotation), so a fetch that
         // lost some of them has not synced the history.
-        var hadFailures: Bool = storeKitFacade.unverifiedTransactionsCount > unverifiedBeforeFetch
+        var hadFailures: Bool = history.hadUnverifiedTransactions
         var reportedAny = false
         var resolvedOwnerUserId: String?
         for transaction in latest {

@@ -98,7 +98,7 @@ class StoreKitFacade: StoreKitFacadeInterface, UnverifiedTransactionReporter, @u
     }
 
     func revokedTransactions() async -> [Qonversion.Transaction] {
-        return await storeKitWrapper.fetchAll().filter { $0.revocationDate != nil }
+        return await storeKitWrapper.fetchAll().verified.filter { $0.revocationDate != nil }
     }
 
     func gracePeriodExpirations(for storeIds: [String]) async -> [String: Date] {
@@ -129,7 +129,7 @@ class StoreKitFacade: StoreKitFacadeInterface, UnverifiedTransactionReporter, @u
         return try await storeKitWrapper.restore()
     }
 
-    func historicalData() async throws -> [Qonversion.Transaction] {
+    func historicalData() async throws -> StoreTransactionBatch {
         return await storeKitWrapper.fetchAll()
     }
 

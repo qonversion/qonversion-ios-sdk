@@ -116,9 +116,11 @@ final class StoreKitFacadeTests: XCTestCase {
     func testHistoricalDataReturnsAllWrapperTransactions() async throws {
         wrapper.fetchAllResult = [makeTransaction(id: "1"), makeTransaction(id: "2"), makeTransaction(id: "3")]
 
+        wrapper.fetchAllHadUnverifiedTransactions = true
         let history = try await facade.historicalData()
 
-        XCTAssertEqual(history.map(\.id), ["1", "2", "3"])
+        XCTAssertTrue(history.hadUnverifiedTransactions)
+        XCTAssertEqual(history.verified.map(\.id), ["1", "2", "3"])
     }
 
     func testCurrentEntitlementsPassesWrapperTransactionsThrough() async {

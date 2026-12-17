@@ -433,7 +433,7 @@ struct LegacyPurchaseReportMigration {
         guard !apiKey.isEmpty, !userId.isEmpty else { return [] }
         var staged = Set(host.stringArray(forKey: stagedKey) ?? [])
         let candidates = Set(sources.flatMap { purchases(in: $0) }).filter { !staged.contains($0.transaction_id) }
-        guard !candidates.isEmpty, let history = try? await store.historicalData() else { return [] }
+        guard !candidates.isEmpty, let history = try? await store.historicalData().verified else { return [] }
 
         var added = Set<String>()
         let byId = Dictionary(grouping: candidates, by: \.transaction_id)
