@@ -244,21 +244,53 @@ final class LegacyMigrationHostDefaultsTests: XCTestCase {
         super.tearDown()
     }
 
-    func testRepeatedSDKLaunchesPreserveUnreconciledPurchaseArchives() throws {
+    func testRepeatedSDKLaunchesPreserveBothLegacyRequestQueuesInEachDefaultsSuite() throws {
         let suite = try XCTUnwrap(UserDefaults(suiteName: "qonversion.localstorage.main"))
-        let previous = suite.object(forKey: legacyQueueKey)
-        defer { suite.set(previous, forKey: legacyQueueKey) }
-        let queuedReport = URLRequest(url: try XCTUnwrap(URL(string: "https://example.com/v1/user/purchase")))
-        let suiteArchive = try NSKeyedArchiver.archivedData(withRootObject: ["123": queuedReport], requiringSecureCoding: false)
-        let hostArchive = try NSKeyedArchiver.archivedData(withRootObject: ["456": queuedReport], requiringSecureCoding: false)
-        suite.set(suiteArchive, forKey: legacyQueueKey)
-        hostDefaults.set(hostArchive, forKey: legacyQueueKey)
+        let suiteArchives = try legacyRequestArchives(transactionId: "123")
+        let hostArchives = try legacyRequestArchives(transactionId: "456")
+        let previous = suiteArchives.keys.map { ($0, suite.object(forKey: $0)) }
+        defer {
+            for (key, value) in previous { suite.set(value, forKey: key) }
+        }
+        for (key, archive) in suiteArchives { suite.set(archive, forKey: key) }
+        for (key, archive) in hostArchives { hostDefaults.set(archive, forKey: key) }
 
         for _ in 0..<2 {
-            _ = QonversionAssembly(apiKey: "test-key", userDefaults: hostDefaults, launchMode: .analytics)
-            XCTAssertEqual(suite.data(forKey: legacyQueueKey), suiteArchive)
-            XCTAssertEqual(hostDefaults.data(forKey: legacyQueueKey), hostArchive)
+            let assembly = QonversionAssembly(apiKey: "test-key", userDefaults: hostDefaults, launchMode: .analytics)
+            assembly.replayStoredRequests()
+            for (key, archive) in suiteArchives {
+                XCTAssertEqual(suite.data(forKey: key), archive, "6.x SDK suite: \(key)")
+            }
+            for (key, archive) in hostArchives {
+                XCTAssertEqual(hostDefaults.data(forKey: key), archive, "Host suite: \(key)")
+            }
         }
+    }
+
+    private func legacyRequestArchives(transactionId: String) throws -> [String: Data] {
+        let baseURL = try XCTUnwrap(URL(string: "https://example.invalid"))
+        func post(_ path: String, _ body: [String: Any]) throws -> NSURLRequest {
+            var request = URLRequest(url: baseURL.appendingPathComponent(path))
+            request.httpMethod = "POST"
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            return request as NSURLRequest
+        }
+
+        // QNAPIClient archived each collection, then QNUserDefaultsStorage archived the NSData.
+        func archive(_ requests: Any) throws -> Data {
+            let inner = try NSKeyedArchiver.archivedData(withRootObject: requests, requiringSecureCoding: false)
+            return try NSKeyedArchiver.archivedData(withRootObject: inner, requiringSecureCoding: false)
+        }
+
+        let purchase = try post("v1/user/purchase", [
+            "q_uid": "original-user", "client_uid": "original-user",
+            "purchase": ["product": "coins", "transaction_id": transactionId]
+        ])
+        let mixedRequests = [try post("v1/user/init", [:]), purchase, try post("attribution", [:])]
+        return [
+            legacyQueueKey: try archive([transactionId: purchase]),
+            "storedRequests": try archive(mixedRequests)
+        ]
     }
 
     func testTheEntitlementsMigrationReadsTheHostProvidedDefaultsFirst() throws {

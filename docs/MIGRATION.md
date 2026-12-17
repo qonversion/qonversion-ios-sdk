@@ -360,12 +360,15 @@ Apple's offer-code sheet can migrate using the offer-code API listed above.
 
 ## Offline purchase queue of the Objective-C SDK
 
-Version 6.x archived failed purchase reports in its own UserDefaults suite
-and mirrored them to the host's custom defaults when configured. Version 7
-preserves those archives. Their requests use the 6.x purchase API and are
-not replayed against v4. The SDK reports unfinished StoreKit transactions
-at launch. In Analytics mode, the host may already have finished a purchase;
-its archived report remains available for reconciliation.
+Version 6.18 stored purchase reports that received HTTP 5xx responses by
+transaction ID under `com.qonversion.keys.requests.stored.purchases`. After
+repeated connection failures, it stored purchase, init and attribution requests
+together under `storedRequests`. Version 7 preserves both archives in the
+6.x SDK defaults suite and in the host's custom defaults when configured.
+
+Version 7 keeps those reports for future reconciliation. It sends unfinished
+StoreKit transactions at launch. In Analytics mode, the host may already have
+finished a purchase, so the launch sweep cannot recover every archived report.
 
 ## Maintainer workflow for a 7.x alpha
 
