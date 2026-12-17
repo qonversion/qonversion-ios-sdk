@@ -24,12 +24,15 @@ fileprivate enum Constants: Int {
     // bounds it when the storage keeps handing the same property back.
     case forceSendMaxRounds = 3
     // The production limits, in bytes: a property over them is refused by the
-    // backend, and a refused batch takes every property in it down with it.
+    // backend, and the refusal costs extra requests to isolate it.
     case maxPropertyKeyBytes = 80
     case maxPropertyValueBytes = 120
     // Mirrors the gateway's v4MaxPropertiesCount: a request carrying more is
     // refused as invalid_data, and a refusal is terminal.
     case maxPropertiesPerBatch = 100
+    // One bad property in 100 costs at most 14 extra requests. Bound the
+    // scheduled work per chunk and leave unresolved properties for retry.
+    case maxRejectionSplitRequests = 32
 }
 
 // @unchecked: mutable state is guarded by stateLock; deps are thread-safe.
@@ -48,6 +51,7 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
 
     /// Nil means this platform has no attribution token.
     typealias AttributionTokenReader = @Sendable () throws -> String?
+    typealias HandoffScheduler = @Sendable (@escaping @Sendable () async -> Void) -> Void
     typealias AttributionScheduler = @Sendable (TimeInterval, @escaping @Sendable () async -> Void) -> Void
 
     private static let attributionAttemptDelays: [TimeInterval] = [5, 30, 120, 600]
@@ -58,7 +62,15 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
 
     private let attributionTokenReader: AttributionTokenReader
     private let scheduleAttribution: AttributionScheduler
+    private let scheduleHandoff: HandoffScheduler
+    private let now: @Sendable () -> Date
     private var unconditionalAttributionScheduled = false
+
+    /// Bumped by every user switch and teardown. A scheduled pass owns the
+    /// storage only while the generation it started in is still current: a
+    /// bisection spans many round trips, and a switch landing between them
+    /// hands the storage to the incoming user.
+    private var identityGeneration: Int = 0
 
     /// Kept so the observer can be removed: a token-less registration lives
     /// as long as the process does, even after the manager is gone.
@@ -85,10 +97,14 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
         notificationCenter: NotificationCenter = .default,
         backgroundNotificationName: Notification.Name = UserPropertiesManager.backgroundNotificationName,
         attributionTokenReader: @escaping AttributionTokenReader = UserPropertiesManager.adServicesAttributionToken,
-        scheduleAttribution: @escaping AttributionScheduler = UserPropertiesManager.scheduleAttributionAfterDelay
+        scheduleAttribution: @escaping AttributionScheduler = UserPropertiesManager.scheduleAttributionAfterDelay,
+        scheduleHandoff: @escaping HandoffScheduler = { action in Task { await action() } },
+        now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.attributionTokenReader = attributionTokenReader
         self.scheduleAttribution = scheduleAttribution
+        self.now = now
+        self.scheduleHandoff = scheduleHandoff
         self.requestProcessor = requestProcessor
         self.propertiesStorage = propertiesStorage
         self.delayCalculator = delayCalculator
@@ -267,15 +283,12 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
         }
 
         let userProperty = Qonversion.UserProperty(key: key, value: value)
-        propertiesStorage.save(userProperty)
-
-        stateLock.lock()
-        let alreadyScheduled: Bool = sendingTask != nil
-        let delay: Int = sendPropertiesRetryDelay
-        stateLock.unlock()
-        guard !alreadyScheduled else { return }
-
-        scheduleSendingProperties(withDelay: delay)
+        stateLock.withLock {
+            propertiesStorage.save(userProperty)
+            if sendingTask == nil {
+                scheduleSendingPropertiesLocked(withDelay: sendPropertiesRetryDelay)
+            }
+        }
     }
 
     func sendProperties(force: Bool) async throws {
@@ -314,127 +327,137 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
         }
     }
 
-    /// Which sender a post belongs to. The scheduled sender still owns its
-    /// batch in the storage and owns the retry ladder; the user-switch handoff
-    /// owns neither — it took its copy out before the switch and everything
-    /// left behind belongs to the incoming user.
-    private enum BatchOwner {
-        case scheduledSender
-        case userSwitchHandoff
-    }
-
-    /// One batch round trip. Returns false when the batch did not reach the
-    /// backend — the properties stay in the storage and a retry is scheduled.
-    private func performSend() async -> Bool {
-        let properties: [Qonversion.UserProperty] = propertiesStorage.all()
-        let userId: String = userIdProvider.getUserId()
-
+    private func performSend(generation: Int) async -> Bool {
+        let properties = propertiesStorage.all()
+        let userId = userIdProvider.getUserId()
         guard !properties.isEmpty else { return true }
 
-        // The backend user must exist before any data is sent.
         do {
             try await userManager.obtainUser()
         } catch {
             logger.warning("Failed to obtain user before sending properties: " + error.message)
-            retrySendingProperties()
+            retrySendingProperties(generation: generation)
             return false
         }
 
-        // The uid only moves through a switch, and a switch claims the pending
-        // batch in userWillChange first: a moved uid means the batch is theirs.
-        guard userIdProvider.getUserId() == userId else { return true }
-
-        return await postBatch(properties, userId: userId, owner: .scheduledSender)
+        guard userIdProvider.getUserId() == userId else { return false }
+        return await postBatch(properties, userId: userId, generation: generation)
     }
 
-    /// How one chunk's round trip settled.
-    private enum ChunkOutcome {
-        case delivered
-        case rejected
-        case retriable
+    // Preserve bare 400 handling for partial responses. When the API
+    // provides a classification, only split property validation failures.
+    private func isPropertyRejection(_ error: Error) -> Bool {
+        guard let error = error as? QonversionError,
+              error.type == .unknown || error.type == .invalidRequest,
+              error.apiType == nil || error.apiType == "request",
+              error.backendStatusCode == 400 || error.backendStatusCode == 422 else { return false }
+
+        switch error.apiCode {
+        case "invalid_data", "validation_error", "invalid_request": return true
+        case nil: return error.backendStatusCode == 400
+        default: return false
+        }
     }
 
-    /// The uid is a parameter, not a read of the provider: the user-switch
-    /// flush may outlive the switch and must post under the queuing user.
-    private func postBatch(_ properties: [Qonversion.UserProperty], userId: String, owner: BatchOwner) async -> Bool {
-        let size: Int = Constants.maxPropertiesPerBatch.rawValue
-        var delivered: Bool = true
+    /// A nil generation denotes the outgoing user's detached snapshot. Only
+    /// the scheduled sender may clear storage or schedule a retry.
+    private func postBatch(_ properties: [Qonversion.UserProperty], userId: String, generation: Int?) async -> Bool {
+        let size = Constants.maxPropertiesPerBatch.rawValue
+        var needsRetry = false
+        var delivered = true
+
         for start in stride(from: 0, to: properties.count, by: size) {
-            let end: Int = min(start + size, properties.count)
-            let chunk: [Qonversion.UserProperty] = Array(properties[start..<end])
-            let outcome: ChunkOutcome = await postChunk(chunk, userId: userId, owner: owner)
-            if outcome == .rejected {
-                // The other chunks are valid on their own and still owed.
-                delivered = false
-                continue
+            let end = min(start + size, properties.count)
+            var pending = [properties[start..<end]]
+            var attemptsLeft = 1 + Constants.maxRejectionSplitRequests.rawValue
+
+            while let chunk = pending.popLast() {
+                if let generation {
+                    guard stateLock.withLock({ generation == identityGeneration }) else { return false }
+                    if attemptsLeft == 0 {
+                        needsRetry = true
+                        break
+                    }
+                    attemptsLeft -= 1
+                }
+
+                do {
+                    try await postChunk(chunk, userId: userId)
+                } catch {
+                    guard isPropertyRejection(error) else {
+                        if let generation {
+                            retrySendingProperties(generation: generation)
+                            return false
+                        }
+                        // A handoff has no retry. Still try every remaining
+                        // half and chunk unless the processor latched auth.
+                        logger.error("Failed to send previous user's properties: " + chunk.map(\.key).joined(separator: ", "))
+                        if (error as? QonversionError)?.type == .critical { return false }
+                        delivered = false
+                        continue
+                    }
+
+                    // Depth-first splitting makes progress even within the
+                    // retry budget. A handoff can visit at most 2n-1 nodes.
+                    if chunk.count > 1 {
+                        let middle = chunk.startIndex + chunk.count / 2
+                        pending.append(chunk[middle...])
+                        pending.append(chunk[..<middle])
+                        continue
+                    }
+                    delivered = false
+                    logger.error("Qonversion rejected user property " + chunk[chunk.startIndex].key + ", it is dropped.")
+                }
+
+                // A switch can land during any post. Check and clear in one
+                // critical section so an identical incoming value survives.
+                if let generation {
+                    stateLock.withLock {
+                        if generation == identityGeneration {
+                            propertiesStorage.clear(properties: Array(chunk))
+                        }
+                    }
+                }
             }
-            // The remainder stays in the storage under the retry the chunk
-            // scheduled — resetting the ladder here would undo it.
-            if outcome == .retriable { return false }
         }
 
-        guard owner == .scheduledSender else { return delivered }
-
-        resetRetryState()
-
-        // Properties set while the batch was in flight.
-        if !propertiesStorage.all().isEmpty {
-            scheduleSendingProperties(withDelay: Constants.sendPropertiesMinDelaySec.rawValue)
+        guard let generation else { return delivered }
+        if needsRetry {
+            retrySendingProperties(generation: generation)
+            return false
         }
 
-        return delivered
+        return stateLock.withLock {
+            guard generation == identityGeneration else { return false }
+            sendPropertiesRetryCount = 0
+            sendPropertiesRetryDelay = Constants.sendPropertiesMinDelaySec.rawValue
+            if !propertiesStorage.all().isEmpty {
+                scheduleSendingPropertiesLocked(withDelay: sendPropertiesRetryDelay)
+            }
+            return delivered
+        }
     }
 
-    private func postChunk(_ chunk: [Qonversion.UserProperty], userId: String, owner: BatchOwner) async -> ChunkOutcome {
+    private func postChunk(_ chunk: ArraySlice<Qonversion.UserProperty>, userId: String) async throws {
         let items: RequestBodyArray = chunk.map { ["key": $0.key, "value": $0.value] as RequestBodyDict }
-        let body: RequestBodyDict = ["properties": items]
-        let request = Request.sendProperties(userId: userId, body: body)
-        do {
-            let result: SendUserPropertiesResult? = try await requestProcessor.process(request: request, responseType: SendUserPropertiesResult.self)
-            result?.propertyErrors.forEach({ propertyError in
-                logger.error("Failed to save property " + propertyError.key + ": " + propertyError.error)
-            })
-
-            guard owner == .scheduledSender else { return .delivered }
-
-            propertiesStorage.clear(properties: chunk)
-
-            return .delivered
-        } catch {
-            // A refused batch is refused again on every trigger, and it stays
-            // in the storage: one value the backend will not take would block
-            // every property set afterwards. Drop it instead, and name it.
-            if error.isRejectedByBackend {
-                logger.error("Qonversion rejected these user properties, they are dropped: " + chunk.map(\.key).joined(separator: ", "))
-                // Same ownership rule as the success path: after a switch the
-                // storage belongs to the incoming user, and the handoff batch
-                // was taken out of it before the post.
-                guard owner == .scheduledSender else { return .rejected }
-
-                propertiesStorage.clear(properties: chunk)
-
-                return .rejected
-            }
-
-            if owner == .scheduledSender {
-                retrySendingProperties()
-            }
-            return .retriable
+        let request = Request.sendProperties(userId: userId, body: ["properties": items])
+        let result = try await requestProcessor.process(request: request, responseType: SendUserPropertiesResult.self)
+        for propertyError in result.propertyErrors {
+            logger.error("Failed to save property " + propertyError.key + ": " + propertyError.error)
         }
     }
 
     func clearDelayedProperties() {
         stateLock.lock()
-        // Nothing pending is owed to anybody any more: stop the delay timer and
-        // the round trip that would post the dropped batch.
+        // Invalidate even a post that completes despite cancellation.
+        identityGeneration += 1
         sendingTask?.cancel()
         sendingTask = nil
         sendingInFlight?.cancel()
         sendPropertiesRetryCount = 0
         sendPropertiesRetryDelay = Constants.sendPropertiesMinDelaySec.rawValue
-        stateLock.unlock()
-
         propertiesStorage.clear()
+        stateLock.unlock()
     }
 
 }
@@ -446,26 +469,20 @@ extension UserPropertiesManager: UserChangedObserver {
     /// Synchronous handoff, not a flush: the snapshot below owns its uid and
     /// its batch, so a post arriving arbitrarily late cannot misattribute them.
     func userWillChange() async {
-        let outgoingUserId: String = userIdProvider.getUserId()
-        let outgoingBatch: [Qonversion.UserProperty] = propertiesStorage.all()
+        let outgoingUserId = userIdProvider.getUserId()
+        let (outgoingBatch, inFlight) = stateLock.withLock {
+            identityGeneration += 1
+            let batch = propertiesStorage.all()
+            propertiesStorage.clear(properties: batch)
+            return (batch, sendingInFlight)
+        }
         guard !outgoingBatch.isEmpty else { return }
 
-        // The new user starts clean; the scheduled sender reads the storage,
-        // never this snapshot, so it cannot post the batch a second time.
-        propertiesStorage.clear(properties: outgoingBatch)
-
-        // Retains self on purpose: this task is the only thing left that can
-        // deliver the batch.
-        Task {
-            // Trade-off: waiting keeps the posts from interleaving, at the cost
-            // of re-sending the overlap — idempotent, same keys and same uid.
-            if let inFlight: Task<Bool, Never> = self.currentSendingTask() {
-                _ = await inFlight.value
-            }
-
-            // No user gate on purpose: both call sites run after user creation.
-            // One attempt on purpose: a retry ladder would outlive its relevance.
-            _ = await self.postBatch(outgoingBatch, userId: outgoingUserId, owner: .userSwitchHandoff)
+        // Wait only for the send that overlapped the snapshot. The switch
+        // proceeds independently and the outgoing uid stays pinned.
+        scheduleHandoff {
+            _ = await inFlight?.value
+            _ = await self.postBatch(outgoingBatch, userId: outgoingUserId, generation: nil)
         }
     }
 
@@ -481,8 +498,8 @@ extension UserPropertiesManager: UserChangedObserver {
 extension UserPropertiesManager {
 
     private func attributionAttemptNeedsRetry() async -> Bool {
-        let requestedAt = Date().timeIntervalSince1970
         let token: String
+        let requestedAt: TimeInterval
         do {
             guard let value = try await readAttributionToken(attributionTokenReader) else {
                 logger.warning(LoggerInfoMessages.unableToCollectAppleSearchAdsAttribution.rawValue)
@@ -490,6 +507,8 @@ extension UserPropertiesManager {
             }
             guard !value.isEmpty else { return true }
             token = value
+            // Exclude the time spent waiting for AdServices to return a token.
+            requestedAt = now().timeIntervalSince1970
         } catch {
             logger.error("\(LoggerInfoMessages.failedToCollectAppleSearchAdsAttribution.rawValue) \(error)")
             // AAAttribution's networkError and internalError are transient.
@@ -550,10 +569,7 @@ extension UserPropertiesManager {
         let _: EmptyApiResponse = try await requestProcessor.process(request: request, responseType: EmptyApiResponse.self)
     }
     
-    private func scheduleSendingProperties(withDelay delaySec: Int) {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-
+    private func scheduleSendingPropertiesLocked(withDelay delaySec: Int) {
         // A retry supersedes a schedule left over from setProperty.
         sendingTask?.cancel()
 
@@ -585,13 +601,14 @@ extension UserPropertiesManager {
         sendingTask?.cancel()
         sendingTask = nil
 
+        let generation = identityGeneration
         let task = Task<Bool, Never> { [weak self] () -> Bool in
             guard let self else { return false }
             // Cleared before the value reaches the awaiters, so a forced send
             // resuming right after can start the next round.
             defer { self.clearSendingInFlight() }
 
-            return await self.performSend()
+            return await self.performSend(generation: generation)
         }
         sendingInFlight = task
 
@@ -610,15 +627,12 @@ extension UserPropertiesManager {
         sendingInFlight = nil
     }
 
-    private func resetRetryState() {
+    private func retrySendingProperties(generation: Int) {
         stateLock.lock()
-        defer { stateLock.unlock() }
-        sendPropertiesRetryCount = 0
-        sendPropertiesRetryDelay = Constants.sendPropertiesMinDelaySec.rawValue
-    }
-
-    private func retrySendingProperties() {
-        stateLock.lock()
+        guard generation == identityGeneration else {
+            stateLock.unlock()
+            return
+        }
         sendPropertiesRetryCount += 1
         guard sendPropertiesRetryCount <= Constants.sendPropertiesMaxRetries.rawValue else {
             sendPropertiesRetryCount = 0
@@ -628,8 +642,7 @@ extension UserPropertiesManager {
             return
         }
         sendPropertiesRetryDelay = delayCalculator.countDelay(minDelay: Constants.sendPropertiesMinDelaySec.rawValue, retriesCount: sendPropertiesRetryCount)
-        let delay: Int = sendPropertiesRetryDelay
+        scheduleSendingPropertiesLocked(withDelay: sendPropertiesRetryDelay)
         stateLock.unlock()
-        scheduleSendingProperties(withDelay: delay)
     }
 }

@@ -25,6 +25,14 @@ final class IncrementalDelayCalculatorClampTests: XCTestCase {
     }
 }
 
+private let invalidProperties = QonversionError(
+    type: .invalidRequest,
+    additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 400],
+    apiCode: "invalid_data",
+    apiType: "request"
+)
+private let propertiesSaved = SendUserPropertiesResult(savedProperties: [], propertyErrors: [])
+
 final class UserPropertiesManagerTests: XCTestCase {
 
     private var requestProcessor: MockRequestProcessor!
@@ -53,16 +61,8 @@ final class UserPropertiesManagerTests: XCTestCase {
         )
     }
 
-    private func waitUntil(timeout: TimeInterval = 3.0, _ condition: @escaping () -> Bool) async {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !condition() && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 20_000_000)
-        }
-    }
-
     override func tearDown() {
-        // Dropping the manager without awaiting any scheduled sending task (min 5s delay):
-        // tests never wait for it to avoid flakiness.
+        manager.clearDelayedProperties()
         manager = nil
         propertiesStorage = nil
         requestProcessor = nil
@@ -192,19 +192,22 @@ final class UserPropertiesManagerTests: XCTestCase {
         // properties-before-remote-config invariant.
         propertiesStorage.save(Qonversion.UserProperty(key: "first", value: "1"))
         let gate = PropertiesAsyncGate()
-        requestProcessor.onProcess = { await gate.wait() }
+        let started = DoneFlag()
+        requestProcessor.onProcess = {
+            await started.markDone()
+            await gate.wait()
+        }
         requestProcessor.results = [
             SendUserPropertiesResult(savedProperties: [], propertyErrors: []),
             SendUserPropertiesResult(savedProperties: [], propertyErrors: []),
         ]
 
         async let batchInFlight: Void = manager.sendProperties()
-        await waitUntil { self.requestProcessor.processedRequests.count == 1 }
+        let didStart = await waitForCompletion(of: started, timeout: 3)
+        XCTAssertTrue(didStart)
         propertiesStorage.save(Qonversion.UserProperty(key: "second", value: "2"))
         async let forced: Void = manager.sendProperties(force: true)
-        try? await Task.sleep(nanoseconds: 50_000_000)
         await gate.open()
-        requestProcessor.onProcess = nil
         _ = try await batchInFlight
         _ = try await forced
 
@@ -301,6 +304,7 @@ final class UserPropertiesManagerTests: XCTestCase {
             logger: LoggerWrapper()
         )
 
+        defer { boundedManager.clearDelayedProperties() }
         let done = DoneFlag()
         Task {
             try? await boundedManager.sendProperties(force: true)
@@ -327,6 +331,7 @@ final class UserPropertiesManagerTests: XCTestCase {
             SendUserPropertiesResult(savedProperties: [], propertyErrors: []),
             SendUserPropertiesResult(savedProperties: [], propertyErrors: []),
         ]
+        let handoff = HandoffRecorder()
         let switchingManager = UserPropertiesManager(
             requestProcessor: processor,
             propertiesStorage: storage,
@@ -334,19 +339,20 @@ final class UserPropertiesManagerTests: XCTestCase {
             userIdProvider: switchConfig,
             userManager: gatedUserManager,
             integrationsInfoCollector: integrationsCollector,
-            logger: LoggerWrapper()
+            logger: LoggerWrapper(),
+            scheduleHandoff: { handoff.start($0) }
         )
         storage.save(Qonversion.UserProperty(key: "old_user_key", value: "1"))
 
         let sending = Task { try? await switchingManager.sendProperties() }
-        await waitUntil { gatedUserManager.obtainUserCalls == 1 }
+        await pollUntil { gatedUserManager.obtainUserCalls == 1 }
+        XCTAssertEqual(gatedUserManager.obtainUserCalls, 1)
         await switchingManager.userWillChange()
         switchConfig.userId = "new-uid"
         switchingManager.userDidChange()
         await gatedUserManager.openGate()
         _ = await sending.value
-        await pollUntil { !self.sentPropertyUserIds(processor).isEmpty }
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        try await handoff.wait()
 
         XCTAssertEqual(
             sentPropertyUserIds(processor),
@@ -372,9 +378,109 @@ final class UserPropertiesManagerTests: XCTestCase {
         XCTAssertEqual(propertiesStorage.all().count, 1)
     }
 
-    // A terminal (4xx, non-throttling) refusal is answered the same way on
-    // every retry: unlike a transient failure, the batch must not stay in the
-    // storage forever, or it blocks every property set afterwards.
+    func testStoredOversizedValueDoesNotCostItsValidSiblings() async throws {
+        // Older input bypasses today's setter and fails gateway validation
+        // before any per-key results can be returned.
+        propertiesStorage.save(.init(key: "first", value: "1"))
+        propertiesStorage.save(.init(key: "legacy", value: String(repeating: "x", count: 1025)))
+        propertiesStorage.save(.init(key: "last", value: "2"))
+        requestProcessor.results = [invalidProperties, propertiesSaved, invalidProperties, invalidProperties, propertiesSaved]
+
+        try await manager.sendProperties(force: true)
+
+        XCTAssertEqual(requestProcessor.processedRequests.count, 5)
+        XCTAssertEqual(sentPropertyKeys(at: 0), ["first", "last", "legacy"])
+        XCTAssertEqual(sentPropertyKeys(at: 1), ["first"])
+        XCTAssertEqual(sentPropertyKeys(at: 2), ["last", "legacy"])
+        XCTAssertEqual(sentPropertyKeys(at: 3), ["legacy"])
+        XCTAssertEqual(sentPropertyKeys(at: 4), ["last"])
+        XCTAssertTrue(propertiesStorage.all().isEmpty)
+    }
+
+    func testBare400IsolatesARefusedPropertyAndPreservesItsReplacement() async throws {
+        saveProperties(count: 2)
+        let refusal = QonversionError(type: .unknown, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 400])
+        let replacement = Qonversion.UserProperty(key: "key_0", value: "new")
+        requestProcessor.results = [refusal, refusal, propertiesSaved]
+        requestProcessor.onProcess = { [propertiesStorage] in propertiesStorage?.save(replacement) }
+
+        try await manager.sendProperties(force: true)
+
+        XCTAssertEqual(requestProcessor.processedRequests.count, 3)
+        XCTAssertEqual(sentPropertyKeys(at: 1), ["key_0"])
+        XCTAssertEqual(sentPropertyKeys(at: 2), ["key_1"])
+        XCTAssertEqual(propertiesStorage.all(), [replacement])
+    }
+
+    func testTransientFailureDuringSplitKeepsOnlyUnresolvedPropertiesForRetry() async throws {
+        saveProperties(count: 4)
+        let original = propertiesStorage.all()
+        requestProcessor.results = [invalidProperties, invalidProperties, propertiesSaved, URLError(.timedOut)]
+
+        try await manager.sendProperties(force: true)
+
+        XCTAssertEqual(requestProcessor.processedRequests.count, 4)
+        XCTAssertEqual(sentPropertyKeys(at: 2), ["key_0"])
+        XCTAssertEqual(sentPropertyKeys(at: 3), ["key_1"])
+        XCTAssertEqual(propertiesStorage.all(), Array(original.dropFirst()))
+
+        requestProcessor.results = [propertiesSaved]
+        try await manager.sendProperties(force: true)
+        XCTAssertEqual(sentPropertyKeys(at: 4), ["key_1", "key_2", "key_3"])
+        XCTAssertTrue(propertiesStorage.all().isEmpty)
+    }
+
+    func testScheduledSendStopsBeforeNextChunkOnTransportOrNonPropertyFailures() async throws {
+        saveProperties(count: 101)
+        let pending = propertiesStorage.all()
+        let failures: [Error] = [
+            URLError(.notConnectedToInternet),
+            QonversionError(type: .internal, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 503]),
+            QonversionError(type: .rateLimitExceeded, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 429]),
+            QonversionError(type: .critical, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 401]),
+            QonversionError(type: .unknown, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 400], apiType: "logical"),
+            QonversionError(type: .userCreationFailed, error: invalidProperties),
+            QonversionError(type: .authorizationFailed, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 400]),
+            QonversionError(type: .unknown, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 400], apiCode: "login_required"),
+        ]
+        for (index, failure) in failures.enumerated() {
+            requestProcessor.error = failure
+            try await manager.sendProperties(force: true)
+            XCTAssertEqual(requestProcessor.processedRequests.count, index + 1)
+            XCTAssertEqual(propertiesStorage.all(), pending)
+        }
+    }
+
+    func testValidationErrorFromUserGateDoesNotSplitOrClearProperties() async throws {
+        saveProperties(count: 2)
+        userManager.error = invalidProperties
+
+        try await manager.sendProperties(force: true)
+
+        XCTAssertTrue(requestProcessor.processedRequests.isEmpty)
+        XCTAssertEqual(propertiesStorage.all().count, 2)
+    }
+
+    func testSplitBudgetRetainsUntestedPropertiesAndAllowsNextChunk() async throws {
+        saveProperties(count: 101)
+        let original = propertiesStorage.all()
+        requestProcessor.results = Array(repeating: invalidProperties, count: 33)
+        requestProcessor.results.append(propertiesSaved)
+
+        try await manager.sendProperties(force: true)
+
+        XCTAssertEqual(requestProcessor.processedRequests.count, 34)
+        XCTAssertEqual(sentPropertyKeys(at: 33), ["key_100"])
+        let isolated = (0..<33).map { sentPropertyKeys(at: $0) }.filter { $0.count == 1 }.flatMap { $0 }
+        XCTAssertFalse(isolated.isEmpty)
+        XCTAssertEqual(propertiesStorage.all(), original.dropLast().filter { !isolated.contains($0.key) })
+
+        requestProcessor.results = [propertiesSaved]
+        try await manager.sendProperties(force: true)
+        XCTAssertTrue(propertiesStorage.all().isEmpty)
+    }
+
+    // A single property refused by validation must not block later sends.
     func testATerminallyRejectedBatchIsDroppedInsteadOfKeptForRetry() async throws {
         propertiesStorage.save(Qonversion.UserProperty(key: "poison", value: "1"))
         requestProcessor.error = QonversionError(type: .unknown, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 400])
@@ -409,18 +515,23 @@ final class UserPropertiesManagerTests: XCTestCase {
         let acknowledgement = SendUserPropertiesResult(savedProperties: [], propertyErrors: [])
         requestProcessor.results = [refusal, acknowledgement]
         let gate = PropertiesAsyncGate()
-        requestProcessor.onProcess = { await gate.wait() }
+        let started = DoneFlag()
+        requestProcessor.onProcess = {
+            await started.markDone()
+            await gate.wait()
+        }
 
         async let batchInFlight: Void = manager.sendProperties()
-        await waitUntil { self.requestProcessor.processedRequests.count == 1 }
+        let didStart = await waitForCompletion(of: started, timeout: 3)
+        XCTAssertTrue(didStart)
         propertiesStorage.save(Qonversion.UserProperty(key: "second", value: "2"))
-        requestProcessor.onProcess = nil
         await gate.open()
         _ = try await batchInFlight
 
-        await waitUntil(timeout: 15) { self.requestProcessor.processedRequests.count == 2 }
+        // The mock records a request before the manager commits its result.
+        await pollUntil(timeout: 15) { self.propertiesStorage.all().isEmpty }
+        guard propertiesStorage.all().isEmpty else { return XCTFail("Trailing send did not clear storage") }
         XCTAssertEqual(sentPropertyKeys(at: 1), ["second"], "nothing else is left to send the property queued during the refused batch")
-        XCTAssertTrue(propertiesStorage.all().isEmpty)
     }
 
     // A 5xx / connection failure is NOT a terminal refusal: it may clear on
@@ -576,6 +687,7 @@ final class UserPropertiesManagerTests: XCTestCase {
 
     private func makeAppleSearchAdsManager(
         schedule: AttributionSchedule,
+        now: @escaping @Sendable () -> Date = { Date() },
         reader: @escaping UserPropertiesManager.AttributionTokenReader
     ) -> UserPropertiesManager {
         UserPropertiesManager(
@@ -587,8 +699,31 @@ final class UserPropertiesManagerTests: XCTestCase {
             integrationsInfoCollector: integrationsCollector,
             logger: LoggerWrapper(),
             attributionTokenReader: reader,
-            scheduleAttribution: { delay, action in schedule.schedule(delay, action: action) }
+            scheduleAttribution: { delay, action in schedule.schedule(delay, action: action) },
+            now: now
         )
+    }
+
+    func testAttributionStampsEachTokenAfterTheBlockingRead() async throws {
+        let recorder = AttributionReadRecorder()
+        let schedule = AttributionSchedule()
+        let manager = makeAppleSearchAdsManager(schedule: schedule, now: {
+            Date(timeIntervalSince1970: 1_700_000_000 + Double(recorder.reads * 20))
+        }) {
+            recorder.record()
+            return "token-\(recorder.reads)"
+        }
+        requestProcessor.results = [EmptyApiResponse(), EmptyApiResponse()]
+        manager.collectAppleSearchAdsAttribution()
+
+        try await schedule.take(5)()
+        try await schedule.take(360)()
+
+        let timestamps = requestProcessor.processedRequests.compactMap { request -> Int? in
+            guard case let .appleSearchAds(_, _, body, _) = request else { return nil }
+            return body["requested_at"] as? Int
+        }
+        XCTAssertEqual(timestamps, [1_700_000_020, 1_700_000_040])
     }
 
     func testAttributionReadsOffMainAndMakesOneDelayedAttemptEvenAfterSuccess() async throws {
@@ -946,12 +1081,9 @@ final class UserPropertiesObserverTests: XCTestCase {
 
         center.post(name: name, object: nil)
 
-        let deadline = Date().addingTimeInterval(3)
-        while processor.processedRequests.isEmpty && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 20_000_000)
-        }
+        await pollUntil { storage.all().isEmpty }
+        guard storage.all().isEmpty else { return XCTFail("Background send did not clear storage") }
         XCTAssertEqual(processor.processedRequests.count, 1)
-        XCTAssertTrue(storage.all().isEmpty)
     }
 
     func testEveryHostsBackgroundNotificationNameIsMapped() {
@@ -997,9 +1129,22 @@ final class UserPropertiesObserverTests: XCTestCase {
     }
 }
 
-/// The pending batch belongs to the uid that queued it: it must reach the
-/// backend under that uid before the switch completes, and it must never be
-/// carried over to the user the SDK switches to.
+/// Run the real handoff asynchronously and join it before inspecting
+/// the mock or making another request through it.
+private final class HandoffRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Void, Never>?
+
+    func start(_ action: @escaping @Sendable () async -> Void) {
+        lock.withLock { task = Task { await action() } }
+    }
+
+    func wait() async throws {
+        let started = try XCTUnwrap(lock.withLock { task })
+        await started.value
+    }
+}
+
 final class UserPropertiesUserSwitchTests: XCTestCase {
 
     private let oldUid = "old-uid"
@@ -1016,6 +1161,7 @@ final class UserPropertiesUserSwitchTests: XCTestCase {
         let propertiesStorage: UserPropertiesStorage
         let processor: MockRequestProcessor
         let config: InternalConfig
+        let handoff: HandoffRecorder
         /// The gate the properties manager is wired to. It is a stub, not the
         /// real UserManager above: the handed-over post is expected to skip the
         /// gate entirely, and a stub is what makes the call count observable.
@@ -1046,6 +1192,7 @@ final class UserPropertiesUserSwitchTests: XCTestCase {
         // exists by then, so the call would buy nothing.
         let propertiesUserManager = MockUserManager()
         propertiesUserManager.user = oldUser
+        let handoff = HandoffRecorder()
         let propertiesManager = UserPropertiesManager(
             requestProcessor: processor,
             propertiesStorage: propertiesStorage,
@@ -1053,11 +1200,12 @@ final class UserPropertiesUserSwitchTests: XCTestCase {
             userIdProvider: config,
             userManager: propertiesUserManager,
             integrationsInfoCollector: MockIntegrationsInfoCollector(),
-            logger: logger
+            logger: logger,
+            scheduleHandoff: { handoff.start($0) }
         )
         notifier.add(observer: propertiesManager)
 
-        return Graph(userManager: userManager, propertiesManager: propertiesManager, propertiesStorage: propertiesStorage, processor: processor, config: config, propertiesUserManager: propertiesUserManager)
+        return Graph(userManager: userManager, propertiesManager: propertiesManager, propertiesStorage: propertiesStorage, processor: processor, config: config, handoff: handoff, propertiesUserManager: propertiesUserManager)
     }
 
     private func sentPropertyUserIds(_ processor: MockRequestProcessor) -> [String] {
@@ -1095,7 +1243,7 @@ final class UserPropertiesUserSwitchTests: XCTestCase {
         XCTAssertTrue(graph.propertiesStorage.all().isEmpty, "the new user must start with an empty batch")
         // The switch no longer implies delivery: the batch is handed to a
         // background post, so the delivery is awaited here rather than assumed.
-        await pollUntil { !self.sentPropertyUserIds(graph.processor).isEmpty }
+        try await graph.handoff.wait()
         XCTAssertEqual(sentPropertyUserIds(graph.processor), [oldUid], "the batch belongs to the user that queued it")
         XCTAssertEqual(
             graph.propertiesUserManager.obtainUserCallsCount,
@@ -1115,12 +1263,95 @@ final class UserPropertiesUserSwitchTests: XCTestCase {
 
         XCTAssertEqual(graph.config.userId, "anon-uid", "the logout must have restored the original user")
         XCTAssertTrue(graph.propertiesStorage.all().isEmpty, "the restored user must start with an empty batch")
-        await pollUntil { !self.sentPropertyUserIds(graph.processor).isEmpty }
+        try await graph.handoff.wait()
         XCTAssertEqual(sentPropertyUserIds(graph.processor), [oldUid], "the batch belongs to the user that queued it")
         XCTAssertEqual(graph.propertiesUserManager.obtainUserCallsCount, 0, "the post does not go through the user gate")
     }
 
     // MARK: - the fire-and-forget handoff
+
+    func testHandoffContinuesAfterATransientFailureUnderTheOutgoingUid() async throws {
+        let graph = try makeGraph(originalUid: oldUid)
+        _ = try await graph.userManager.obtainUser()
+        for index in 0..<201 {
+            graph.propertiesStorage.save(.init(key: "key_\(index)", value: "value"))
+        }
+        graph.processor.results = [URLError(.timedOut), propertiesSaved, propertiesSaved]
+
+        _ = try await graph.userManager.identify("external-id")
+        try await graph.handoff.wait()
+
+        XCTAssertEqual(sentPropertyUserIds(graph.processor), [oldUid, oldUid, oldUid])
+        XCTAssertEqual(sentPropertyKeys(graph.processor, at: 0), (0..<100).map { "key_\($0)" }.sorted())
+        XCTAssertEqual(sentPropertyKeys(graph.processor, at: 1), (100..<200).map { "key_\($0)" }.sorted())
+        XCTAssertEqual(sentPropertyKeys(graph.processor, at: 2), ["key_200"])
+        XCTAssertTrue(graph.propertiesStorage.all().isEmpty)
+    }
+
+    func testHandoffStopsWhenTheProcessorLatchesAnAuthorizationFailure() async throws {
+        let graph = try makeGraph(originalUid: oldUid)
+        _ = try await graph.userManager.obtainUser()
+        for index in 0..<101 {
+            graph.propertiesStorage.save(.init(key: "key_\(index)", value: "value"))
+        }
+        graph.processor.error = QonversionError(type: .critical, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 403])
+
+        _ = try await graph.userManager.identify("external-id")
+        try await graph.handoff.wait()
+
+        XCTAssertEqual(sentPropertyUserIds(graph.processor), [oldUid])
+        XCTAssertTrue(graph.propertiesStorage.all().isEmpty)
+    }
+
+    func testHandoffAttemptsTheOtherHalfAfterATransientSplitFailure() async throws {
+        let graph = try makeGraph(originalUid: oldUid)
+        _ = try await graph.userManager.obtainUser()
+        graph.propertiesStorage.save(.init(key: "bad", value: "1"))
+        graph.propertiesStorage.save(.init(key: "good", value: "2"))
+        graph.processor.results = [invalidProperties, URLError(.timedOut), propertiesSaved]
+
+        _ = try await graph.userManager.identify("external-id")
+        try await graph.handoff.wait()
+
+        XCTAssertEqual(sentPropertyUserIds(graph.processor), [oldUid, oldUid, oldUid])
+        XCTAssertEqual(sentPropertyKeys(graph.processor, at: 1), ["bad"])
+        XCTAssertEqual(sentPropertyKeys(graph.processor, at: 2), ["good"])
+        XCTAssertTrue(graph.propertiesStorage.all().isEmpty)
+    }
+
+    func testSwitchDuringSplitStopsScheduledSenderAndPreservesIncomingValue() async throws {
+        let graph = try makeGraph(originalUid: oldUid)
+        _ = try await graph.userManager.obtainUser()
+        let shared = Qonversion.UserProperty(key: "shared", value: "same")
+        graph.propertiesStorage.save(shared)
+        graph.propertiesStorage.save(.init(key: "other", value: "2"))
+        let started = DoneFlag()
+        let gate = PropertiesAsyncGate()
+        let processor = graph.processor
+        processor.results = [invalidProperties, propertiesSaved, invalidProperties, propertiesSaved, invalidProperties]
+        processor.onProcess = { [weak processor] in
+            if processor?.processedRequests.count == 2 {
+                await started.markDone()
+                await gate.wait()
+            }
+        }
+
+        let sending = Task { try await graph.propertiesManager.sendProperties() }
+        let didStart = await waitForCompletion(of: started, timeout: 3)
+        XCTAssertTrue(didStart)
+        _ = try await graph.userManager.identify("external-id")
+        graph.propertiesStorage.save(shared)
+        await gate.open()
+        try await sending.value
+        try await graph.handoff.wait()
+
+        XCTAssertEqual(sentPropertyUserIds(processor), Array(repeating: oldUid, count: 5))
+        XCTAssertEqual(sentPropertyKeys(processor, at: 1), ["shared"])
+        XCTAssertEqual(sentPropertyKeys(processor, at: 2), ["other", "shared"])
+        XCTAssertEqual(sentPropertyKeys(processor, at: 3), ["shared"])
+        XCTAssertEqual(sentPropertyKeys(processor, at: 4), ["other"])
+        XCTAssertEqual(graph.propertiesStorage.all(), [shared])
+    }
 
     func testAStalledPropertiesPostDoesNotHoldUpTheUserSwitch() async throws {
         // The switch used to await the post, and the post awaits the network:
@@ -1139,6 +1370,7 @@ final class UserPropertiesUserSwitchTests: XCTestCase {
         let elapsed: TimeInterval = Date().timeIntervalSince(startedAt)
         let batchAfterSwitch: [Qonversion.UserProperty] = graph.propertiesStorage.all()
         await stall.open()
+        try await graph.handoff.wait()
 
         XCTAssertLessThan(elapsed, 1, "the user switch must not wait for the properties post at all")
         XCTAssertEqual(graph.config.userId, newUid, "the identify must have switched the user")
@@ -1166,11 +1398,9 @@ final class UserPropertiesUserSwitchTests: XCTestCase {
         XCTAssertEqual(graph.config.userId, newUid, "the identify must have switched the user")
         graph.propertiesManager.setCustomUserProperty(key: sharedProperty.key, value: sharedProperty.value)
         await handoffPost.open()
-        await pollUntil { graph.processor.results.count == 1 }
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        try await graph.handoff.wait()
 
         XCTAssertEqual(graph.propertiesStorage.all(), [sharedProperty], "the new user's property must survive the handed-over post")
-        graph.processor.onProcess = nil
         try await graph.propertiesManager.sendProperties(force: true)
         XCTAssertEqual(
             sentPropertyUserIds(graph.processor),
@@ -1199,11 +1429,9 @@ final class UserPropertiesUserSwitchTests: XCTestCase {
         XCTAssertEqual(graph.config.userId, newUid, "the identify must have switched the user")
         graph.propertiesManager.setCustomUserProperty(key: sharedProperty.key, value: sharedProperty.value)
         await handoffPost.open()
-        await pollUntil { graph.processor.results.count == 1 }
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        try await graph.handoff.wait()
 
         XCTAssertEqual(graph.propertiesStorage.all(), [sharedProperty], "the new user's property must survive a refused handed-over post")
-        graph.processor.onProcess = nil
         try await graph.propertiesManager.sendProperties(force: true)
         XCTAssertEqual(
             sentPropertyUserIds(graph.processor),
@@ -1218,6 +1446,7 @@ final class UserPropertiesUserSwitchTests: XCTestCase {
         // being the current one.
         let graph: Graph = try makeGraph(originalUid: oldUid)
         _ = try await graph.userManager.obtainUser()
+        defer { graph.propertiesManager.clearDelayedProperties() }
         let slowRequest = PropertiesAsyncGate()
         graph.processor.onProcess = { await slowRequest.wait() }
         graph.propertiesManager.setCustomUserProperty(key: "old_user_key", value: "1")
@@ -1228,7 +1457,7 @@ final class UserPropertiesUserSwitchTests: XCTestCase {
         // still on the wire.
         graph.propertiesManager.setCustomUserProperty(key: "new_user_key", value: "2")
         await slowRequest.open()
-        await pollUntil { !self.sentPropertyUserIds(graph.processor).isEmpty }
+        try await graph.handoff.wait()
 
         XCTAssertEqual(
             sentPropertyUserIds(graph.processor),
