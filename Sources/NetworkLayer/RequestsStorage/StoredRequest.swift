@@ -30,7 +30,26 @@ struct StoredRequest: Codable, Equatable {
     /// happens to end the same way.
     let transactionId: String?
 
-    init(url: String, method: String, body: Data?, dedupKey: String?, trigger: String? = nil, attempt: Int = 1, transactionId: String? = nil) {
+    /// The UID is permanently part of the v4 purchase endpoint. Read its
+    /// encoded path before unescaping, since an escaped slash belongs to the UID.
+    var purchaseUserId: String? {
+        guard let path = URLComponents(string: url)?.percentEncodedPath else { return nil }
+        let components = path.split(separator: "/")
+        guard components.count >= 3, components.last == "purchases",
+              components[components.count - 3] == "users" else { return nil }
+
+        return String(components[components.count - 2]).removingPercentEncoding
+    }
+
+    var isPurchaseReport: Bool {
+        transactionId != nil || dedupKey?.hasPrefix("createPurchase-") == true || purchaseUserId != nil
+    }
+
+    /// The host handed over the report before the backend user was ready.
+    /// This prerequisite must survive eviction of a separate createUser retry.
+    let requiresUserCreation: Bool
+
+    init(url: String, method: String, body: Data?, dedupKey: String?, trigger: String? = nil, attempt: Int = 1, transactionId: String? = nil, requiresUserCreation: Bool = false) {
         self.url = url
         self.method = method
         self.body = body
@@ -38,6 +57,7 @@ struct StoredRequest: Codable, Equatable {
         self.trigger = trigger
         self.attempt = attempt
         self.transactionId = transactionId
+        self.requiresUserCreation = requiresUserCreation
     }
 
     init(from decoder: Decoder) throws {
@@ -50,6 +70,7 @@ struct StoredRequest: Codable, Equatable {
         trigger = try container.decodeIfPresent(String.self, forKey: .trigger)
         attempt = try container.decodeIfPresent(Int.self, forKey: .attempt) ?? 1
         transactionId = try container.decodeIfPresent(String.self, forKey: .transactionId)
+        requiresUserCreation = try container.decodeIfPresent(Bool.self, forKey: .requiresUserCreation) ?? false
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -60,5 +81,6 @@ struct StoredRequest: Codable, Equatable {
         case trigger
         case attempt
         case transactionId
+        case requiresUserCreation
     }
 }
