@@ -15,6 +15,7 @@ final class RemoteConfigManagerTests: XCTestCase {
     private var userPropertiesManager: MockUserPropertiesManager!
     private var fallbackService: MockFallbackService!
     private var manager: RemoteConfigManager!
+    private let joins = CacheTestGate()
 
     override func setUp() {
         super.setUp()
@@ -28,7 +29,8 @@ final class RemoteConfigManagerTests: XCTestCase {
             userManager: userManager,
             userPropertiesManager: userPropertiesManager,
             fallbackService: fallbackService,
-            logger: LoggerWrapper()
+            logger: LoggerWrapper(),
+            onLoadJoined: { [joins] in joins.signal() }
         )
     }
 
@@ -160,13 +162,14 @@ final class RemoteConfigManagerTests: XCTestCase {
             .success(makeRemoteConfig(contextKey: "main", identifier: "pre-attach")),
             .success(makeRemoteConfig(contextKey: "main", identifier: "post-attach")),
         ]
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         holdLoadCall(1, on: gate)
 
         async let staleLoad = manager.loadRemoteConfig(contextKey: "main")
-        await waitForLoadCalls(1)
+        defer { gate.open() }
+        try await gate.requireArrivals()
         try await manager.attachUserToRemoteConfig(id: "rc-1")
-        await gate.open()
+        gate.open()
         _ = try await staleLoad
 
         let config = try await manager.loadRemoteConfig(contextKey: "main")
@@ -251,6 +254,48 @@ final class RemoteConfigManagerTests: XCTestCase {
         XCTAssertEqual(config.source?.identifier, "new-user-config")
     }
 
+    func testUserSwitchBeforeCacheLookupCancelsSingleAndFilteredListHits() async throws {
+        let gate = CacheTestGate()
+        let manager = RemoteConfigManager(
+            remoteConfigService: remoteConfigService,
+            userManager: userManager,
+            userPropertiesManager: userPropertiesManager,
+            fallbackService: fallbackService,
+            logger: LoggerWrapper(),
+            beforeCacheLookup: { await gate.wait() }
+        )
+        async let single = manager.loadRemoteConfig(contextKey: "main")
+        try await gate.requireArrivals()
+        async let filtered = manager.loadRemoteConfigList(contextKeys: ["main"], includeEmptyContextKey: false)
+        defer { gate.open() }
+        try await gate.requireArrivals(2)
+
+        manager.userDidChange()
+        remoteConfigService.remoteConfigListResult = Qonversion.RemoteConfigList(remoteConfigs: [
+            makeRemoteConfig(contextKey: "main", identifier: "new-user")
+        ])
+        // An unfiltered list fills the new user's cache without a lookup.
+        _ = try await manager.loadRemoteConfigList()
+        gate.open()
+
+        do {
+            _ = try await single
+            XCTFail("The old caller received the new user's cached config")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .cancelled)
+        }
+        do {
+            _ = try await filtered
+            XCTFail("The old caller received the new user's cached list")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .cancelled)
+        }
+        XCTAssertTrue(remoteConfigService.loadRemoteConfigContextKeys.isEmpty)
+        XCTAssertTrue(remoteConfigService.loadListContextKeysArgs.isEmpty)
+        let current = try await manager.loadRemoteConfig(contextKey: "main")
+        XCTAssertEqual(current.source?.identifier, "new-user")
+    }
+
     func testIdentifyFailureDuringTheStabilityGateFailsTheLoad() async {
         // Production fails the queued remote config completions with the
         // identify error instead of answering for the wrong user.
@@ -316,14 +361,17 @@ final class RemoteConfigManagerTests: XCTestCase {
         // Racing into the per-service rate limiter would answer callers 2..N
         // with rateLimitExceeded instead of the config.
         remoteConfigService.remoteConfigResult = makeRemoteConfig(contextKey: "main", identifier: "shared")
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         remoteConfigService.onLoadRemoteConfig = { await gate.wait() }
 
         async let first: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
+        defer { gate.open() }
+        try await gate.requireArrivals()
         async let second: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
+        try await joins.requireArrivals()
         async let third: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        await gate.open()
+        try await joins.requireArrivals(2)
+        gate.open()
 
         let results: [Qonversion.RemoteConfig] = try await [first, second, third]
 
@@ -334,8 +382,14 @@ final class RemoteConfigManagerTests: XCTestCase {
     func testConcurrentLoadsOfDifferentContextKeysDoNotShareARequest() async throws {
         remoteConfigService.remoteConfigResult = makeRemoteConfig(contextKey: "main")
 
+        let gate = CacheTestGate()
+        remoteConfigService.onLoadRemoteConfig = { await gate.wait() }
         async let first: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "a")
+        defer { gate.open() }
+        try await gate.requireArrivals()
         async let second: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "b")
+        try await gate.requireArrivals(2)
+        gate.open()
         _ = try await [first, second]
 
         XCTAssertEqual(Set(remoteConfigService.loadRemoteConfigContextKeys.compactMap { $0 }), ["a", "b"])
@@ -499,14 +553,14 @@ final class RemoteConfigManagerTests: XCTestCase {
 
     func testResponseForThePreviousUserIsNotCachedAfterUserChange() async throws {
         remoteConfigService.remoteConfigResult = makeRemoteConfig(contextKey: "main", identifier: "old-user-config")
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         remoteConfigService.onLoadRemoteConfig = { await gate.wait() }
 
         // The load starts for the previous user and resolves after the switch.
         async let staleLoad = manager.loadRemoteConfig(contextKey: "main")
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        try await gate.requireArrivals()
         manager.userDidChange()
-        await gate.open()
+        gate.open()
         _ = try? await staleLoad
 
         // The next load must hit the service, not the stale cache.
@@ -521,21 +575,22 @@ final class RemoteConfigManagerTests: XCTestCase {
     func testACallerArrivingAfterTheSwitchDoesNotJoinThePreviousUsersLoad() async throws {
         // The generation guard stops the stale response from being CACHED, but
         // a caller joining the in-flight task would still be handed it.
-        remoteConfigService.remoteConfigResult = makeRemoteConfig(contextKey: "main", identifier: "previous-user-config")
-        let gate = ManagerAsyncGate()
+        remoteConfigService.remoteConfigResponses = [
+            .success(makeRemoteConfig(contextKey: "main", identifier: "previous-user-config")),
+            .success(makeRemoteConfig(contextKey: "main", identifier: "new-user-config")),
+        ]
+        let gate = CacheTestGate()
         remoteConfigService.onLoadRemoteConfig = { await gate.wait() }
 
         async let staleLoad: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        try await gate.requireArrivals()
         manager.userDidChange()
 
         // The new user asks while the previous user's request is STILL in
         // flight — that is the only moment the stale task can be joined.
-        remoteConfigService.onLoadRemoteConfig = nil
-        remoteConfigService.remoteConfigResult = makeRemoteConfig(contextKey: "main", identifier: "new-user-config")
         async let freshLoad: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        await gate.open()
+        try await gate.requireArrivals(2)
+        gate.open()
 
         let fresh: Qonversion.RemoteConfig = try await freshLoad
         _ = try? await staleLoad
@@ -550,13 +605,13 @@ final class RemoteConfigManagerTests: XCTestCase {
         // of the public API, which no `catch let error as QonversionError`
         // can classify.
         remoteConfigService.remoteConfigResult = makeRemoteConfig(contextKey: "main", identifier: "previous-user-config")
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         remoteConfigService.onLoadRemoteConfig = { await gate.wait() }
 
         async let staleLoad: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        try await gate.requireArrivals()
         manager.userDidChange()
-        await gate.open()
+        gate.open()
 
         do {
             _ = try await staleLoad
@@ -574,13 +629,13 @@ final class RemoteConfigManagerTests: XCTestCase {
         // bundled config for a user that is no longer current.
         stubFallbackConfigs()
         remoteConfigService.remoteConfigResult = makeRemoteConfig(contextKey: "main", identifier: "previous-user-config")
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         remoteConfigService.onLoadRemoteConfig = { await gate.wait() }
 
         async let staleLoad: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        try await gate.requireArrivals()
         manager.userDidChange()
-        await gate.open()
+        gate.open()
 
         do {
             _ = try await staleLoad
@@ -630,13 +685,13 @@ final class RemoteConfigManagerTests: XCTestCase {
         remoteConfigService.remoteConfigListResult = Qonversion.RemoteConfigList(remoteConfigs: [
             makeRemoteConfig(contextKey: "main", identifier: "previous-user-config"),
         ])
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         remoteConfigService.onLoadRemoteConfigList = { await gate.wait() }
 
         async let staleLoad: Qonversion.RemoteConfigList = manager.loadRemoteConfigList()
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        try await gate.requireArrivals()
         manager.userDidChange()
-        await gate.open()
+        gate.open()
 
         do {
             _ = try await staleLoad
@@ -652,13 +707,13 @@ final class RemoteConfigManagerTests: XCTestCase {
         remoteConfigService.remoteConfigListResult = Qonversion.RemoteConfigList(remoteConfigs: [
             makeRemoteConfig(contextKey: "main", identifier: "previous-user-config"),
         ])
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         remoteConfigService.onLoadRemoteConfigList = { await gate.wait() }
 
         async let staleLoad: Qonversion.RemoteConfigList = manager.loadRemoteConfigList(contextKeys: ["main"], includeEmptyContextKey: false)
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        try await gate.requireArrivals()
         manager.userDidChange()
-        await gate.open()
+        gate.open()
 
         do {
             _ = try await staleLoad
@@ -697,18 +752,19 @@ final class RemoteConfigManagerTests: XCTestCase {
             .success(makeRemoteConfig(contextKey: "main", identifier: "pre-attach")),
             .success(makeRemoteConfig(contextKey: "main", identifier: "post-attach")),
         ]
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         holdLoadCall(1, on: gate)
 
         async let staleLoad: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        await waitForLoadCalls(1)
+        defer { gate.open() }
+        try await gate.requireArrivals()
         try await manager.attachUserToRemoteConfig(id: "rc-1")
 
         // The host redraws right after the successful attach, while the
         // pre-attach request is still in flight.
         async let freshLoad: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        await gate.open()
+        try await joins.requireArrivals()
+        gate.open()
 
         let results: [Qonversion.RemoteConfig] = try await [staleLoad, freshLoad]
 
@@ -719,16 +775,8 @@ final class RemoteConfigManagerTests: XCTestCase {
 
     // MARK: - invalidateRemoteConfigsCache (6.x parity, DEV-1236 / DEV-2301)
 
-    /// Waits until the service has seen `count` single-config requests.
-    private func waitForLoadCalls(_ count: Int, timeout: TimeInterval = 3.0) async {
-        let deadline = Date().addingTimeInterval(timeout)
-        while remoteConfigService.loadRemoteConfigContextKeys.count < count && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-    }
-
     /// Holds the N-th single-config request (1-based) open on `gate`.
-    private func holdLoadCall(_ index: Int, on gate: ManagerAsyncGate) {
+    private func holdLoadCall(_ index: Int, on gate: CacheTestGate) {
         let previous: (() async -> Void)? = remoteConfigService.onLoadRemoteConfig
         remoteConfigService.onLoadRemoteConfig = { [weak service = remoteConfigService] in
             if service?.loadRemoteConfigContextKeys.count == index {
@@ -793,19 +841,20 @@ final class RemoteConfigManagerTests: XCTestCase {
             .success(makeRemoteConfig(contextKey: "main", identifier: "superseded")),
             .success(makeRemoteConfig(contextKey: "main", identifier: "fresh")),
         ]
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         holdLoadCall(1, on: gate)
 
         async let starter: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        await waitForLoadCalls(1)
+        try await gate.requireArrivals()
+        defer { gate.open() }
         async let earlyJoiner: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        try await joins.requireArrivals()
 
         manager.invalidateRemoteConfigsCache()
 
         async let lateJoiner: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        await gate.open()
+        try await joins.requireArrivals(2)
+        gate.open()
 
         let results: [Qonversion.RemoteConfig] = try await [starter, earlyJoiner, lateJoiner]
 
@@ -823,7 +872,7 @@ final class RemoteConfigManagerTests: XCTestCase {
             .success(makeRemoteConfig(contextKey: "main", identifier: "superseded")),
             .success(makeRemoteConfig(contextKey: "main", identifier: "fresh")),
         ]
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         let order = OrderRecorder()
         userPropertiesManager.onSendProperties = { await order.record("flush") }
         remoteConfigService.onLoadRemoteConfig = { [weak service = remoteConfigService] in
@@ -832,9 +881,9 @@ final class RemoteConfigManagerTests: XCTestCase {
         }
 
         async let load: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        await waitForLoadCalls(1)
+        try await gate.requireArrivals()
         manager.invalidateRemoteConfigsCache()
-        await gate.open()
+        gate.open()
         _ = try await load
 
         let events: [String] = await order.events
@@ -847,15 +896,16 @@ final class RemoteConfigManagerTests: XCTestCase {
             .success(makeRemoteConfig(contextKey: "main", identifier: "superseded")),
             .failure(MockError.stubbed),
         ]
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         holdLoadCall(1, on: gate)
 
         async let starter: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        await waitForLoadCalls(1)
+        try await gate.requireArrivals()
         manager.invalidateRemoteConfigsCache()
+        defer { gate.open() }
         async let lateJoiner: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        await gate.open()
+        try await joins.requireArrivals()
+        gate.open()
 
         let results: [Qonversion.RemoteConfig] = try await [starter, lateJoiner]
         XCTAssertEqual(results.map { $0.source?.identifier }, ["superseded", "superseded"],
@@ -873,13 +923,13 @@ final class RemoteConfigManagerTests: XCTestCase {
             .success(makeRemoteConfig(contextKey: "main", identifier: "superseded")),
             .failure(retriableError()),
         ]
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         holdLoadCall(1, on: gate)
 
         async let load: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        await waitForLoadCalls(1)
+        try await gate.requireArrivals()
         manager.invalidateRemoteConfigsCache()
-        await gate.open()
+        gate.open()
 
         let config: Qonversion.RemoteConfig = try await load
         XCTAssertEqual(config.source?.identifier, "superseded",
@@ -892,20 +942,27 @@ final class RemoteConfigManagerTests: XCTestCase {
             .success(makeRemoteConfig(contextKey: "main", identifier: "reissued")),
             .success(makeRemoteConfig(contextKey: "main", identifier: "after-second-invalidation")),
         ]
-        let firstGate = ManagerAsyncGate()
-        let secondGate = ManagerAsyncGate()
+        let firstGate = CacheTestGate()
+        let secondGate = CacheTestGate()
         holdLoadCall(1, on: firstGate)
         holdLoadCall(2, on: secondGate)
 
         async let starter: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        await waitForLoadCalls(1)
+        try await firstGate.requireArrivals()
         manager.invalidateRemoteConfigsCache()
-        await firstGate.open()
-        await waitForLoadCalls(2)
+        firstGate.open()
+        try await secondGate.requireArrivals()
 
         manager.invalidateRemoteConfigsCache()
-        let newCaller: Qonversion.RemoteConfig = try await manager.loadRemoteConfig(contextKey: "main")
-        await secondGate.open()
+        let completed = CacheTestGate()
+        async let fresh: Qonversion.RemoteConfig = {
+            defer { completed.signal() }
+            return try await self.manager.loadRemoteConfig(contextKey: "main")
+        }()
+        defer { secondGate.open() }
+        try await completed.requireArrivals()
+        secondGate.open()
+        let newCaller = try await fresh
         let starterResult: Qonversion.RemoteConfig = try await starter
 
         XCTAssertEqual(newCaller.source?.identifier, "after-second-invalidation",
@@ -920,14 +977,14 @@ final class RemoteConfigManagerTests: XCTestCase {
 
     func testAnInvalidationBeforeTheRequestIsSentCostsNoReissue() async throws {
         remoteConfigService.remoteConfigResult = makeRemoteConfig(contextKey: "main", identifier: "fresh")
-        let flushGate = ManagerAsyncGate()
+        let flushGate = CacheTestGate()
         userPropertiesManager.onSendProperties = { await flushGate.wait() }
 
         async let load: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        try await flushGate.requireArrivals()
         XCTAssertTrue(remoteConfigService.loadRemoteConfigContextKeys.isEmpty, "the request must still be held behind the flush")
         manager.invalidateRemoteConfigsCache()
-        await flushGate.open()
+        flushGate.open()
 
         let config: Qonversion.RemoteConfig = try await load
         XCTAssertEqual(config.source?.identifier, "fresh")
@@ -940,14 +997,14 @@ final class RemoteConfigManagerTests: XCTestCase {
     func testAUserSwitchAfterTheInvalidationStillCancelsTheLoadWithoutAReissue() async throws {
         stubFallbackConfigs()
         remoteConfigService.remoteConfigResult = makeRemoteConfig(contextKey: "main", identifier: "previous-user-config")
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         holdLoadCall(1, on: gate)
 
         async let load: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        await waitForLoadCalls(1)
+        try await gate.requireArrivals()
         manager.invalidateRemoteConfigsCache()
         manager.userDidChange()
-        await gate.open()
+        gate.open()
 
         do {
             let config: Qonversion.RemoteConfig = try await load
@@ -966,18 +1023,18 @@ final class RemoteConfigManagerTests: XCTestCase {
             .success(makeRemoteConfig(contextKey: "main", identifier: "superseded")),
             .success(makeRemoteConfig(contextKey: "main", identifier: "reissued-for-previous-user")),
         ]
-        let firstGate = ManagerAsyncGate()
-        let secondGate = ManagerAsyncGate()
+        let firstGate = CacheTestGate()
+        let secondGate = CacheTestGate()
         holdLoadCall(1, on: firstGate)
         holdLoadCall(2, on: secondGate)
 
         async let load: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        await waitForLoadCalls(1)
+        try await firstGate.requireArrivals()
         manager.invalidateRemoteConfigsCache()
-        await firstGate.open()
-        await waitForLoadCalls(2)
+        firstGate.open()
+        try await secondGate.requireArrivals()
         manager.userDidChange()
-        await secondGate.open()
+        secondGate.open()
 
         do {
             let config: Qonversion.RemoteConfig = try await load
@@ -993,14 +1050,15 @@ final class RemoteConfigManagerTests: XCTestCase {
         remoteConfigService.remoteConfigListResult = Qonversion.RemoteConfigList(remoteConfigs: [
             makeRemoteConfig(contextKey: "main", identifier: "superseded-list"),
         ])
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         remoteConfigService.onLoadRemoteConfigList = { await gate.wait() }
 
         async let allList: Qonversion.RemoteConfigList = manager.loadRemoteConfigList()
+        try await gate.requireArrivals()
         async let keyedList: Qonversion.RemoteConfigList = manager.loadRemoteConfigList(contextKeys: ["main"], includeEmptyContextKey: false)
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        try await gate.requireArrivals(2)
         manager.invalidateRemoteConfigsCache()
-        await gate.open()
+        gate.open()
 
         let lists: [Qonversion.RemoteConfigList] = try await [allList, keyedList]
         XCTAssertEqual(lists.map { $0.remoteConfigs.map { $0.source?.identifier } }, [["superseded-list"], ["superseded-list"]],
@@ -1042,15 +1100,16 @@ final class RemoteConfigManagerTests: XCTestCase {
                 .success(makeRemoteConfig(contextKey: key, identifier: "pre-change")),
                 .success(makeRemoteConfig(contextKey: key, identifier: "post-change")),
             ]
-            let gate = ManagerAsyncGate()
+            let gate = CacheTestGate()
             remoteConfigService.onLoadRemoteConfig = { [weak service = remoteConfigService] in
                 if service?.loadRemoteConfigContextKeys.count == callsBefore + 1 { await gate.wait() }
             }
 
             async let load: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: key)
-            await waitForLoadCalls(callsBefore + 1)
+            defer { gate.open() }
+            try await gate.requireArrivals()
             try await operation()
-            await gate.open()
+            gate.open()
 
             let config: Qonversion.RemoteConfig = try await load
             XCTAssertEqual(config.source?.identifier, "post-change", "\(name): the in-flight load re-issues after the change")
@@ -1075,13 +1134,14 @@ final class RemoteConfigManagerTests: XCTestCase {
         remoteConfigService.remoteConfigListResult = Qonversion.RemoteConfigList(remoteConfigs: [
             makeRemoteConfig(contextKey: "main", identifier: "pre-attach-list"),
         ])
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         remoteConfigService.onLoadRemoteConfigList = { await gate.wait() }
 
         async let list: Qonversion.RemoteConfigList = manager.loadRemoteConfigList(contextKeys: ["main"], includeEmptyContextKey: false)
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        defer { gate.open() }
+        try await gate.requireArrivals()
         try await manager.attachUserToRemoteConfig(id: "rc-1")
-        await gate.open()
+        gate.open()
 
         let delivered: Qonversion.RemoteConfigList = try await list
         XCTAssertEqual(delivered.remoteConfigs.map { $0.source?.identifier }, ["pre-attach-list"],
@@ -1097,13 +1157,13 @@ final class RemoteConfigManagerTests: XCTestCase {
     /// Drives one load through an invalidation (re-issue starts) and a second
     /// invalidation that deregisters the re-issue while its request is on the
     /// wire, then switches the user. `reissue` answers the re-issued request.
-    private func loadDeregisteredByTwoInvalidationsThenSwitchUser(reissue: Result<Qonversion.RemoteConfig, Error>, reissueWasCancelled: CancellationProbe) async -> Result<Qonversion.RemoteConfig, Error> {
+    private func loadDeregisteredByTwoInvalidationsThenSwitchUser(reissue: Result<Qonversion.RemoteConfig, Error>, reissueWasCancelled: CancellationProbe) async throws -> Result<Qonversion.RemoteConfig, Error> {
         remoteConfigService.remoteConfigResponses = [
             .success(makeRemoteConfig(contextKey: "main", identifier: "superseded")),
             reissue,
         ]
-        let firstGate = ManagerAsyncGate()
-        let secondGate = ManagerAsyncGate()
+        let firstGate = CacheTestGate()
+        let secondGate = CacheTestGate()
         remoteConfigService.onLoadRemoteConfig = { [weak service = remoteConfigService] in
             switch service?.loadRemoteConfigContextKeys.count {
             case 1:
@@ -1117,13 +1177,13 @@ final class RemoteConfigManagerTests: XCTestCase {
         }
 
         let load = Task { try await self.manager.loadRemoteConfig(contextKey: "main") }
-        await waitForLoadCalls(1)
+        try await firstGate.requireArrivals()
         manager.invalidateRemoteConfigsCache()
-        await firstGate.open()
-        await waitForLoadCalls(2)
+        firstGate.open()
+        try await secondGate.requireArrivals()
         manager.invalidateRemoteConfigsCache()
         manager.userDidChange()
-        await secondGate.open()
+        secondGate.open()
 
         return await load.result
     }
@@ -1142,7 +1202,7 @@ final class RemoteConfigManagerTests: XCTestCase {
     func testAUserSwitchCancelsAReissueThatTwoInvalidationsDeregistered() async throws {
         let probe = CancellationProbe()
 
-        let result = await loadDeregisteredByTwoInvalidationsThenSwitchUser(
+        let result = try await loadDeregisteredByTwoInvalidationsThenSwitchUser(
             reissue: .success(makeRemoteConfig(contextKey: "main", identifier: "reissued-for-previous-user")),
             reissueWasCancelled: probe
         )
@@ -1156,7 +1216,7 @@ final class RemoteConfigManagerTests: XCTestCase {
     func testAFailedDeregisteredReissueAfterAUserSwitchServesNeitherBaselineNorFallback() async throws {
         stubFallbackConfigs()
 
-        let result = await loadDeregisteredByTwoInvalidationsThenSwitchUser(
+        let result = try await loadDeregisteredByTwoInvalidationsThenSwitchUser(
             reissue: .failure(retriableError()),
             reissueWasCancelled: CancellationProbe()
         )
@@ -1169,13 +1229,13 @@ final class RemoteConfigManagerTests: XCTestCase {
         // before URLSession sees the cancel.
         stubFallbackConfigs()
         remoteConfigService.remoteConfigResponses = [.failure(retriableError())]
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         holdLoadCall(1, on: gate)
 
         let load = Task { try await self.manager.loadRemoteConfig(contextKey: "main") }
-        await waitForLoadCalls(1)
+        try await gate.requireArrivals()
         manager.userDidChange()
-        await gate.open()
+        gate.open()
 
         assertAbandoned(await load.result, "a failure that outlived its user must not be answered by the fallback")
     }
@@ -1183,17 +1243,15 @@ final class RemoteConfigManagerTests: XCTestCase {
     func testAListFailingAfterAUserSwitchIsNotAnsweredFromTheBundledFallback() async throws {
         stubFallbackConfigs()
         remoteConfigService.error = retriableError()
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         remoteConfigService.onLoadRemoteConfigList = { await gate.wait() }
 
         let allList = Task { try await self.manager.loadRemoteConfigList() }
+        try await gate.requireArrivals()
         let keyedList = Task { try await self.manager.loadRemoteConfigList(contextKeys: ["main"], includeEmptyContextKey: false) }
-        let deadline = Date().addingTimeInterval(3.0)
-        while remoteConfigService.loadListCallsCount + remoteConfigService.loadListContextKeysArgs.count < 2 && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
+        try await gate.requireArrivals(2)
         manager.userDidChange()
-        await gate.open()
+        gate.open()
 
         for result in [await allList.result, await keyedList.result] {
             switch result {
@@ -1263,13 +1321,13 @@ final class RemoteConfigManagerTests: XCTestCase {
             .success(makeRemoteConfig(contextKey: "main", identifier: "superseded")),
             .failure(localRateLimitError()),
         ]
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         holdLoadCall(1, on: gate)
 
         async let load: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        await waitForLoadCalls(1)
+        try await gate.requireArrivals()
         manager.invalidateRemoteConfigsCache()
-        await gate.open()
+        gate.open()
 
         let config: Qonversion.RemoteConfig = try await load
         XCTAssertEqual(config.source?.identifier, "superseded")
@@ -1295,13 +1353,13 @@ final class RemoteConfigManagerTests: XCTestCase {
             .success(makeRemoteConfig(contextKey: "main", identifier: "pre-identify")),
             .success(makeRemoteConfig(contextKey: "main", identifier: "post-identify")),
         ]
-        let gate = ManagerAsyncGate()
+        let gate = CacheTestGate()
         holdLoadCall(1, on: gate)
 
         async let load: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        await waitForLoadCalls(1)
+        try await gate.requireArrivals()
         manager.userIdentityDidChange()
-        await gate.open()
+        gate.open()
 
         let config: Qonversion.RemoteConfig = try await load
         XCTAssertEqual(config.source?.identifier, "post-identify")
@@ -1366,29 +1424,72 @@ final class RemoteConfigManagerTests: XCTestCase {
     }
 }
 
-/// A reusable async gate: wait() suspends until open() is called.
-private actor ManagerGateStorage {
-    var isOpen = false
-    var waiters: [CheckedContinuation<Void, Never>] = []
-
-    func open() {
-        isOpen = true
-        waiters.forEach { $0.resume() }
-        waiters.removeAll()
-    }
-
-    func wait() async {
-        if isOpen { return }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
+/// Shared by the cache tests. Checkpoints stop the test before it mutates
+/// state, and a separate deadline releases even an abandoned request.
+func requireCacheCheckpoint(file: StaticString = #filePath, line: UInt = #line, _ reached: () -> Bool) async throws {
+    let deadline = DispatchTime.now() + 3
+    while !reached() {
+        guard DispatchTime.now() < deadline else {
+            XCTFail("Cache checkpoint was not reached", file: file, line: line)
+            throw MockError.stubbed
         }
+        try await Task.sleep(nanoseconds: 1_000_000)
     }
 }
 
-private final class ManagerAsyncGate: @unchecked Sendable {
-    private let storage = ManagerGateStorage()
-    func open() async { await storage.open() }
-    func wait() async { await storage.wait() }
+final class CacheTestGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var arrivals = 0
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        lock.withLock { arrivals += 1 }
+    }
+
+    func requireArrivals(_ count: Int = 1, file: StaticString = #filePath, line: UInt = #line) async throws {
+        do {
+            try await requireCacheCheckpoint(file: file, line: line) {
+                lock.withLock { arrivals >= count }
+            }
+        } catch {
+            open()
+            throw error
+        }
+    }
+
+    func wait(file: StaticString = #filePath, line: UInt = #line) async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            arrivals += 1
+            if isOpen {
+                lock.unlock()
+                continuation.resume()
+                return
+            }
+            waiters.append(continuation)
+            lock.unlock()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self] in
+                self?.release {
+                    XCTFail("Cache request was never released", file: file, line: line)
+                }
+            }
+        }
+    }
+
+    func open() {
+        release()
+    }
+
+    private func release(onTimeout: (() -> Void)? = nil) {
+        lock.lock()
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        lock.unlock()
+        if !pending.isEmpty { onTimeout?() }
+        pending.forEach { $0.resume() }
+    }
 }
 
 /// Records event ordering across concurrent async hooks.

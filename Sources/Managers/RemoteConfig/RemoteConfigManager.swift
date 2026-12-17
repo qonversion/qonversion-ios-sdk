@@ -19,6 +19,9 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
     private let userPropertiesManager: UserPropertiesManagerInterface
     private let fallbackService: FallbackServiceInterface
     private let logger: LoggerWrapper
+    // Optional synchronization points for race tests. Both run outside the lock.
+    private let beforeCacheLookup: (@Sendable () async -> Void)?
+    private let onLoadJoined: (@Sendable () -> Void)?
 
     private let lock = NSLock()
     private var loadedConfigs: [String: Qonversion.RemoteConfig] = [:]
@@ -55,12 +58,22 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
         }
     }
 
-    init(remoteConfigService: RemoteConfigServiceInterface, userManager: UserManagerInterface, userPropertiesManager: UserPropertiesManagerInterface, fallbackService: FallbackServiceInterface, logger: LoggerWrapper) {
+    init(
+        remoteConfigService: RemoteConfigServiceInterface,
+        userManager: UserManagerInterface,
+        userPropertiesManager: UserPropertiesManagerInterface,
+        fallbackService: FallbackServiceInterface,
+        logger: LoggerWrapper,
+        beforeCacheLookup: (@Sendable () async -> Void)? = nil,
+        onLoadJoined: (@Sendable () -> Void)? = nil
+    ) {
         self.remoteConfigService = remoteConfigService
         self.userManager = userManager
         self.userPropertiesManager = userPropertiesManager
         self.fallbackService = fallbackService
         self.logger = logger
+        self.beforeCacheLookup = beforeCacheLookup
+        self.onLoadJoined = onLoadJoined
     }
 
     /// A config requested while an identify is switching the uid would belong
@@ -85,13 +98,15 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
 
         do {
             try await awaitUserStability()
-            userGeneration = currentUserGeneration()
+            let generation = currentUserGeneration()
+            userGeneration = generation
 
-            if let cached: Qonversion.RemoteConfig = cachedConfig(for: finalKey) {
+            await beforeCacheLookup?()
+            if let cached: Qonversion.RemoteConfig = try cachedConfig(for: finalKey, user: generation) {
                 return cached
             }
 
-            let config: Qonversion.RemoteConfig = try await joinedLoadTask(for: finalKey, contextKey: contextKey).value
+            let config: Qonversion.RemoteConfig = try await joinedLoadTask(for: finalKey, contextKey: contextKey, user: generation).value
             try ensureCurrentUser(userGeneration)
             return config
         } catch {
@@ -106,13 +121,18 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
         }
     }
 
-    private func joinedLoadTask(for key: String, contextKey: String?) -> Task<Qonversion.RemoteConfig, Error> {
+    private func joinedLoadTask(for key: String, contextKey: String?, user: Int) throws -> Task<Qonversion.RemoteConfig, Error> {
         lock.lock()
-        defer { lock.unlock() }
-
-        if let task: Task<Qonversion.RemoteConfig, Error> = loadTasks[key]?.task {
+        guard user == userGeneration else {
+            lock.unlock()
+            throw CancellationError()
+        }
+        if let task = loadTasks[key]?.task {
+            lock.unlock()
+            onLoadJoined?()
             return task
         }
+        defer { lock.unlock() }
 
         let entry = LoadEntry(userGeneration: userGeneration)
         let task = Task { [weak self] () throws -> Qonversion.RemoteConfig in
@@ -196,9 +216,10 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
         liveLoads[ObjectIdentifier(entry)] = nil
     }
 
-    private func cachedConfig(for key: String) -> Qonversion.RemoteConfig? {
+    private func cachedConfig(for key: String, user: Int) throws -> Qonversion.RemoteConfig? {
         lock.lock()
         defer { lock.unlock() }
+        guard user == userGeneration else { throw CancellationError() }
         return loadedConfigs[key]
     }
 
@@ -241,10 +262,12 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
 
         do {
             try await awaitUserStability()
-            userGeneration = currentUserGeneration()
+            let generation = currentUserGeneration()
+            userGeneration = generation
 
             if let cachedKeys {
-                let cached: [Qonversion.RemoteConfig] = cachedConfigs(for: cachedKeys)
+                await beforeCacheLookup?()
+                let cached: [Qonversion.RemoteConfig] = try cachedConfigs(for: cachedKeys, user: generation)
                 if cached.count == cachedKeys.count {
                     return Qonversion.RemoteConfigList(remoteConfigs: cached)
                 }
@@ -265,9 +288,10 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
         }
     }
 
-    private func cachedConfigs(for contextKeys: [String]) -> [Qonversion.RemoteConfig] {
+    private func cachedConfigs(for contextKeys: [String], user: Int) throws -> [Qonversion.RemoteConfig] {
         lock.lock()
         defer { lock.unlock() }
+        guard user == userGeneration else { throw CancellationError() }
         return contextKeys.compactMap { loadedConfigs[$0] }
     }
 

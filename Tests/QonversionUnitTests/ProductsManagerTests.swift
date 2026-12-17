@@ -17,6 +17,8 @@ final class ProductsManagerTests: XCTestCase {
     private var fallbackService: MockFallbackService!
     private var manager: ProductsManager!
 
+    private let clock = CatalogTestClock()
+    private let joins = CacheTestGate()
     private let apiKey: String = "test_api_key"
 
     /// The key the manager persists the catalog under — scoped by apiKey.
@@ -39,7 +41,9 @@ final class ProductsManagerTests: XCTestCase {
             localStorage: localStorage,
             fallbackService: fallbackService,
             logger: LoggerWrapper(),
-            catalogCacheLifetime: catalogCacheLifetime
+            catalogCacheLifetime: catalogCacheLifetime,
+            now: { [clock] in clock.now },
+            onLoadJoined: { [joins] in joins.signal() }
         )
     }
 
@@ -52,13 +56,6 @@ final class ProductsManagerTests: XCTestCase {
         super.tearDown()
     }
 
-    private func waitUntil(timeout: TimeInterval = 3.0, _ condition: @escaping () -> Bool) async {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !condition() && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 20_000_000)
-        }
-    }
-
     // MARK: - Helpers
 
     private func makeProduct(qonversionId: String = "q_main", storeId: String = "store_main") -> Qonversion.Product {
@@ -67,14 +64,15 @@ final class ProductsManagerTests: XCTestCase {
 
     func testConcurrentProductsCallsShareOneRound() async throws {
         productsService.productsResult = [makeProduct()]
-        let gate = ProductsAsyncGate()
+        let gate = CacheTestGate()
         productsService.onProducts = { await gate.wait() }
 
         async let first = manager.products()
-        await waitUntil { self.productsService.productsCallsCount >= 1 }
+        try await gate.requireArrivals()
         async let second = manager.products()
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        await gate.open()
+        defer { gate.open() }
+        try await joins.requireArrivals()
+        gate.open()
         _ = try await first
         _ = try await second
 
@@ -171,14 +169,98 @@ final class ProductsManagerTests: XCTestCase {
     // expiry existed.
     func testProductsServesTheStaleCatalogWhenTheRefreshFails() async throws {
         let manager = makeManager(catalogCacheLifetime: 0)
-        productsService.productsResult = [makeProduct()]
-        _ = try await manager.products()
-
+        // Memory only, so the persisted fallback cannot mask a regression.
+        manager.loadedProducts = [makeProduct()]
         productsService.error = QonversionError(type: .invalidResponse, message: nil, error: nil)
         let result = try await manager.products()
 
         XCTAssertEqual(result.count, 1, "the previously loaded catalog must still be served")
         XCTAssertEqual(result.first?.qonversionId, "q_main")
+    }
+
+    func testCatalogAndPermissionsExpireAtTheSameElapsedTimeBoundary() async throws {
+        productsService.productsResult = [makeProduct(qonversionId: "old")]
+        productsService.productPermissionsResult = ["old": ["premium"]]
+        _ = try await manager.products()
+        await manager.loadProductPermissions()
+
+        productsService.productsResult = [makeProduct(qonversionId: "new")]
+        productsService.productPermissionsResult = ["new": ["premium"]]
+        clock.advance(59)
+        let before = try await manager.products()
+        let oldMapping = await manager.productPermissions()
+        XCTAssertEqual(before.map(\.qonversionId), ["old"])
+        XCTAssertEqual(oldMapping, ["old": ["premium"]])
+
+        clock.advance(1)
+        let after = try await manager.products()
+        let newMapping = await manager.productPermissions()
+        XCTAssertEqual(after.map(\.qonversionId), ["new"])
+        XCTAssertEqual(newMapping, ["new": ["premium"]])
+        XCTAssertEqual(productsService.productsCallsCount, 2)
+        XCTAssertEqual(productsService.productPermissionsCallsCount, 2)
+    }
+
+    func testFailedMappingRefreshIsThrottledForOneMinuteAndKeepsTheOldMapping() async {
+        productsService.productPermissionsResult = ["pro": ["old"]]
+        await manager.loadProductPermissions()
+        clock.advance(60)
+        productsService.productPermissionsError = MockError.stubbed
+        let stale = await manager.productPermissions()
+        XCTAssertEqual(stale, ["pro": ["old"]])
+        XCTAssertEqual(productsService.productPermissionsCallsCount, 2)
+
+        productsService.productPermissionsError = nil
+        productsService.productPermissionsResult = ["pro": ["new"]]
+        clock.advance(59)
+        let throttled = await manager.productPermissions()
+        XCTAssertEqual(throttled, stale)
+        XCTAssertEqual(productsService.productPermissionsCallsCount, 2)
+        clock.advance(1)
+        let refreshed = await manager.productPermissions()
+        XCTAssertEqual(refreshed, ["pro": ["new"]])
+    }
+
+    func testFailedRefreshCannotReturnAnExpiredCatalogAfterUserChange() async throws {
+        manager.loadedProducts = [makeProduct(qonversionId: "old")]
+        clock.advance(60)
+        productsService.error = QonversionError(type: .productsLoadingFailed)
+        let gate = CacheTestGate()
+        productsService.onProducts = { await gate.wait() }
+        async let load = manager.products()
+        try await gate.requireArrivals()
+        manager.userDidChange()
+        manager.loadedProducts = [makeProduct(qonversionId: "new")]
+        gate.open()
+        do {
+            _ = try await load
+            XCTFail("The expired catalog belonged to the previous user")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .productsLoadingFailed)
+        }
+        XCTAssertEqual(manager.loadedProducts.map(\.qonversionId), ["new"])
+    }
+
+    func testFailedRefreshCannotReturnPricesFromThePreviousStorefront() async throws {
+        manager.loadedProducts = [makeProduct()]
+        clock.advance(60)
+        manager.startObservingStorefrontChanges()
+        try await requireCacheCheckpoint { self.storeKitFacade.hasStorefrontSubscriber }
+        productsService.error = QonversionError(type: .productsLoadingFailed)
+        let gate = CacheTestGate()
+        productsService.onProducts = { await gate.wait() }
+        async let load = manager.products()
+        defer { gate.open() }
+        try await gate.requireArrivals()
+        storeKitFacade.emitStorefrontChange()
+        try await requireCacheCheckpoint { self.manager.loadedProducts.isEmpty }
+        gate.open()
+        do {
+            _ = try await load
+            XCTFail("The expired prices belonged to the previous storefront")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .productsLoadingFailed)
+        }
     }
 
     // MARK: - Store products request
@@ -542,17 +624,18 @@ final class ProductsManagerTests: XCTestCase {
     // then is that other user's — it must not be served.
     func testAUserSwitchDuringTheRequestBlocksThePersistedFallback() async throws {
         productsService.error = QonversionError(type: .productsLoadingFailed)
-        let gate = ProductsAsyncGate()
+        let gate = CacheTestGate()
         productsService.onProducts = { await gate.wait() }
 
         async let staleLoad: [Qonversion.Product] = manager.products()
-        await waitUntil { self.productsService.productsCallsCount >= 1 }
+        try await gate.requireArrivals()
         manager.userDidChange()
         // The new user's own load persists ITS catalog under the same key
         // while the previous user's request is still in flight.
         let otherUsersCatalog: [Qonversion.Product] = [makeProduct(qonversionId: "q_other_user", storeId: "store_other_user")]
+        defer { gate.open() }
         try localStorage.set(otherUsersCatalog, forKey: productsKey)
-        await gate.open()
+        gate.open()
 
         do {
             let result: [Qonversion.Product] = try await staleLoad
@@ -571,15 +654,16 @@ final class ProductsManagerTests: XCTestCase {
             products: [makeProduct(qonversionId: "q_fallback", storeId: "store_fallback")],
             productsPermissions: nil
         )
-        let gate = ProductsAsyncGate()
+        let gate = CacheTestGate()
         productsService.onProducts = { await gate.wait() }
 
         async let staleLoad: [Qonversion.Product] = manager.products()
-        await waitUntil { self.productsService.productsCallsCount >= 1 }
+        try await gate.requireArrivals()
         manager.userDidChange()
         let otherUsersCatalog: [Qonversion.Product] = [makeProduct(qonversionId: "q_other_user", storeId: "store_other_user")]
+        defer { gate.open() }
         try localStorage.set(otherUsersCatalog, forKey: productsKey)
-        await gate.open()
+        gate.open()
 
         let result: [Qonversion.Product] = try await staleLoad
 
@@ -679,16 +763,17 @@ final class ProductsManagerTests: XCTestCase {
         XCTAssertEqual(productsService.productPermissionsCallsCount, 1)
     }
 
-    func testConcurrentMappingLoadsShareOneRequest() async {
+    func testConcurrentMappingLoadsShareOneRequest() async throws {
         productsService.productPermissionsResult = ["pro": ["premium"]]
-        let gate = ProductsAsyncGate()
+        let gate = CacheTestGate()
         productsService.onProductPermissions = { await gate.wait() }
 
         async let first: [String: [String]] = manager.productPermissions()
-        await waitUntil { self.productsService.productPermissionsCallsCount >= 1 }
+        try await gate.requireArrivals()
         async let second: [String: [String]] = manager.productPermissions()
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        await gate.open()
+        defer { gate.open() }
+        try await joins.requireArrivals()
+        gate.open()
 
         let mappings: [[String: [String]]] = await [first, second]
 
@@ -742,6 +827,35 @@ final class ProductsManagerTests: XCTestCase {
 
     // MARK: - User change
 
+    func testIdentifyKeepsProjectIDsForOfflineCalculationButRefreshesThePublicCatalog() async throws {
+        productsService.productsResult = [makeProduct(qonversionId: "project")]
+        _ = try await manager.products()
+        manager.userDidChange()
+
+        XCTAssertTrue(manager.loadedProducts.isEmpty)
+        XCTAssertEqual(manager.cachedProducts().map(\.qonversionId), ["project"])
+        XCTAssertNil(manager.cachedProducts().first?.storeProduct)
+        productsService.productsResult = [makeProduct(qonversionId: "updated")]
+        let refreshed = try await manager.products()
+        XCTAssertEqual(refreshed.map(\.qonversionId), ["updated"])
+        XCTAssertEqual(productsService.productsCallsCount, 2)
+        XCTAssertEqual(manager.cachedProducts().map(\.qonversionId), ["updated"])
+    }
+
+    func testIdentifyBeforeFirstLoadPreservesOnlyLocalProjectIDs() async throws {
+        try localStorage.set([makeProduct(qonversionId: "persisted")], forKey: productsKey)
+        manager.userDidChange()
+        productsService.error = QonversionError(type: .productsLoadingFailed)
+        do {
+            _ = try await manager.products()
+            XCTFail("Public products must not reuse the previous session's snapshot")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .productsLoadingFailed)
+        }
+        XCTAssertEqual(manager.cachedProducts().map(\.qonversionId), ["persisted"])
+        XCTAssertTrue(makeManager(apiKey: "another").cachedProducts().isEmpty)
+    }
+
     func testUserDidChangeClearsLoadedProductsCache() async throws {
         manager.loadedProducts = [makeProduct()]
 
@@ -761,13 +875,13 @@ final class ProductsManagerTests: XCTestCase {
         // personalized) — neither the in-memory cache nor the persisted
         // catalog may end up holding it under the new uid.
         productsService.productsResult = [makeProduct()]
-        let gate = ProductsAsyncGate()
+        let gate = CacheTestGate()
         productsService.onProducts = { await gate.wait() }
 
         async let staleLoad: [Qonversion.Product] = manager.products()
-        await waitUntil { self.productsService.productsCallsCount >= 1 }
+        try await gate.requireArrivals()
         manager.userDidChange()
-        await gate.open()
+        gate.open()
         _ = try? await staleLoad
 
         XCTAssertTrue(manager.loadedProducts.isEmpty, "the previous user's products must not stay cached")
@@ -776,13 +890,13 @@ final class ProductsManagerTests: XCTestCase {
 
     func testUserDidChangeInvalidatesTheInFlightProductsTask() async throws {
         productsService.productsResult = [makeProduct()]
-        let gate = ProductsAsyncGate()
+        let gate = CacheTestGate()
         productsService.onProducts = { await gate.wait() }
 
         async let staleLoad: [Qonversion.Product] = manager.products()
-        await waitUntil { self.productsService.productsCallsCount >= 1 }
+        try await gate.requireArrivals()
         manager.userDidChange()
-        await gate.open()
+        gate.open()
         _ = try? await staleLoad
 
         productsService.onProducts = nil
@@ -795,17 +909,20 @@ final class ProductsManagerTests: XCTestCase {
         // The load in flight belongs to the previous user; a caller that
         // arrives after the switch must not be served its result.
         productsService.productsResult = [makeProduct(qonversionId: "old", storeId: "store_old")]
-        let gate = ProductsAsyncGate()
+        let gate = CacheTestGate()
         productsService.onProducts = { await gate.wait() }
 
         async let staleLoad: [Qonversion.Product] = manager.products()
-        await waitUntil { self.productsService.productsCallsCount >= 1 }
+        try await gate.requireArrivals()
         manager.userDidChange()
 
         productsService.onProducts = nil
         productsService.productsResult = [makeProduct(qonversionId: "new", storeId: "store_new")]
+        defer { gate.open() }
         let fresh: [Qonversion.Product] = try await manager.products()
-        await gate.open()
+        // The service reads its stub after the hook resumes.
+        productsService.productsResult = [makeProduct(qonversionId: "old", storeId: "store_old")]
+        gate.open()
         _ = try? await staleLoad
 
         XCTAssertEqual(fresh.map(\.qonversionId), ["new"])
@@ -825,51 +942,14 @@ final class ProductsManagerTests: XCTestCase {
     }
 }
 
-/// A reusable async gate: wait() suspends until open() is called.
-private actor ProductsGateStorage {
-    var isOpen = false
-    var waiters: [CheckedContinuation<Void, Never>] = []
+private final class CatalogTestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var time: TimeInterval = 0
 
-    func open() {
-        isOpen = true
-        waiters.forEach { $0.resume() }
-        waiters.removeAll()
-    }
+    var now: TimeInterval { lock.withLock { time } }
 
-    func wait() async {
-        if isOpen { return }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
-        }
-    }
-}
-
-private final class ProductsAsyncGate: @unchecked Sendable {
-    private let storage = ProductsGateStorage()
-    func open() async { await storage.open() }
-    func wait() async { await storage.wait() }
-}
-
-/// Resumes every waiter only once the expected number of them has arrived.
-private actor EligibilityBarrier {
-
-    private let expected: Int
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-
-    init(expected: Int) {
-        self.expected = expected
-    }
-
-    func arriveAndWait() async {
-        if waiters.count + 1 >= expected {
-            waiters.forEach { $0.resume() }
-            waiters.removeAll()
-            return
-        }
-
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
-        }
+    func advance(_ seconds: TimeInterval) {
+        lock.withLock { time += seconds }
     }
 }
 
@@ -902,23 +982,16 @@ final class ProductsStorefrontTests: XCTestCase {
         super.tearDown()
     }
 
-    private func waitUntil(timeout: TimeInterval = 3.0, _ condition: @escaping () -> Bool) async {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !condition() && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 20_000_000)
-        }
-    }
-
     func testStorefrontChangeDropsTheEnrichedCatalog() async throws {
         productsService.productsResult = [Qonversion.Product(qonversionId: "q", storeId: "s")]
         _ = try await manager.products()
         XCTAssertFalse(manager.loadedProducts.isEmpty)
 
         manager.startObservingStorefrontChanges()
-        await waitUntil { self.storeKitFacade.hasStorefrontSubscriber }
+        try await requireCacheCheckpoint { self.storeKitFacade.hasStorefrontSubscriber }
         storeKitFacade.emitStorefrontChange()
 
-        await waitUntil { self.manager.loadedProducts.isEmpty }
+        try await requireCacheCheckpoint { self.manager.loadedProducts.isEmpty }
         XCTAssertTrue(manager.loadedProducts.isEmpty, "prices and offers must be refetched for the new storefront")
     }
 
@@ -926,56 +999,62 @@ final class ProductsStorefrontTests: XCTestCase {
         // The load started before the storefront changed: its prices and
         // offers belong to the old storefront and must never land in the cache
         // the change just dropped.
-        let gate = ProductsAsyncGate()
+        let gate = CacheTestGate()
         productsService.productsResult = [Qonversion.Product(qonversionId: "q", storeId: "s")]
         productsService.onProducts = { await gate.wait() }
         manager.startObservingStorefrontChanges()
-        await waitUntil { self.storeKitFacade.hasStorefrontSubscriber }
+        try await requireCacheCheckpoint { self.storeKitFacade.hasStorefrontSubscriber }
 
-        let loading = Task { try await self.manager.products() }
-        await waitUntil { self.productsService.productsCallsCount == 1 }
+        async let loading = manager.products()
+        defer { gate.open() }
+        try await gate.requireArrivals()
+        // The observer clearing this entry acknowledges the storefront change.
+        manager.loadedProducts = productsService.productsResult
         storeKitFacade.emitStorefrontChange()
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        await gate.open()
-        _ = try? await loading.value
+        try await requireCacheCheckpoint { self.manager.loadedProducts.isEmpty }
+        gate.open()
+        _ = try? await loading
 
         XCTAssertTrue(manager.loadedProducts.isEmpty, "the pre-change catalog must not be cached for the new storefront")
     }
 
     func testALoadStartedAfterTheChangeIsNotJoinedToThePreChangeOne() async throws {
-        let gate = ProductsAsyncGate()
+        let gate = CacheTestGate()
         productsService.productsResult = [Qonversion.Product(qonversionId: "q", storeId: "s")]
         productsService.onProducts = { await gate.wait() }
         manager.startObservingStorefrontChanges()
-        await waitUntil { self.storeKitFacade.hasStorefrontSubscriber }
+        try await requireCacheCheckpoint { self.storeKitFacade.hasStorefrontSubscriber }
 
-        let loading = Task { try await self.manager.products() }
-        await waitUntil { self.productsService.productsCallsCount == 1 }
+        async let loading = manager.products()
+        defer { gate.open() }
+        try await gate.requireArrivals()
+        // The observer clearing this entry acknowledges the storefront change.
+        manager.loadedProducts = productsService.productsResult
         storeKitFacade.emitStorefrontChange()
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        let afterChange = Task { try await self.manager.products() }
-        await gate.open()
-        _ = try? await loading.value
-        _ = try? await afterChange.value
+        try await requireCacheCheckpoint { self.manager.loadedProducts.isEmpty }
+        productsService.onProducts = nil
+        _ = try await manager.products()
+        gate.open()
+        _ = try? await loading
 
         XCTAssertEqual(productsService.productsCallsCount, 2,
                        "a caller arriving after the change must not be served the pre-change load")
     }
 
-    func testEligibilityChecksRunConcurrentlyAndMapEveryProduct() async {
-        // Every product is still asked about — just not one after another.
-        let barrier = EligibilityBarrier(expected: 3)
+    func testEligibilityChecksRunConcurrentlyAndMapEveryProduct() async throws {
+        let gate = CacheTestGate()
         let answers: [String: Bool?] = ["s0": true, "s1": false, "s2": nil]
 
-        let result: [String: Qonversion.IntroEligibilityStatus] = await ProductsManager.introEligibilities(
+        async let checking = ProductsManager.introEligibilities(
             for: ["q0": "s0", "q1": "s1", "q2": "s2"]
         ) { storeId in
-            // Resumes only once all three checks are in flight: a sequential
-            // implementation would deadlock here.
-            await barrier.arriveAndWait()
+            await gate.wait()
             return answers[storeId] ?? nil
         }
 
+        try await gate.requireArrivals(3)
+        gate.open()
+        let result = await checking
         XCTAssertEqual(result["q0"], .eligible)
         XCTAssertEqual(result["q1"], .ineligible)
         XCTAssertEqual(result["q2"], .unknown)

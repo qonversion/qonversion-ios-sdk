@@ -29,6 +29,9 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
     
     private let lock = NSLock()
     private var _loadedProducts: [Qonversion.Product] = []
+    // Only the project ID pairs needed by the local entitlement calculator.
+    // These are never a cache hit or a refresh fallback for products().
+    private var localCatalog: [Qonversion.Product]?
     private var _loadedProductPermissions: [String: [String]]?
     private var _productsTask: Task<[Qonversion.Product], Error>?
     private var _storefrontTask: Task<Void, Never>?
@@ -37,7 +40,7 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
     /// When the last on-demand mapping load was started. The reload is driven
     /// by demand, so a permanently failing backend would otherwise be asked
     /// once per entitlements check.
-    private var lastPermissionsLoadAttempt: Date?
+    private var lastPermissionsLoadAttempt: TimeInterval?
 
     /// Minimum gap between two on-demand mapping loads.
     private static let permissionsReloadInterval: TimeInterval = 60
@@ -58,11 +61,13 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
     /// Injectable so a test can make the catalog expire without waiting a
     /// minute of wall-clock time.
     private let catalogCacheLifetime: TimeInterval
+    private let now: @Sendable () -> TimeInterval
+    private let onLoadJoined: (@Sendable () -> Void)?
 
     /// When the catalog and the mapping were last loaded SUCCESSFULLY — the
     /// attempt timestamps above throttle retries and cannot answer freshness.
-    private var lastProductsLoadedAt: Date?
-    private var lastPermissionsLoadedAt: Date?
+    private var lastProductsLoadedAt: TimeInterval?
+    private var lastPermissionsLoadedAt: TimeInterval?
 
     /// Bumped on every user switch: a load started for the previous user must
     /// not cache or persist its catalog for the new one.
@@ -81,11 +86,21 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
             // Assigning the catalog declares it current: without this the next
             // read would find it expired and go back to the backend, throwing
             // away what was just handed over.
-            lastProductsLoadedAt = newValue.isEmpty ? nil : Date()
+            lastProductsLoadedAt = newValue.isEmpty ? nil : now()
         }
     }
     
-    init(apiKey: String, productsService: ProductsServiceInterface, storeKitFacade: StoreKitFacadeInterface, localStorage: LocalStorageInterface, fallbackService: FallbackServiceInterface, logger: LoggerWrapper, catalogCacheLifetime: TimeInterval = ProductsManager.defaultCatalogCacheLifetime) {
+    init(
+        apiKey: String,
+        productsService: ProductsServiceInterface,
+        storeKitFacade: StoreKitFacadeInterface,
+        localStorage: LocalStorageInterface,
+        fallbackService: FallbackServiceInterface,
+        logger: LoggerWrapper,
+        catalogCacheLifetime: TimeInterval = ProductsManager.defaultCatalogCacheLifetime,
+        now: @escaping @Sendable () -> TimeInterval = { TimeInterval(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000 },
+        onLoadJoined: (@Sendable () -> Void)? = nil
+    ) {
         self.productsKey = Constants.productsKey.rawValue + "." + apiKey
         self.productsService = productsService
         self.storeKitFacade = storeKitFacade
@@ -93,20 +108,20 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
         self.fallbackService = fallbackService
         self.logger = logger
         self.catalogCacheLifetime = catalogCacheLifetime
+        self.now = now
+        self.onLoadJoined = onLoadJoined
     }
     
     func cachedProducts() -> [Qonversion.Product] {
-        if !loadedProducts.isEmpty {
-            return loadedProducts
-        }
+        lock.lock()
+        let loaded = _loadedProducts
+        let catalog = loaded.isEmpty ? localCatalog ?? persistedCatalog() : nil
+        lock.unlock()
 
-        // Persisted catalog first, bundled fallback second. Every path serving
-        // a catalog reports its unpriceable rows, so the warning does not
-        // depend on which call happened to run first.
-        if let persisted: [Qonversion.Product] = persistedCatalog(), !persisted.isEmpty {
-            reportProductsWithoutStoreId(persisted)
-
-            return persisted
+        if !loaded.isEmpty { return loaded }
+        if let catalog, !catalog.isEmpty {
+            reportProductsWithoutStoreId(catalog)
+            return catalog
         }
 
         let fallbackProducts: [Qonversion.Product] = fallbackService.obtainFallbackData()?.products ?? []
@@ -120,28 +135,39 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
     }
 
     func loadProductPermissions() async {
-        // Single-flight: the launch refresh and an on-demand reload may land
-        // together, and N entitlements checks must cost one request.
-        let task: Task<Void, Never> = joinedPermissionsTask()
-        await task.value
-        clearPermissionsTask(task)
+        if let task = permissionsLookup(force: true).task {
+            await task.value
+            clearPermissionsTask(task)
+        }
     }
 
-    private func joinedPermissionsTask() -> Task<Void, Never> {
+    /// Check freshness, join or start a refresh, and apply the retry throttle
+    /// in one critical section. Disk and bundled data never acquire a TTL.
+    private func permissionsLookup(force: Bool) -> (cached: [String: [String]]?, task: Task<Void, Never>?) {
         lock.lock()
+        let timestamp = now()
+        if !force, let cached = _loadedProductPermissions, !cached.isEmpty,
+           let lastPermissionsLoadedAt, timestamp - lastPermissionsLoadedAt < catalogCacheLifetime {
+            lock.unlock()
+            return (cached, nil)
+        }
+        if let inFlight = _permissionsTask {
+            lock.unlock()
+            onLoadJoined?()
+            return (nil, inFlight)
+        }
         defer { lock.unlock() }
 
-        if let inFlight: Task<Void, Never> = _permissionsTask {
-            return inFlight
+        if !force, let lastPermissionsLoadAttempt, timestamp - lastPermissionsLoadAttempt < Self.permissionsReloadInterval {
+            return (_loadedProductPermissions, nil)
         }
 
-        lastPermissionsLoadAttempt = Date()
+        lastPermissionsLoadAttempt = timestamp
         let task = Task { [weak self] () -> Void in
             await self?.performLoadProductPermissions()
         }
         _permissionsTask = task
-
-        return task
+        return (nil, task)
     }
 
     private func clearPermissionsTask(_ task: Task<Void, Never>) {
@@ -164,106 +190,76 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
         }
     }
 
-    private func shouldAwaitPermissionsLoad() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        // A load is already running — joining it costs nothing and answers this
-        // call, so the throttle does not apply.
-        if _permissionsTask != nil { return true }
-        guard let lastPermissionsLoadAttempt else { return true }
-
-        return Date().timeIntervalSince(lastPermissionsLoadAttempt) >= Self.permissionsReloadInterval
-    }
-
     private func storeLoadedPermissions(_ mapping: [String: [String]]) {
         lock.lock()
         defer { lock.unlock() }
         _loadedProductPermissions = mapping
-        lastPermissionsLoadedAt = Date()
+        lastPermissionsLoadedAt = now()
     }
 
     func productPermissions() async -> [String: [String]] {
-        // A populated mapping is served only while it is current. It used to be
-        // served forever, so an entitlement added in the dashboard never
-        // reached an install that had loaded the mapping once.
-        if let cached: [String: [String]] = cachedProductPermissions(), !cached.isEmpty, isPermissionsMappingFresh() {
-            return cached
+        let lookup = permissionsLookup(force: false)
+        if let cached = lookup.cached { return cached }
+        if let task = lookup.task {
+            await task.value
+            clearPermissionsTask(task)
         }
-        // Either there is nothing anywhere, or what there is has expired. The
-        // load is retried on demand rather than once per launch, but not on
-        // every single call: a permanently failing backend must not turn each
-        // entitlements check into a request.
-        //
-        // Throttled: an expired mapping is still served. Returning nothing
-        // instead would silently disable the local entitlements calculation
-        // between retries.
-        guard shouldAwaitPermissionsLoad() else { return cachedProductPermissions() ?? [:] }
 
-        await loadProductPermissions()
-
+        // Failed or throttled refreshes still allow local calculation.
         return cachedProductPermissions() ?? [:]
     }
 
     func cachedProductPermissions() -> [String: [String]]? {
         lock.lock()
-        if let loaded: [String: [String]] = _loadedProductPermissions {
-            lock.unlock()
-            return loaded
+        // A concurrent refresh must not be overwritten by a slower disk read.
+        if _loadedProductPermissions == nil {
+            _loadedProductPermissions = try? localStorage.object(forKey: Constants.productPermissionsKey.rawValue, dataType: [String: [String]].self)
         }
+        let cached = _loadedProductPermissions
         lock.unlock()
-
-        if let persisted = try? localStorage.object(forKey: Constants.productPermissionsKey.rawValue, dataType: [String: [String]].self) {
-            lock.lock()
-            _loadedProductPermissions = persisted
-            lock.unlock()
-            return persisted
-        }
-
-        // First launch without a network connection: the bundled snapshot
-        // keeps the local entitlements calculation alive.
-        return fallbackService.obtainFallbackData()?.productsPermissions
+        return cached ?? fallbackService.obtainFallbackData()?.productsPermissions
     }
 
     func products() async throws -> [Qonversion.Product] {
-        let cached: [Qonversion.Product] = loadedProducts
-        if !cached.isEmpty, isCatalogFresh() {
-            return cached
-        }
-
-        // Single-flight: N concurrent callers share one API + StoreKit round.
-        let task: Task<[Qonversion.Product], Error> = joinedProductsTask()
+        let lookup = productsLookup()
+        guard let task = lookup.task else { return lookup.cached }
         defer { clearProductsTask(task) }
 
         do {
             return try await task.value
         } catch {
-            // The refresh of an EXPIRED catalog failed. A stale catalog is still
-            // a catalog: serving it keeps a paywall alive on a flaky network,
-            // which is what the caller got before the expiry existed at all.
-            // Only an install that never loaded one propagates the error.
-            guard !cached.isEmpty else { throw error }
+            // An expired catalog can keep a paywall alive only for the same
+            // user and storefront that supplied it.
+            guard !lookup.cached.isEmpty, lookup.generation == currentGeneration() else { throw error }
 
             logger.warning("Products refresh failed, serving the previously loaded catalog: " + error.message)
-
-            return cached
+            return lookup.cached
         }
     }
 
-    private func joinedProductsTask() -> Task<[Qonversion.Product], Error> {
+    /// Bind the task to its generation here, before the task can be scheduled
+    /// on the far side of a user or storefront change.
+    private func productsLookup() -> (cached: [Qonversion.Product], generation: Int, task: Task<[Qonversion.Product], Error>?) {
         lock.lock()
-        defer { lock.unlock() }
-
-        if let inFlight: Task<[Qonversion.Product], Error> = _productsTask {
-            return inFlight
+        let cached = _loadedProducts
+        let generation = cacheGeneration
+        if !cached.isEmpty, let lastProductsLoadedAt, now() - lastProductsLoadedAt < catalogCacheLifetime {
+            lock.unlock()
+            return (cached, generation, nil)
         }
+        if let inFlight = _productsTask {
+            lock.unlock()
+            onLoadJoined?()
+            return (cached, generation, inFlight)
+        }
+        defer { lock.unlock() }
 
         let task = Task { [weak self] () throws -> [Qonversion.Product] in
             guard let self else { return [] }
-            return try await self.loadProducts()
+            return try await self.loadProducts(generation: generation)
         }
         _productsTask = task
-
-        return task
+        return (cached, generation, task)
     }
 
     private func clearProductsTask(_ task: Task<[Qonversion.Product], Error>) {
@@ -274,11 +270,7 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
         }
     }
 
-    private func loadProducts() async throws -> [Qonversion.Product] {
-        // Snapshotted before the first suspension: everything below writes
-        // user-scoped state, and a user switch may land mid-request.
-        let generation: Int = currentGeneration()
-
+    private func loadProducts(generation: Int) async throws -> [Qonversion.Product] {
         let products: [Qonversion.Product]
         do {
             products = try await productsService.products()
@@ -363,6 +355,7 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
         defer { lock.unlock() }
         guard generation == cacheGeneration else { return }
 
+        localCatalog = products
         try? localStorage.set(products, forKey: productsKey)
     }
 
@@ -372,27 +365,7 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
         guard generation == cacheGeneration else { return }
 
         _loadedProducts = products
-        lastProductsLoadedAt = Date()
-    }
-
-    /// Whether the in-memory catalog may be served without asking the backend.
-    /// A missing timestamp means the catalog came from somewhere other than a
-    /// successful load (a persisted copy or the bundled file), which is exactly
-    /// the case that should refresh.
-    private func isCatalogFresh() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let lastProductsLoadedAt else { return false }
-
-        return Date().timeIntervalSince(lastProductsLoadedAt) < catalogCacheLifetime
-    }
-
-    private func isPermissionsMappingFresh() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let lastPermissionsLoadedAt else { return false }
-
-        return Date().timeIntervalSince(lastPermissionsLoadedAt) < catalogCacheLifetime
+        lastProductsLoadedAt = now()
     }
 
     func checkTrialIntroEligibility(productIds: [String]) async throws -> [String: Qonversion.IntroEligibilityStatus] {
@@ -545,11 +518,13 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
 extension ProductsManager: UserChangedObserver {
 
     func userDidChange() {
-        // Products may be personalized (experiments); the mapping is
-        // project-scoped and stays.
         lock.lock()
         defer { lock.unlock() }
 
+        // GET /v4/products has no UID. Keep its raw ID pairs available for
+        // offline calculation even if identify precedes the first products()
+        // call this launch. Public callers must still refresh for the new user.
+        if localCatalog == nil { localCatalog = persistedCatalog() }
         cacheGeneration += 1
         _loadedProducts = []
         // The in-flight load belongs to the previous user — the next caller
@@ -558,7 +533,6 @@ extension ProductsManager: UserChangedObserver {
         localStorage.removeObject(forKey: productsKey)
         // Freshness belongs to the catalog that just went away.
         lastProductsLoadedAt = nil
-        lastPermissionsLoadedAt = nil
     }
 }
 
