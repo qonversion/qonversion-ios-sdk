@@ -237,10 +237,8 @@ final class ContractTests: XCTestCase {
     /// POST /v4/users/{uid}/purchases with a transaction the store cannot
     /// confirm.
     ///
-    /// The local stack has no App Store credentials, so the happy path is out of
-    /// reach here — what is in reach, and what matters more, is that the failure
-    /// stays retryable. The SDK drops a purchase from its offline queue on a
-    /// 4xx, so a premature terminal answer loses revenue with no way back.
+    /// The local stack has no App Store credentials. A failure to confirm the
+    /// transaction must leave the report queued for the original user.
     func testUnconfirmablePurchaseFailsRetryably() async throws {
         let world = try newWorld()
         let user: Qonversion.User = try await world.userService.createUser()
@@ -262,6 +260,13 @@ final class ContractTests: XCTestCase {
                 qonversionError.type, .purchaseReportingFailed,
                 "the SDK mapped the failure to \(qonversionError.type) instead of a reporting failure"
             )
+            let status = try XCTUnwrap(qonversionError.backendStatusCode, "expected a response from the backend")
+            XCTAssertFalse(qonversionError.isRejectedByBackend, "HTTP \(status) rejected the report permanently")
+
+            let queued = world.assembly.servicesAssembly.miscAssembly.requestsStorage().fetchRequests()
+            XCTAssertTrue(queued.contains {
+                $0.transactionId == transaction.id && $0.purchaseUserId == user.id
+            }, "the purchase report was not queued for retry after HTTP \(status)")
         }
     }
 

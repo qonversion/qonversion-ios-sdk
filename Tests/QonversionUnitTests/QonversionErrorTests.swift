@@ -222,6 +222,15 @@ final class QonversionErrorTests: XCTestCase {
         XCTAssertTrue(error.isUnacceptablePurchase)
     }
 
+    func testAFraudCodeOnARateLimitedRequestIsNotAnUnacceptablePurchase() {
+        let error = QonversionError(type: .fraudPurchase,
+                                    additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 429],
+                                    apiCode: "purchase_fraud",
+                                    apiType: "logical")
+
+        XCTAssertFalse(error.isUnacceptablePurchase)
+    }
+
     func testEveryValidationVerdictIsAnUnacceptablePurchase() {
         let codes: [String] = ["conflicting_purchase_found", "subscription_period_parse_error", "apple_purchase_type_error"]
         for code in codes {

@@ -23,7 +23,7 @@ final class AppState: ObservableObject {
     /// cannot be built by hand outside the SDK.
     @Published var remoteConfigs: [Qonversion.RemoteConfig] = []
     @Published var userInfo: Qonversion.User?
-    private var propertiesGeneration = 0
+    private var identityGeneration = 0
     @Published var userProperties: Qonversion.UserProperties?
     @Published var introEligibility: [String: Qonversion.IntroEligibilityStatus] = [:]
 
@@ -51,17 +51,22 @@ final class AppState: ObservableObject {
     }
 
     private func observeEntitlementsUpdates() async {
-        for await updated in Qonversion.shared.entitlementsUpdates {
-            entitlements = updated
-            addSDKEvent("Entitlements updated (\(updated.count))")
+        while !Task.isCancelled {
+            let generation = identityGeneration
+            for await updated in Qonversion.shared.entitlementsUpdates {
+                // A subscription can still buffer the previous user's snapshots.
+                // Resubscribe to replay only the current user's updates.
+                guard generation == identityGeneration else { break }
+                entitlements = updated
+                addSDKEvent("Entitlements updated (\(updated.count))")
+            }
+            if generation == identityGeneration { return }
         }
     }
 
     private func observeDeferredPurchases() async {
         for await purchase in Qonversion.shared.deferredPurchases {
-            for (key, value) in purchase.entitlements {
-                entitlements[key] = value
-            }
+            // Only entitlementsUpdates orders purchase snapshots with revocations.
             addSDKEvent("Deferred purchase: \(purchase.transaction.productId)")
         }
     }
@@ -73,7 +78,9 @@ final class AppState: ObservableObject {
         for await intent in Qonversion.shared.promoPurchaseIntents {
             addSDKEvent("Promo purchase intent: \(intent.productId)")
             do {
+                let generation = identityGeneration
                 let result: Qonversion.PurchaseResult = try await intent.purchase()
+                guard generation == identityGeneration else { continue }
                 entitlements = result.entitlements
                 successMessage = "Promo purchase completed"
             } catch {
@@ -86,7 +93,10 @@ final class AppState: ObservableObject {
 
     func loadUserInfo() async {
         do {
-            userInfo = try await Qonversion.shared.userInfo()
+            let generation = identityGeneration
+            let user = try await Qonversion.shared.userInfo()
+            guard generation == identityGeneration else { return }
+            userInfo = user
         } catch {
             print("❌ Failed to load user info: \(error.localizedDescription)")
         }
@@ -118,13 +128,19 @@ final class AppState: ObservableObject {
 
     func loadEntitlements() async {
         await run {
-            self.entitlements = try await Qonversion.shared.checkEntitlements()
+            let generation = self.identityGeneration
+            let updated = try await Qonversion.shared.checkEntitlements()
+            guard generation == self.identityGeneration else { return }
+            self.entitlements = updated
         }
     }
 
     func restore() async {
         await run {
-            self.entitlements = try await Qonversion.shared.restore()
+            let generation = self.identityGeneration
+            let restored = try await Qonversion.shared.restore()
+            guard generation == self.identityGeneration else { return }
+            self.entitlements = restored
             self.successMessage = "Purchases restored successfully!"
         }
     }
@@ -142,7 +158,9 @@ final class AppState: ObservableObject {
         defer { isLoading = false }
 
         do {
+            let generation = identityGeneration
             let result: Qonversion.PurchaseResult = try await Qonversion.shared.purchase(product)
+            guard generation == identityGeneration else { return }
             entitlements = result.entitlements
             successMessage = "Purchase successful!"
         } catch {
@@ -157,19 +175,23 @@ final class AppState: ObservableObject {
 
     func loadRemoteConfig(contextKey: String?) async {
         await run {
+            let generation = self.identityGeneration
             let config: Qonversion.RemoteConfig = try await Qonversion.shared.remoteConfig(contextKey: contextKey)
+            guard generation == self.identityGeneration else { return }
             self.remoteConfigs = [config]
         }
     }
 
     func loadRemoteConfigList(contextKeys: [String]?) async {
         await run {
+            let generation = self.identityGeneration
             let list: Qonversion.RemoteConfigList
             if let keys: [String] = contextKeys, !keys.isEmpty {
                 list = try await Qonversion.shared.remoteConfigList(contextKeys: keys, includeEmptyContextKey: true)
             } else {
                 list = try await Qonversion.shared.remoteConfigList()
             }
+            guard generation == self.identityGeneration else { return }
             self.remoteConfigs = list.remoteConfigs
         }
     }
@@ -206,29 +228,32 @@ final class AppState: ObservableObject {
 
     func identify(userId: String) async {
         await run {
-            self.userInfo = try await Qonversion.shared.identify(userId)
-            self.clearUserProperties()
+            let user = try await Qonversion.shared.identify(userId)
+            self.resetUserData(to: user)
             self.successMessage = "User identified successfully!"
         }
     }
 
     func logout() async {
         await Qonversion.shared.logout()
-        clearUserProperties()
+        resetUserData(to: nil)
         await loadUserInfo()
         successMessage = "Logged out successfully!"
     }
 
-    private func clearUserProperties() {
-        propertiesGeneration += 1
+    private func resetUserData(to user: Qonversion.User?) {
+        identityGeneration += 1
+        userInfo = user
         userProperties = nil
+        entitlements = [:]
+        remoteConfigs = []
     }
 
     func loadUserProperties() async {
-        let generation = propertiesGeneration
+        let generation = identityGeneration
         await run {
             let properties = try await Qonversion.shared.userProperties()
-            guard generation == self.propertiesGeneration else { return }
+            guard generation == self.identityGeneration else { return }
             self.userProperties = properties
         }
     }

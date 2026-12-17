@@ -407,6 +407,8 @@ Choose one core product when adding the package:
 - `Qonversion` includes the advertising identifier provider. Call `collectAdvertisingId()` after the user grants tracking permission.
 - `QonversionNoIdfa` omits the provider and its AdSupport linkage. Choose this product for Kids Category apps. Your code still imports `Qonversion`.
 
+The framework target in this repository’s `Qonversion.xcodeproj` includes the IDFA provider. To omit it in Xcode, select `QonversionNoIdfa` when adding the Swift package.
+
 Apple Search Ads attribution uses AdServices and works with both products.
 
 ### Remote config

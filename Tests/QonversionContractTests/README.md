@@ -10,9 +10,9 @@ the SDK ends up holding after decoding, not about raw JSON.
 # From the api-gateway checkout with the v4 SDK fixtures and a running local stack
 tests/contract/v4sdk/run-sdk-contract.sh
 
-# or directly, against any backend
+# Or run directly from the SDK checkout. Replace the placeholder with the fixture project's access token.
 QON_CONTRACT_BASE_URL=http://localhost:7101 \
-QON_CONTRACT_API_KEY=<project access token> \
+QON_CONTRACT_API_KEY='<project access token>' \
 swift test --filter QonversionContractTests
 ```
 
@@ -57,9 +57,8 @@ rule stays enforced for every store-backed entitlement.
 
 A successful purchase. It needs real App Store Connect credentials and a
 genuinely signed JWS, neither of which exists on a local stack. What *is*
-covered is the failure contract — an unconfirmable purchase must stay retryable,
-because the SDK drops a purchase from its offline queue on a 4xx and the revenue
-is then unrecoverable.
+covered is the failure contract. When the backend cannot confirm the purchase,
+the test checks that the SDK keeps the transaction queued for the original user.
 
 ## Fixtures
 

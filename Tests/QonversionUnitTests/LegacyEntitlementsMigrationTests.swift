@@ -329,8 +329,14 @@ final class LegacyEntitlementsMigrationTests: XCTestCase {
             XCTAssertNil(targetDefaults.data(forKey: entitlementsKey))
         }
 
+        // The project switch clears the host UID. Only the completed migration
+        // prevents this now-empty account from adopting the remaining mirror.
         _ = QonversionAssembly(apiKey: "another-project", userDefaults: targetDefaults)
-        XCTAssertNotEqual(targetDefaults.string(forKey: UserServiceStorageKeys.userIdKey.rawValue), "QON_mirror")
+        let newUid = try XCTUnwrap(targetDefaults.string(forKey: UserServiceStorageKeys.userIdKey.rawValue))
+        XCTAssertNotEqual(newUid, "QON_host")
+        XCTAssertNotEqual(newUid, "QON_mirror")
+        XCTAssertEqual(targetDefaults.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue), newUid)
+        XCTAssertNil(targetDefaults.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue))
         XCTAssertNil(targetDefaults.data(forKey: entitlementsKey))
 
         let otherHost = TestDefaults.makeIsolated()
