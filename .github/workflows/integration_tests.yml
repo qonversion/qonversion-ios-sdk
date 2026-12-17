@@ -22,7 +22,8 @@ jobs:
 
   stage-contract:
     if: github.event_name == 'workflow_dispatch' && inputs.stage_contract
-    runs-on: macos-latest
+    # A runner configured on the staging environment must have Xcode installed.
+    runs-on: ${{ vars.CI_RUNNER_PROTECTED_MACOS || 'macos-latest' }}
     environment: staging
     permissions:
       contents: read

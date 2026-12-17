@@ -42,7 +42,7 @@ struct ContractEnvironment {
         guard let baseURL = environment["QON_CONTRACT_BASE_URL"], !baseURL.isEmpty else {
             throw XCTSkip("""
                 QON_CONTRACT_BASE_URL is not set — the contract suite needs a running backend.
-                Run it through dev/tests/integration/v4sdk/run-sdk-contract.sh, which brings up \
+                Run it through api-gateway/tests/contract/v4sdk/run-sdk-contract.sh, which brings up \
                 the fixtures and points the SDK at the local gateway.
                 """)
         }

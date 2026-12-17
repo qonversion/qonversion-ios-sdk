@@ -202,7 +202,13 @@ final class ServicesAssembly {
         return networkProvider
     }
     
+    private static let sdkSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForResource = RequestProcessor.transportBudget
+        return URLSession(configuration: config)
+    }()
+
     func urlSession() -> URLSession {
-        return URLSession.shared
+        return Self.sdkSession
     }
 }

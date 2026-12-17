@@ -7,8 +7,8 @@ backend over a real socket — nothing is stubbed. Every assertion is about what
 the SDK ends up holding after decoding, not about raw JSON.
 
 ```bash
-# from the dev repo, which brings the local stack's fixtures up first
-tests/integration/v4sdk/run-sdk-contract.sh
+# From the api-gateway checkout with the v4 SDK fixtures and a running local stack
+tests/contract/v4sdk/run-sdk-contract.sh
 
 # or directly, against any backend
 QON_CONTRACT_BASE_URL=http://localhost:7101 \

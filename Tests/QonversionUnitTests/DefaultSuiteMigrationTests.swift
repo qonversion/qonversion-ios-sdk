@@ -40,6 +40,40 @@ final class DefaultSuiteMigrationTests: XCTestCase {
         XCTAssertNil(source.object(forKey: "owned"))
     }
 
+    func testMigrationDoesNotCombineAccountsOrProjects() {
+        let uid = "qonversion.keys.userId"
+        let access = "qonversion.keys.entitlements"
+        for (project, user) in [("A", "other"), ("B", "user"), ("A", nil)] {
+            source.set(project, forKey: SDKStorageKeys.apiKey)
+            source.set(user, forKey: uid)
+            source.set("old-access", forKey: access)
+            destination.set("A", forKey: SDKStorageKeys.apiKey)
+            destination.set("user", forKey: uid)
+
+            DefaultSuiteMigration(source: source, destination: destination)
+                .move(keys: [uid, access, SDKStorageKeys.apiKey])
+
+            XCTAssertNil(destination.object(forKey: access))
+            XCTAssertEqual(destination.string(forKey: uid), "user")
+            XCTAssertEqual(source.string(forKey: access), "old-access")
+        }
+    }
+
+    func testMatchingAccountCanFillMissingValues() {
+        let uid = "qonversion.keys.userId"
+        for defaults in [source!, destination!] {
+            defaults.set("user", forKey: uid)
+            defaults.set("project", forKey: SDKStorageKeys.apiKey)
+        }
+        let access = "qonversion.keys.entitlements"
+        source.set("matching-access", forKey: access)
+
+        DefaultSuiteMigration(source: source, destination: destination).move(keys: [uid, access])
+
+        XCTAssertEqual(destination.string(forKey: access), "matching-access")
+        XCTAssertNil(source.object(forKey: access))
+    }
+
     func testRunningMigrationTwiceIsHarmless() {
         source.set(["first", "second"], forKey: "owned")
         let migration = DefaultSuiteMigration(

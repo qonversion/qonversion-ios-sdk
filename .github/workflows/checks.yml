@@ -3,6 +3,10 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
 
+concurrency:
+  group: checks-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   spm:
     runs-on: macos-latest
@@ -31,7 +35,7 @@ jobs:
   storekit:
     # FB22237318: iOS 26.5 rejects StoreKit configuration from xcodebuild.
     # Pin this simulator lane independently of the SDK build jobs.
-    runs-on: macos-26
+    runs-on: ${{ vars.CI_RUNNER_STOREKIT_MACOS || 'macos-26' }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
       STOREKIT_DESTINATION: platform=iOS Simulator,name=iPhone 17 Pro,OS=26.2

@@ -23,6 +23,7 @@ final class AppState: ObservableObject {
     /// cannot be built by hand outside the SDK.
     @Published var remoteConfigs: [Qonversion.RemoteConfig] = []
     @Published var userInfo: Qonversion.User?
+    private var propertiesGeneration = 0
     @Published var userProperties: Qonversion.UserProperties?
     @Published var introEligibility: [String: Qonversion.IntroEligibilityStatus] = [:]
 
@@ -206,19 +207,29 @@ final class AppState: ObservableObject {
     func identify(userId: String) async {
         await run {
             self.userInfo = try await Qonversion.shared.identify(userId)
+            self.clearUserProperties()
             self.successMessage = "User identified successfully!"
         }
     }
 
     func logout() async {
         await Qonversion.shared.logout()
+        clearUserProperties()
         await loadUserInfo()
         successMessage = "Logged out successfully!"
     }
 
+    private func clearUserProperties() {
+        propertiesGeneration += 1
+        userProperties = nil
+    }
+
     func loadUserProperties() async {
+        let generation = propertiesGeneration
         await run {
-            self.userProperties = try await Qonversion.shared.userProperties()
+            let properties = try await Qonversion.shared.userProperties()
+            guard generation == self.propertiesGeneration else { return }
+            self.userProperties = properties
         }
     }
 

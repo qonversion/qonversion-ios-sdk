@@ -131,6 +131,18 @@ final class RequestProcessorTests: XCTestCase {
         XCTAssertEqual(networkProvider.sentRequests.count, 1, "only connection-class failures are retried")
     }
 
+    func testConnectionRetriesShareATimeBudget() async throws {
+        networkProvider.errorSequence = [URLError(.networkConnectionLost), nil]
+        networkProvider.responseData = Data(#"{"id":"abc"}"#.utf8)
+        networkProvider.response = makeHTTPResponse(statusCode: 200)
+        _ = try await makeProcessor().process(request: .getUser(id: "u"), responseType: ProcessorTestPayload.self)
+
+        let budgets = networkProvider.sentRequests.map(\.timeoutInterval)
+        XCTAssertEqual(budgets.count, 2)
+        XCTAssertTrue(budgets.allSatisfy { $0 > 0 && $0 <= RequestProcessor.transportBudget })
+        XCTAssertLessThanOrEqual(try XCTUnwrap(budgets.last), try XCTUnwrap(budgets.first))
+    }
+
     func testAnErrorResponseIsNeverRetried() async {
         // A response was received: the backend has the request, resending it
         // would duplicate the work.

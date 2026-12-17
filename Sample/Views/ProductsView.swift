@@ -18,7 +18,7 @@ struct ProductsView: View {
                 if appState.products.isEmpty {
                     EmptyStateView(
                         title: "No Products Loaded",
-                        subtitle: "Pull to refresh, or tap the button in the toolbar",
+                        subtitle: "Tap the refresh button in the toolbar",
                         icon: "bag"
                     )
                 } else {

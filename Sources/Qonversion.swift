@@ -62,7 +62,7 @@ public final class Qonversion: @unchecked Sendable {
             let active: ActiveConfiguration? = shared.activeConfiguration
             shared.stateLock.unlock()
             if let active, active.apiKey != configuration.apiKey || active.launchMode != configuration.launchMode {
-                logger?.error("Qonversion.initialize ignored: the SDK is already running with project \(active.apiKey) in \(active.launchMode) mode; the passed project \(configuration.apiKey) in \(configuration.launchMode) mode is NOT applied. Restart the process to switch projects.")
+                logger?.error("Qonversion.initialize ignored: the active project or launch mode differs. Restart the process to change configurations.")
             } else {
                 logger?.warning("Qonversion.initialize called more than once — the repeated call is ignored.")
             }

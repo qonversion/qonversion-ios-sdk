@@ -19,6 +19,16 @@ final class DefaultSuiteMigration {
 
     func move(keys: [String]) {
         Self.lock.withLock {
+            // The account and project form a single snapshot. Filling individual
+            // gaps from a different domain can grant its cached access to this user.
+            // Leave a conflicting source intact, including undelivered payments.
+            for identityKey in [SDKStorageKeys.apiKey, "qonversion.keys.userId"] {
+                if let current = destination.string(forKey: identityKey),
+                   current != source.string(forKey: identityKey) {
+                    return
+                }
+            }
+
             for key in Set(keys) {
                 guard let sourceValue = source.object(forKey: key) else {
                     continue

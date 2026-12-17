@@ -98,7 +98,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                     continue
                 }
 
-                var urlRequest = URLRequest(url: url)
+                var urlRequest = URLRequest(url: url, timeoutInterval: Self.transportBudget)
                 urlRequest.httpMethod = stored.method
                 urlRequest.httpBody = stored.body
                 self.headersBuilder.addHeaders(to: &urlRequest)
@@ -323,6 +323,10 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
     /// queue.
     static let maxTransportRetries: Int = 3
 
+    // A caller waiting for the offline fallback shares one budget across all
+    // attempts, including the backoff between connection failures.
+    static let transportBudget: TimeInterval = 15
+
     /// The in-session backoff is capped: the caller is usually blocked on this
     /// request (a purchase report, a paywall load), so a network that is
     /// genuinely down must fail fast enough to be handled, not hang the flow.
@@ -381,8 +385,12 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
     private func sendWithTransportRetries(_ request: URLRequest, attemptsMade: AttemptCounter) async throws -> (Data, URLResponse) {
         var attempt: Int = 1
         var attemptedRequest: URLRequest = request
+        let deadline = Date().addingTimeInterval(Self.transportBudget)
 
         while true {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { throw URLError(.timedOut) }
+            attemptedRequest.timeoutInterval = min(remaining, Self.transportBudget)
             // Like the ObjC client, the backend is told which attempt this is.
             attemptedRequest.setValue("\(attempt)", forHTTPHeaderField: Self.attemptHeader)
             attemptsMade.record(attempt)
@@ -390,7 +398,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
             do {
                 return try await networkProvider.send(request: attemptedRequest)
             } catch let transportError {
-                guard attempt <= Self.maxTransportRetries, Self.isTransportFailure(transportError) else { throw transportError }
+                guard attempt <= Self.maxTransportRetries, Self.isTransportFailure(transportError), deadline.timeIntervalSinceNow > 0 else { throw transportError }
 
                 do {
                     try await waitBeforeRetry(number: attempt)
