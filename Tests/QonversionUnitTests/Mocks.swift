@@ -676,11 +676,30 @@ final class MockRemoteConfigService: RemoteConfigServiceInterface {
     var onLoadRemoteConfig: (() async -> Void)?
     var onLoadRemoteConfigList: (() async -> Void)?
 
+    /// Answers consumed one per loadRemoteConfig call, in order, before
+    /// falling back to `error` / `remoteConfigResult`. Picked when the call
+    /// STARTS, so a request held open by the hook keeps its own answer.
+    var remoteConfigResponses: [Result<Qonversion.RemoteConfig, Error>] {
+        get {
+            serviceStateLock.lock()
+            defer { serviceStateLock.unlock() }
+            return _remoteConfigResponses
+        }
+        set {
+            serviceStateLock.lock()
+            _remoteConfigResponses = newValue
+            serviceStateLock.unlock()
+        }
+    }
+    private var _remoteConfigResponses: [Result<Qonversion.RemoteConfig, Error>] = []
+
     func loadRemoteConfig(contextKey: String?) async throws -> Qonversion.RemoteConfig {
         serviceStateLock.lock()
         _loadRemoteConfigContextKeys.append(contextKey)
+        let queued: Result<Qonversion.RemoteConfig, Error>? = _remoteConfigResponses.isEmpty ? nil : _remoteConfigResponses.removeFirst()
         serviceStateLock.unlock()
         await onLoadRemoteConfig?()
+        if let queued { return try queued.get() }
         if let error { throw error }
         guard let remoteConfigResult else { throw MockError.noStub }
         return remoteConfigResult
@@ -796,6 +815,8 @@ final class MockUserService: UserServiceInterface {
 final class UserChangeObserverSpy: UserChangedObserver {
     private(set) var userDidChangeCallsCount = 0
     func userDidChange() { userDidChangeCallsCount += 1 }
+    private(set) var userIdentityDidChangeCallsCount = 0
+    func userIdentityDidChange() { userIdentityDidChangeCallsCount += 1 }
 }
 
 final class MockUserManager: UserManagerInterface {

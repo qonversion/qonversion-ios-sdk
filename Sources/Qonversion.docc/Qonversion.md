@@ -91,6 +91,7 @@ purchase sheet is confirmed in with
 - ``Qonversion/Qonversion/remoteConfig(contextKey:)``
 - ``Qonversion/Qonversion/remoteConfigList()``
 - ``Qonversion/Qonversion/remoteConfigList(contextKeys:includeEmptyContextKey:)``
+- ``Qonversion/Qonversion/invalidateRemoteConfigsCache()``
 - ``Qonversion/Qonversion/RemoteConfig``
 
 ### Errors

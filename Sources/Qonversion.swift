@@ -478,6 +478,8 @@ public final class Qonversion: @unchecked Sendable {
     /// - Parameters:
     ///   - key: Defined enum key
     ///   - value: Property value
+    /// - SeeAlso: ``invalidateRemoteConfigsCache()`` if your remote config targeting
+    ///   depends on this property and you need the updated evaluation immediately.
     public func setUserProperty(key: UserPropertyKey, value: String) {
         guard let managers: Managers = currentManagers() else {
             currentLogger().warning("Qonversion.setUserProperty called before Qonversion.initialize — the property was dropped. Call it after initializing the SDK.")
@@ -491,6 +493,8 @@ public final class Qonversion: @unchecked Sendable {
     /// - Parameters:
     ///   - key: Custom property key
     ///   - value: Property value
+    /// - SeeAlso: ``invalidateRemoteConfigsCache()`` if your remote config targeting
+    ///   depends on this property and you need the updated evaluation immediately.
     public func setCustomUserProperty(key: String, value: String) {
         guard let managers: Managers = currentManagers() else {
             currentLogger().warning("Qonversion.setCustomUserProperty called before Qonversion.initialize — the property was dropped. Call it after initializing the SDK.")
@@ -559,6 +563,43 @@ public final class Qonversion: @unchecked Sendable {
         let managers: Managers = try requireManagers()
 
         return try await managers.remoteConfigManager.loadRemoteConfigList(contextKeys: contextKeys, includeEmptyContextKey: includeEmptyContextKey)
+    }
+
+    /// Invalidates the in-memory cache of remote configs so the next
+    /// ``remoteConfig(contextKey:)`` or ``remoteConfigList(contextKeys:includeEmptyContextKey:)``
+    /// call fetches a fresh targeting evaluation from the server instead of
+    /// returning the cached copy.
+    ///
+    /// This method performs no network request itself — it only marks the
+    /// cached values as stale. A ``remoteConfig(contextKey:)`` load that is
+    /// already in flight when this method is called is re-issued once, so its
+    /// callers receive a fresh evaluation rather than the superseded one (if the
+    /// re-issued request fails, the superseded evaluation is delivered instead);
+    /// an in-flight remote config list load completes with the evaluation it
+    /// started with, and any subsequent call fetches fresh values.
+    ///
+    /// Call it when the targeting inputs changed and you need the change
+    /// reflected immediately, for example:
+    /// - after setting a batch of user properties via ``setUserProperty(key:value:)`` /
+    ///   ``setCustomUserProperty(key:value:)`` that your remote config targeting depends on —
+    ///   pending properties are sent before the fresh evaluation is requested;
+    /// - on returning to the foreground in long-living sessions, if the
+    ///   targeting could have changed server-side.
+    ///
+    /// You do NOT need to call it after ``identify(_:)`` or ``logout()`` — the
+    /// SDK invalidates the cache on identity changes automatically. You also do
+    /// not need it to recover from a locally bundled fallback config —
+    /// fallbacks are never cached, so the next call retries the network.
+    ///
+    /// - Note: Only the remote config cache is affected. No-Codes screens are
+    ///   cached and shown independently.
+    public func invalidateRemoteConfigsCache() {
+        guard let managers: Managers = currentManagers() else {
+            currentLogger().warning("Qonversion.invalidateRemoteConfigsCache called before Qonversion.initialize — there is no cache to invalidate yet.")
+            return
+        }
+
+        managers.remoteConfigManager.invalidateRemoteConfigsCache()
     }
 
     /// This function should be used for the test purposes only. Do not forget to delete the usage of this function before the release.

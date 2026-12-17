@@ -47,6 +47,7 @@ Every completion-handler API became `async`. Errors are thrown instead of passed
 | `collectAppleSearchAdsAttribution()` / `collectAdvertisingId()` | unchanged |
 | `remoteConfig(...)` / `remoteConfigList(...)` | `try await remoteConfig(contextKey:)` / `try await remoteConfigList(...)` |
 | `attachUserToExperiment` / `detach...` / `...RemoteConfiguration` | unchanged, `async throws` |
+| `invalidateRemoteConfigsCache` | `invalidateRemoteConfigsCache()` — unchanged: synchronous, no request of its own |
 | `presentCodeRedemptionSheet()` | unchanged; plus `presentOfferCodeRedeemSheet(in:)` on iOS 16+ |
 | `isFallbackFileAccessible()` | unchanged |
 | `QONEnvironment` on the configuration | Removed — see [The environment flag is gone](#the-environment-flag-is-gone). |

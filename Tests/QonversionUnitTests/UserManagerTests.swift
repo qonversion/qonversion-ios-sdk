@@ -759,6 +759,108 @@ final class UserManagerTests: XCTestCase {
         XCTAssertEqual(observer.userDidChangeCallsCount, 0)
     }
 
+    // MARK: - Same-uid identity change (remote config refresh, 6.x DEV-1236 parity)
+
+    func testIdentifyKeepingSameUserNotifiesAnIdentityChange() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+
+        _ = try await manager.identify("external_1")
+
+        XCTAssertEqual(observer.userIdentityDidChangeCallsCount, 1)
+        XCTAssertEqual(observer.userDidChangeCallsCount, 0)
+    }
+
+    func testFirstIdentifyBeforeCreationKeepingTheUidNotifiesAnIdentityChange() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+
+        _ = try await manager.identify("external_1")
+
+        XCTAssertEqual(observer.userIdentityDidChangeCallsCount, 1)
+    }
+
+    func testIdentifySwitchingToAnotherUserNotifiesAUserChangeOnly() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        service.identityLinkedUid = "QON_other_uid"
+        service.userResult = try makeUser(id: "QON_other_uid")
+
+        _ = try await manager.identify("external_1")
+
+        XCTAssertEqual(observer.userDidChangeCallsCount, 1)
+        XCTAssertEqual(observer.userIdentityDidChangeCallsCount, 0)
+    }
+
+    func testAFailedIdentifyDoesNotNotifyAnIdentityChange() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        service.createIdentityError = MockError.stubbed
+
+        _ = try? await manager.identify("external_1")
+
+        XCTAssertEqual(observer.userIdentityDidChangeCallsCount, 0)
+    }
+
+    func testRepeatedIdentifyWithTheSameIdAnsweredLocallyDoesNotNotifyAgain() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        _ = try await manager.identify("external_1")
+
+        _ = try await manager.identify("external_1")
+
+        XCTAssertEqual(observer.userIdentityDidChangeCallsCount, 1)
+    }
+
+    /// The bug surface: a remoteConfig call parked on the stability gate while
+    /// a same-uid identify runs must be answered with a fresh evaluation, not
+    /// the pre-identify cache.
+    func testARemoteConfigCallParkedDuringASameUidIdentifyGetsAFreshEvaluation() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+
+        let remoteConfigService = MockRemoteConfigService()
+        let remoteConfigManager = RemoteConfigManager(
+            remoteConfigService: remoteConfigService,
+            userManager: manager,
+            userPropertiesManager: MockUserPropertiesManager(),
+            fallbackService: MockFallbackService(),
+            logger: LoggerWrapper()
+        )
+        notifier.add(observer: remoteConfigManager)
+
+        remoteConfigService.remoteConfigResult = makeRemoteConfig(identifier: "pre-identify")
+        let before: Qonversion.RemoteConfig = try await remoteConfigManager.loadRemoteConfig(contextKey: "main")
+        XCTAssertEqual(before.source?.identifier, "pre-identify")
+
+        let identityGate = AsyncGate()
+        service.onCreateIdentity = { await identityGate.wait() }
+        async let identified: Qonversion.User = manager.identify("external_1")
+        await waitUntil { self.service.createIdentityCalls.count == 1 }
+
+        async let parked: Qonversion.RemoteConfig = remoteConfigManager.loadRemoteConfig(contextKey: "main")
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        remoteConfigService.remoteConfigResult = makeRemoteConfig(identifier: "post-identify")
+        await identityGate.open()
+
+        let user: Qonversion.User = try await identified
+        let after: Qonversion.RemoteConfig = try await parked
+
+        XCTAssertEqual(user.id, anonUid, "the uid did not move")
+        XCTAssertEqual(after.source?.identifier, "post-identify")
+        XCTAssertEqual(remoteConfigService.loadRemoteConfigContextKeys.count, 2)
+    }
+
+    private func makeRemoteConfig(identifier: String) -> Qonversion.RemoteConfig {
+        let source = Qonversion.RemoteConfig.Source(
+            identifier: identifier,
+            name: "source-name",
+            type: .remoteConfiguration,
+            assignmentType: .auto,
+            contextKey: "main"
+        )
+        return Qonversion.RemoteConfig(payload: ["flag": "on"], experiment: nil, source: source)
+    }
+
     // MARK: - User info
 
     func testUserInfoFetchesUserAfterGate() async throws {

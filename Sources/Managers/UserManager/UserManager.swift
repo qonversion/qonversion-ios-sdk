@@ -375,8 +375,14 @@ private extension UserManager {
         }
 
         localStorage.set(string: externalId, forKey: Constants.identityKey.rawValue)
+        let user: Qonversion.User = try linkedUser(identityExternalId: externalId)
+        // The uid did not move, but the identity is now attached: cached
+        // evaluations (remote configs) may no longer match the server-side
+        // targeting. Notified BEFORE the identify settles, so the callers
+        // parked on the stability gate miss the stale cache (6.x DEV-1236 B4).
+        userChangesNotifier.notifyUserIdentityChanged()
 
-        return try linkedUser(identityExternalId: externalId)
+        return user
     }
 
     /// The uid did not move, so the user record on hand is the right one — but
