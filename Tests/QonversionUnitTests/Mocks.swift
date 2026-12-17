@@ -960,6 +960,7 @@ final class MockUserManager: UserManagerInterface {
 
     private(set) var switchedToUserIds: [String] = []
     var onSwitchToUser: ((String) -> Void)?
+    var switchAfterCommitError: Error?
 
     var identityUserId: (() -> String)?
     private var identityRevision = 0
@@ -973,6 +974,7 @@ final class MockUserManager: UserManagerInterface {
         if let error { throw error }
         identityRevision = session.followingOwner(uid).revision
         onSwitchToUser?(uid)
+        if let switchAfterCommitError { throw switchAfterCommitError }
     }
 
     func userInfo() async throws -> Qonversion.User {
@@ -1140,6 +1142,7 @@ final class MockEntitlementsManager: EntitlementsManagerInterface {
 
     var entitlementsResult: [String: Qonversion.Entitlement] = [:]
     var entitlementsError: Error?
+    var onResolve: (() async -> Void)?
     var localFallbackResult: [String: Qonversion.Entitlement] = [:]
     /// The provenance resolvedEntitlements() reports on success.
     var entitlementsSource: Qonversion.DeferredPurchase.EntitlementsSource = .backend
@@ -1159,7 +1162,9 @@ final class MockEntitlementsManager: EntitlementsManagerInterface {
     func resolvedEntitlements() async throws -> ResolvedEntitlements {
         lock.withLock { _calls.append(.resolvedEntitlements) }
         if let entitlementsError { throw entitlementsError }
-        return ResolvedEntitlements(entitlements: entitlementsResult, source: entitlementsSource)
+        let result = ResolvedEntitlements(entitlements: entitlementsResult, source: entitlementsSource)
+        await onResolve?()
+        return result
     }
 
     func localFallbackEntitlements(for transactions: [Qonversion.Transaction]) async -> [String: Qonversion.Entitlement] {

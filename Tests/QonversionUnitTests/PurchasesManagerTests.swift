@@ -48,6 +48,7 @@ final class PurchasesManagerTests: XCTestCase {
     ) -> PurchasesManager {
         config.launchMode = launchMode
         userManager.identityUserId = { [config = self.config!] in config.userId }
+        userManager.onSwitchToUser = { [weak config] owner in config?.userId = owner }
         return PurchasesManager(
             purchasesService: service,
             storeKitFacade: facade,
@@ -144,6 +145,61 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(facade.finishedTransactions.map(\.id), ["t1"], "finish only after the backend confirmed")
         XCTAssertEqual(result.transaction.id, "t1")
         XCTAssertEqual(result.entitlements.keys.sorted(), ["premium"])
+    }
+
+    func testPurchaseAcknowledgedAfterLogoutPreservesConfirmedOwnerWithoutChangingTheNewSession() async throws {
+        manager = makeManager(launchMode: .subscriptionManagement)
+        let access = TransactionAccess(localStorage: localStorage)
+        facade.purchaseResult = makeTransaction(id: "paid")
+        service.reportedOwnerUserId = "QON_owner"
+        service.onSend = { [weak self] in
+            self?.config.userId = "new"
+            self?.manager.userDidChange()
+            try? self?.localStorage.set(["paid"], forKey: "qonversion.keys.rejectedTransactions")
+        }
+
+        _ = try await manager.purchase(makeProduct())
+
+        XCTAssertEqual(access.owner(of: "paid"), "QON_owner")
+        XCTAssertEqual(config.userId, "new")
+        XCTAssertEqual(service.sentTransactions.map(\.userId), [uid])
+        XCTAssertTrue(userManager.switchedToUserIds.isEmpty)
+        XCTAssertEqual(facade.finishedTransactions.map(\.id), ["paid"])
+        let rejected = try localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self)
+        XCTAssertEqual(rejected, ["paid"])
+    }
+
+    func testPaymentSheetOutlivingLogoutDoesNotClaimTheNewAccountsReportGate() async throws {
+        let gate = TransactionReportsGate()
+        manager = makeManager(launchMode: .subscriptionManagement, reportsGate: gate)
+        facade.purchaseResult = makeTransaction(id: "paid")
+        facade.onPurchase = { [weak self] in
+            self?.config.userId = "new"
+            self?.manager.userDidChange()
+        }
+        service.reportedOwnerUserId = "QON_owner"
+
+        _ = try await manager.purchase(makeProduct())
+
+        XCTAssertEqual(service.sentTransactions.map(\.userId), [uid])
+        XCTAssertEqual(TransactionAccess(localStorage: localStorage).owner(of: "paid"), "QON_owner")
+        XCTAssertFalse(gate.wasReported("paid"))
+        XCTAssertNotNil(gate.tryTake("paid"))
+    }
+
+    func testLatePurchaseAcknowledgementCannotReplaceANewerOwnershipTransfer() async throws {
+        let access = TransactionAccess(localStorage: localStorage)
+        facade.purchaseResult = makeTransaction(id: "paid")
+        service.reportedOwnerUserId = "first-owner"
+        service.onSend = { [weak self] in
+            self?.config.userId = "new"
+            self?.manager.userDidChange()
+            access.confirm("paid", ownerId: "later-owner")
+        }
+
+        _ = try await manager.purchase(makeProduct())
+
+        XCTAssertEqual(access.owner(of: "paid"), "later-owner")
     }
 
     func testPurchaseFinishHappensAfterReportNotBefore() async throws {
@@ -580,6 +636,29 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(facade.facadeRestoreCallsCount, 1, "concurrent restore() calls must join the in-flight run")
     }
 
+    func testRestoreAfterSwitchDoesNotJoinTheOldReportOrLoseItsNewSlot() async throws {
+        let reporting = TestGate("old report")
+        let restoring = TestGate("new restore")
+        facade.restoreResult = [makeTransaction(id: "payment")]
+        service.onSend = { await reporting.wait() }
+        let first = manager.joinedRestoreTask()
+        try await requireCheckpoint(reporting.entered)
+        config.userId = "second"
+        manager.userDidChange()
+        facade.onRestore = { await restoring.wait() }
+
+        let second = manager.joinedRestoreTask()
+        try await requireCheckpoint(restoring.entered)
+        await reporting.open()
+        _ = try await first.value
+        XCTAssertEqual(manager.joinedRestoreTask(), second, "the old completion must not release the second user's slot")
+        await restoring.open()
+        _ = try await second.value
+
+        XCTAssertEqual(facade.facadeRestoreCallsCount, 2)
+        XCTAssertEqual(service.sentTransactions.map(\.userId), [uid, "second"])
+    }
+
     func testRestoreRunsAgainAfterTheFirstOneFinishes() async throws {
         entitlementsManager.entitlementsResult = [:]
 
@@ -929,9 +1008,9 @@ final class PurchasesManagerTests: XCTestCase {
     func testAnObservedTransactionRefusedOverTheBodyStaysReportable() async {
         manager = makeManager(launchMode: .subscriptionManagement)
         service.error = malformedBodyError()
-        manager.transactionUpdated(makeTransaction(id: "u1"))
-        await waitUntil { self.service.sentTransactions.count >= 1 }
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "u1")]
+        await manager.processUnfinishedTransactions()
+        XCTAssertEqual(service.sentTransactions.count, 1)
 
         XCTAssertTrue(facade.finishedTransactions.isEmpty, "finishing a transaction the SDK never reported loses the purchase for good")
         let rejected: [String]? = try? localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self)
@@ -1018,8 +1097,9 @@ final class PurchasesManagerTests: XCTestCase {
     func testANonTerminalReportFailureRemainsRetriableUnlikeARejection() async {
         manager = makeManager(launchMode: .analytics)
         service.error = URLError(.notConnectedToInternet)
-        manager.transactionUpdated(makeTransaction(id: "offline-1"))
-        await waitUntil { self.service.sentTransactions.count >= 1 }
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "offline-1")]
+        await manager.processUnfinishedTransactions()
+        XCTAssertEqual(service.sentTransactions.count, 1)
 
         service.error = nil
         manager.transactionUpdated(makeTransaction(id: "offline-1"))
@@ -1826,6 +1906,51 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(received.map(\.transaction.id), ["unheard-1"], "a purchase nobody heard must not be lost")
     }
 
+    func testSubscriptionCanCancelWhileInitializationIsPending() async throws {
+        let initialization = TestGate()
+        let stream: AsyncStream<Int> = awaitingStream {
+            await initialization.wait()
+            return AsyncStream { $0.finish() }
+        }
+        let stopped = XCTestExpectation(description: "subscriber stopped before initialization")
+        let consumer = Task {
+            for await _ in stream { XCTFail("no values expected") }
+            stopped.fulfill()
+        }
+        try await requireCheckpoint(initialization.entered)
+        consumer.cancel()
+        let result = await XCTWaiter.fulfillment(of: [stopped], timeout: 3)
+        await initialization.open()
+        XCTAssertEqual(result, .completed)
+    }
+
+    func testSwitchWhileResolvingFinishedApprovalPublishesOnlyRebuiltAccessToBothStreams() async throws {
+        manager = makeManager(launchMode: .subscriptionManagement)
+        let purchases = StreamCollector(manager.deferredPurchases())
+        let updates = StreamCollector(manager.entitlementsUpdates())
+        let resolving = TestGate()
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "approved")]
+        entitlementsManager.entitlementsResult = ["old": entitlement(id: "old")]
+        entitlementsManager.onResolve = { await resolving.wait() }
+
+        let sweep = Task { await self.manager.processUnfinishedTransactions() }
+        try await requireCheckpoint(resolving.entered)
+        XCTAssertEqual(facade.finishedTransactions.map(\.id), ["approved"])
+        config.userId = "new"
+        manager.userDidChange()
+        entitlementsManager.entitlementsResult = ["current": entitlement(id: "current")]
+        await resolving.open()
+        await sweep.value
+
+        await waitUntil { await !purchases.received.isEmpty }
+        await waitUntil { await !updates.received.isEmpty }
+        let approvals = await purchases.received
+        let snapshots = await updates.received
+        XCTAssertEqual(approvals.map(\.transaction.id), ["approved"])
+        XCTAssertEqual(approvals.map { $0.entitlements.keys.sorted() }, [["current"]])
+        XCTAssertEqual(snapshots.map { $0.keys.sorted() }, [["current"]])
+    }
+
     func testUserChangeClearsTheEntitlementsBacklogSoTheNewUserGetsNoStaleSnapshot() async {
         // A snapshot buffered for the previous user describes access that
         // belongs to nobody after the uid moves: a new subscriber must not
@@ -1833,8 +1958,8 @@ final class PurchasesManagerTests: XCTestCase {
         manager = makeManager(launchMode: .subscriptionManagement)
         entitlementsManager.entitlementsResult = ["premium": entitlement(id: "premium")]
 
-        manager.transactionUpdated(makeTransaction(id: "before-switch"))
-        await waitUntil { !self.facade.finishedTransactions.isEmpty }
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "before-switch")]
+        await manager.processUnfinishedTransactions()
 
         manager.userDidChange()
 
@@ -1853,10 +1978,12 @@ final class PurchasesManagerTests: XCTestCase {
         manager = makeManager(launchMode: .analytics)
         entitlementsManager.entitlementsResult = ["previous_user_entitlement": entitlement(id: "previous_user_entitlement")]
 
-        manager.transactionUpdated(makeTransaction(id: "switch-1"))
-        await waitUntil { self.service.sentTransactions.count >= 1 }
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "switch-1")]
+        await manager.processUnfinishedTransactions()
+        XCTAssertEqual(manager.deferredPurchasesMulticast.backlogCount, 1)
 
         manager.userDidChange()
+        XCTAssertEqual(manager.deferredPurchasesMulticast.backlogCount, 0)
         entitlementsManager.entitlementsResult = ["new_user_entitlement": entitlement(id: "new_user_entitlement")]
 
         let collector = StreamCollector(manager.deferredPurchases())
@@ -2263,9 +2390,29 @@ final class PurchasesManagerTests: XCTestCase {
         service.reportedOwnerUserId = "QON_owner"
         entitlementsManager.entitlementsResult = ["premium": entitlement(id: "premium")]
 
+        let session = userManager.identitySnapshot
         _ = try await manager.restore()
 
         XCTAssertEqual(userManager.switchedToUserIds, ["QON_owner"])
+        XCTAssertEqual(userManager.identitySnapshot, session.followingOwner("QON_owner"))
+        do {
+            try await userManager.switchToUser(with: "stale", from: session)
+            XCTFail("the previous snapshot must not be accepted a second time")
+        } catch is CancellationError {}
+        XCTAssertEqual(userManager.identitySnapshot, session.followingOwner("QON_owner"))
+    }
+
+    func testRestoreKeepsOwnerGrantsWhenTheOwnerFetchIsCancelledAfterCommit() async throws {
+        facade.restoreResult = [makeTransaction(id: "owned")]
+        service.reportedOwnerUserId = "QON_owner"
+        userManager.switchAfterCommitError = CancellationError()
+        entitlementsManager.entitlementsSource = .localCalculation
+        entitlementsManager.storeEntitlementsResult = ["owned": entitlement(id: "owned")]
+
+        let result = try await manager.restore()
+
+        XCTAssertEqual(config.userId, "QON_owner")
+        XCTAssertEqual(result.keys.sorted(), ["owned"])
     }
 
     func testRestoreDoesNotSwitchWhenTheOwnerMatches() async throws {
@@ -2615,19 +2762,38 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(service.sentTransactions.count, 1)
     }
 
-    func testConcurrentHistoricalSyncCallsShareOneStoreHistoryRead() async {
-        let gate = PurchasesAsyncGate()
+    func testHistoricalSyncDoesNotAdoptTheNextUsersIdentityDuringAStoreRead() async throws {
+        let gate = TestGate()
+        facade.historicalDataResult = [makeTransaction(id: "historical")]
+        facade.onHistoricalData = { await gate.wait() }
+        let original = Task { await self.manager.syncHistoricalData() }
+        try await requireCheckpoint(gate.entered)
+        config.userId = "new"
+        manager.userDidChange()
+        await gate.open()
+
+        let oldResult = await original.value
+        XCTAssertFalse(oldResult)
+        XCTAssertTrue(service.sentTransactions.isEmpty)
+        let newResult = await manager.syncHistoricalData()
+        XCTAssertTrue(newResult)
+        XCTAssertEqual(service.sentTransactions.map(\.userId), ["new"])
+    }
+
+    func testConcurrentHistoricalSyncCallsShareOneStoreHistoryRead() async throws {
+        let gate = TestGate()
         facade.historicalDataResult = [makeTransaction(id: "t1")]
         facade.onHistoricalData = { await gate.wait() }
 
         let first = Task { await self.manager.syncHistoricalData() }
-        await waitUntil { self.facade.historicalDataCallsCount == 1 }
-        let second = Task { await self.manager.syncHistoricalData() }
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        try await requireCheckpoint(gate.entered)
+        let second = manager.historicalSyncOperation().task
 
         XCTAssertEqual(facade.historicalDataCallsCount, 1, "concurrent callers must join the same sync")
         await gate.open()
-        _ = await (first.value, second.value)
+        let results = await (first.value, second.value)
+        XCTAssertTrue(results.0)
+        XCTAssertTrue(results.1)
         XCTAssertEqual(facade.historicalDataCallsCount, 1)
         XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["t1"])
     }

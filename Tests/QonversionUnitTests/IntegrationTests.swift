@@ -581,12 +581,59 @@ final class IntegrationTests: XCTestCase {
         let access = TransactionAccess(localStorage: subMgmt.assembly.servicesAssembly.miscAssembly.localStorage())
         XCTAssertEqual(access.owner(of: "tx-dup"), "QON_owner")
         let manager = try XCTUnwrap(subMgmt.purchasesManager as? PurchasesManager)
-        XCTAssertEqual(manager.deferredPurchasesMulticast.clearBacklog().map(\.transaction.id), ["tx-dup"])
+        XCTAssertEqual(manager.deferredPurchasesMulticast.clearBacklog().map(\.value.transaction.id), ["tx-dup"])
         XCTAssertEqual(subMgmt.network.recordedRequests("POST", "/v4/users/*/purchases").count, 1,
                        "the replay and the sweep must not both report the same transaction")
     }
 
     // MARK: - 9. restore owner switch cascades through the graph (A6 cluster #7)
+
+    func testExistingStreamsRefreshBufferedApprovalsAndSkipOldAccessAfterIdentify() async throws {
+        let sdk = SdkWorld(userDefaults: TestDefaults.makeIsolated(), launchMode: .subscriptionManagement)
+        sdk.stubHappyUser()
+        _ = try await sdk.userManager.obtainUser()
+        let purchases = sdk.purchasesManager.deferredPurchases()
+        let updates = sdk.purchasesManager.entitlementsUpdates()
+        let earlySubscription = sdk.purchasesManager.deferredPurchases()
+        let early = awaitingStream { earlySubscription }
+
+        let oldAccess = "/v4/users/" + sdk.uid + "/entitlements"
+        sdk.network.stub("POST", "/v4/users/*/purchases")
+        sdk.network.stub("GET", oldAccess, body: #"{"object":"list","data":[{"id":"previous","is_active":true}]}"#)
+        sdk.storeKit.fetchUnfinishedResult = [Qonversion.Transaction(id: "first", productId: "paid", jws: "verified")]
+        await sdk.purchasesManager.processUnfinishedTransactions()
+        XCTAssertEqual(sdk.network.recordedRequests("GET", oldAccess).count, 1)
+        XCTAssertEqual(sdk.storeKit.finishedTransactions.map(\.id), ["first"])
+
+        sdk.network.stub("GET", "/v4/identities/*", status: 404, body: #"{"error":{"code":"not_found"}}"#)
+        sdk.network.stub("POST", "/v4/identities", body: #"{"id":"ext","user_id":"QON_account_b"}"#)
+        sdk.network.stub("GET", "/v4/users/QON_account_b", body: #"{"id":"QON_account_b","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+        sdk.network.stub("GET", "/v4/users/QON_account_b/entitlements", body: #"{"object":"list","data":[{"id":"current","is_active":true}]}"#)
+        _ = try await sdk.userManager.identify("ext")
+        XCTAssertEqual(sdk.uid, "QON_account_b")
+        sdk.storeKit.fetchUnfinishedResult = [Qonversion.Transaction(id: "second", productId: "next", jws: "verified")]
+        await sdk.purchasesManager.processUnfinishedTransactions()
+
+        let checked = XCTestExpectation(description: "both subscriptions continue after identify")
+        let consumer = Task {
+            for stream in [purchases, early] {
+                var iterator = stream.makeAsyncIterator()
+                for expected in ["first", "second"] {
+                    let approval = await iterator.next()
+                    XCTAssertEqual(approval?.transaction.id, expected)
+                    XCTAssertEqual(approval?.entitlements.keys.sorted(), ["current"])
+                }
+            }
+            var iterator = updates.makeAsyncIterator()
+            let snapshot = await iterator.next()
+            XCTAssertEqual(snapshot?.keys.sorted(), ["current"])
+            checked.fulfill()
+        }
+        defer { consumer.cancel() }
+        try await requireCheckpoint(checked)
+        XCTAssertEqual(sdk.network.recordedRequests("POST", "/v4/users/*/purchases").count, 2)
+        XCTAssertEqual(sdk.storeKit.finishedTransactions.map(\.id), ["first", "second"])
+    }
 
     func testRestoreSwitchesToTheOwnerAndSubsequentRequestsUseTheNewUid() async throws {
         world.stubHappyUser()

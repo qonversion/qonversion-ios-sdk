@@ -77,8 +77,11 @@ final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
         self.now = now
     }
 
-    /// TEST SEAM. Racy by construction, so production code must not branch on
-    /// it; it exists only so tests can observe unregistration.
+    /// Test observations only. Counts may change as soon as the lock is released.
+    var backlogCount: Int {
+        lock.withLock { backlogEntries.count }
+    }
+
     var subscriberCount: Int {
         lock.lock()
         defer { lock.unlock() }

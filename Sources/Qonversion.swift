@@ -16,17 +16,22 @@ import StoreKit
 /// lost with no way for the host to notice. Internal so the behavior is
 /// asserted without initializing the process-wide singleton.
 func awaitingStream<Element: Sendable>(_ source: @escaping @Sendable () async -> AsyncStream<Element>) -> AsyncStream<Element> {
-    return AsyncStream { continuation in
-        let task: Task<Void, Never> = Task {
-            for await element in await source() {
-                continuation.yield(element)
-            }
-            continuation.finish()
-        }
-        continuation.onTermination = { _ in
-            task.cancel()
-        }
+    // Subscribe as soon as initialization finishes, but never prefetch an
+    // account-scoped value into a second buffer outside the manager.
+    // A caller can cancel before initialization. Awaiting just Task.value
+    // would leave that caller suspended until initialization eventually ran.
+    let (ready, signal) = AsyncStream<Void>.makeStream()
+    let subscription = Task {
+        defer { signal.finish() }
+        return await source()
     }
+    return AsyncStream(unfolding: {
+        var readiness = ready.makeAsyncIterator()
+        _ = await readiness.next()
+        guard !Task.isCancelled else { return nil }
+        var iterator = await subscription.value.makeAsyncIterator()
+        return await iterator.next()
+    }, onCancel: { subscription.cancel() })
 }
 
 /// An entry point to use Qonversion SDK.
@@ -287,6 +292,11 @@ public final class Qonversion: @unchecked Sendable {
     /// * a purchase nobody received before the app was terminated comes back
     ///   on a later launch, as long as its transaction is still unfinished.
     ///
+    /// Across account changes the stream keeps queued transactions and
+    /// refreshes their entitlements when read. Values already handed to your
+    /// loop cannot be recalled. If an account changes while processing a
+    /// value, check entitlements again before applying it.
+    ///
     /// A stream you create and drop without iterating counts as having
     /// received what was waiting, so build the stream where you consume it —
     /// and prefer one long-lived subscription for granting content:
@@ -308,8 +318,10 @@ public final class Qonversion: @unchecked Sendable {
     /// that only refresh their access state. It also carries the changes no
     /// purchase describes — a refund or a family-sharing revocation — so it is
     /// the one stream to follow to keep access in sync. Each value is the
-    /// complete access state, not a delta, and stays readable by a stream
-    /// created later:
+    /// complete access state and stays readable by later subscribers on the
+    /// same account. Queued snapshots from previous accounts are skipped.
+    /// After switching accounts, check entitlements again before
+    /// applying a snapshot your loop already received.
     ///
     ///     for await entitlements in Qonversion.shared.entitlementsUpdates { ... }
     public var entitlementsUpdates: AsyncStream<[String: Qonversion.Entitlement]> {
@@ -701,7 +713,9 @@ public final class Qonversion: @unchecked Sendable {
         return awaitingStream { [weak self] in
             guard let self else { return AsyncStream { $0.finish() } }
 
-            return source(await self.awaitManagers())
+            let managers = await self.awaitManagers()
+            guard !Task.isCancelled else { return AsyncStream { $0.finish() } }
+            return source(managers)
         }
     }
 
