@@ -43,8 +43,17 @@ jobs:
           import re
           import sys
           log = Path(sys.argv[1]).read_text()
-          passed = re.findall(r"^Test Case .* passed \(", log, re.MULTILINE)
-          if not passed or re.search(r"^Test Case .* skipped \(", log, re.MULTILINE):
-              raise SystemExit("Expected the staging contract suite to execute without skips")
-          print(f"Passed {len(passed)} staging contract tests")
+          source = Path("Tests/QonversionContractTests/ContractTests.swift").read_text()
+          expected = set(re.findall(r"^    func (test\w+)\(", source, re.MULTILINE))
+          results = re.findall(
+              r"^Test Case '-\[QonversionContractTests\.ContractTests (test\w+)\]' (passed|failed|skipped) \(",
+              log, re.MULTILINE,
+          )
+          passed = {name for name, result in results if result == "passed"}
+          if len(expected) < 13 or passed != expected or len(results) != len(expected):
+              raise SystemExit(
+                  f"Expected every v4 contract once: declared={len(expected)}, results={len(results)}, "
+                  f"missing={sorted(expected - passed)}, unexpected={sorted(passed - expected)}"
+              )
+          print(f"Passed all {len(expected)} staging contract tests")
           PYTHON
