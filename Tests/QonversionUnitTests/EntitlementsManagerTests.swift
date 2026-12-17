@@ -109,6 +109,26 @@ final class EntitlementsManagerTests: XCTestCase {
         ]
     }
 
+    func testOfflineMergeRechecksPurchaseOwnerBeforeCachingOrServing() async throws {
+        setupLocalCalculationContext()
+        service.entitlementsResult = [webEntitlement(id: "web")]
+        _ = try await manager.entitlements()
+        let access = TransactionAccess(localStorage: storage)
+        var cacheReads = 0
+        storage.onDoubleRead = { key in
+            guard key == "qonversion.keys.entitlementsBackendTimestamp" else { return }
+            cacheReads += 1
+            // Context construction reads once. The merge then reads the cache
+            // after taking its ownership snapshot, before committing the grant.
+            if cacheReads == 2 { access.confirm("t1", ownerId: "another-user") }
+        }
+        let served = await manager.localFallbackEntitlements(for: facade.currentEntitlementsResult)
+        XCTAssertGreaterThanOrEqual(cacheReads, 2)
+        XCTAssertEqual(Set(served.keys), ["web"])
+        let cached = try storage.object(forKey: "qonversion.keys.entitlements", dataType: [String: Qonversion.Entitlement].self)
+        XCTAssertEqual(Set(try XCTUnwrap(cached).keys), ["web"])
+    }
+
     func testExcludedTransactionCannotHideAnUnresolvedPurchase() async throws {
         service.error = QonversionError(type: .internal)
         let access = TransactionAccess(localStorage: storage)

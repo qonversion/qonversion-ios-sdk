@@ -40,7 +40,7 @@ final class TransactionReportsGate: @unchecked Sendable {
         case rejected
     }
 
-    typealias ReplayObserver = @Sendable (String, String, ReplayResult) -> Void
+    typealias ReplayObserver = @Sendable (String, String, ReplayResult, Int) -> Void
     typealias Observation = @Sendable () async -> Void
 
     final class Claim: Sendable {
@@ -139,12 +139,15 @@ final class TransactionReportsGate: @unchecked Sendable {
         // persists the decision, observations can still park on this replay.
         let id = claim.transactionId
         let resolving = Claim(transactionId: id, wasReported: claim.wasReported, kind: .replay)
-        let observer = lock.withLock { () -> ReplayObserver? in
+        let decision = lock.withLock { () -> (ReplayObserver?, Int)? in
             guard claims[id] === claim else { return nil }
             claims[id] = resolving
-            return replayObserver
+            return (replayObserver, session)
         }
-        if let userId { observer?(id, userId, result) }
+        guard let (observer, generation) = decision else { return }
+        // Observers can re-enter the gate. Pass the original generation so
+        // bookkeeping can validate it under its own lock, outside this one.
+        if let userId { observer?(id, userId, result, generation) }
         let resume = resolveReplay(resolving, result: result)
         await resume?()
     }

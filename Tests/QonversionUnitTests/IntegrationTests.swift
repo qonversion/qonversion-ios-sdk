@@ -514,6 +514,18 @@ final class IntegrationTests: XCTestCase {
         }
     }
 
+    /// The replay is still holding the HTTP response. A sweep must park its
+    /// callback and return without waiting for the response that it blocks.
+    private static func requireParkedSweep(_ manager: PurchasesManagerInterface) async throws {
+        let parked = XCTestExpectation(description: "unfinished sweep returned while replay was in flight")
+        let sweep = Task {
+            await manager.processUnfinishedTransactions()
+            parked.fulfill()
+        }
+        defer { sweep.cancel() }
+        try await requireCheckpoint(parked)
+    }
+
     func testTransientReplayHandsOffOnceToAnAlreadyWaitingStoreKitSweep() async {
         for (replayStatus, retryStatus) in [(200, 200), (503, 503)] {
             let sdk = SdkWorld(userDefaults: TestDefaults.makeIsolated(), launchMode: .subscriptionManagement)
@@ -530,7 +542,9 @@ final class IntegrationTests: XCTestCase {
             let outage = replayStatus == 200 ? URLError(.networkConnectionLost) : nil
             network.stub("POST", route, status: replayStatus, transportError: outage) { _ in
                 network.stub("POST", route, status: retryStatus)
-                await manager.processUnfinishedTransactions()
+                // The checkpoint records a test failure on timeout. Return
+                // the held response in either case to avoid a circular wait.
+                try? await Self.requireParkedSweep(manager)
             }
 
             await sdk.assembly.servicesAssembly.requestProcessor().processStoredRequests()?.value
@@ -569,7 +583,7 @@ final class IntegrationTests: XCTestCase {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         _ = try XCTUnwrap(subMgmt.network.recordedRequests("POST", "/v4/users/*/purchases").first)
-        await subMgmt.purchasesManager.processUnfinishedTransactions()
+        try await Self.requireParkedSweep(subMgmt.purchasesManager)
         XCTAssertTrue(subMgmt.storeKit.finishedTransactions.isEmpty)
         barrier.continuation.finish()
         let storage = subMgmt.assembly.servicesAssembly.miscAssembly.requestsStorage()
@@ -657,8 +671,14 @@ final class IntegrationTests: XCTestCase {
         _ = try await sdk.userManager.obtainUser()
         let purchases = sdk.purchasesManager.deferredPurchases()
         let updates = sdk.purchasesManager.entitlementsUpdates()
-        let earlySubscription = sdk.purchasesManager.deferredPurchases()
-        let early = awaitingStream { earlySubscription }
+        let manager = try XCTUnwrap(sdk.purchasesManager as? PurchasesManager)
+        let registered = XCTestExpectation(description: "wrapped subscriber registered before the first payment")
+        let early = awaitingStream {
+            let stream = manager.deferredPurchases()
+            registered.fulfill()
+            return stream
+        }
+        try await requireCheckpoint(registered)
 
         let oldAccess = "/v4/users/" + sdk.uid + "/entitlements"
         sdk.network.stub("POST", "/v4/users/*/purchases")
@@ -864,7 +884,7 @@ extension IntegrationTests {
         }
         XCTAssertEqual(world.network.recordedRequests("POST", route).count, 2)
         world.storeKit.fetchUnfinishedResult = [tx]
-        await world.purchasesManager.processUnfinishedTransactions()
+        try await Self.requireParkedSweep(world.purchasesManager)
         try await identifySecondAccount()
         barrier.continuation.finish()
         for _ in 0..<200 where !queue.fetchRequests().isEmpty {

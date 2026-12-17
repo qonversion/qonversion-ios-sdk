@@ -667,6 +667,27 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(service.sentTransactions.map(\.userId), ["QON_next"])
     }
 
+    func testConcurrentRestoreJoinsDuringItsOwnOwnerSwitch() async throws {
+        facade.restoreResult = [makeTransaction(id: "paid")]
+        service.reportedOwnerUserId = "QON_owner"
+        var second: Task<[String: Qonversion.Entitlement], Error>?
+        userManager.onSwitchToUser = { [weak self] owner in
+            guard let self else { return }
+            self.config.userId = owner
+            let current = self.manager.joinedRestoreTask()
+            self.manager.userDidChange()
+            let joining = self.manager.joinedRestoreTask()
+            XCTAssertEqual(joining, current)
+            second = joining
+        }
+
+        _ = try await manager.restore()
+        let joining = try XCTUnwrap(second)
+        _ = try await joining.value
+        XCTAssertEqual(facade.facadeRestoreCallsCount, 1)
+        XCTAssertEqual(service.sentTransactions.map(\.userId), [uid])
+    }
+
     func testRestoreAfterSwitchDoesNotJoinTheOldReportOrLoseItsNewSlot() async throws {
         let reporting = TestGate("old report")
         let restoring = TestGate("new restore")
@@ -2508,6 +2529,80 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertFalse(duplicate, "A competing call returned success before an HTTP acknowledgement; pending report then failed.")
     }
 
+    func testLateRestoreRefusalBlocksTheOriginalBuyersOfflineGrant() async throws {
+        let payment = makeTransaction(id: "restore-denial")
+        let access = TransactionAccess(localStorage: localStorage)
+        access.confirm("restore-denial", ownerId: uid)
+        facade.restoreResult = [payment]
+        service.error = unacceptablePurchaseError()
+        service.onSend = { [weak self] in
+            self?.config.userId = "next"
+            self?.manager.userDidChange()
+        }
+
+        _ = try await manager.restore()
+
+        XCTAssertFalse(access.snapshot().allows(payment, userId: uid))
+        XCTAssertEqual(access.owner(of: "restore-denial"), uid)
+        XCTAssertTrue(facade.finishedTransactions.isEmpty)
+    }
+
+    func testLateHistoryRefusalCannotUndoAnOwnershipTransfer() async {
+        let payment = makeTransaction(id: "history-denial")
+        let access = TransactionAccess(localStorage: localStorage)
+        access.confirm("history-denial", ownerId: uid)
+        facade.historicalDataResult = [payment]
+        service.error = unacceptablePurchaseError()
+        service.onSend = { [weak self] in
+            self?.config.userId = "next"
+            self?.manager.userDidChange()
+            access.confirm("history-denial", ownerId: "next")
+        }
+
+        let completed = await manager.syncHistoricalData()
+
+        XCTAssertFalse(completed)
+        XCTAssertTrue(access.snapshot().allows(payment, userId: "next"))
+        XCTAssertEqual(access.owner(of: "history-denial"), "next")
+    }
+
+    func testLateObservedRefusalBlocksOfflineAccessWithoutFinishingForTheNextAccount() async {
+        manager = makeManager(launchMode: .subscriptionManagement)
+        let payment = makeTransaction(id: "observed-denial")
+        let access = TransactionAccess(localStorage: localStorage)
+        access.confirm("observed-denial", ownerId: uid)
+        facade.unfinishedTransactionsResult = [payment]
+        service.error = unacceptablePurchaseError()
+        service.onSend = { [weak self] in
+            self?.config.userId = "next"
+            self?.manager.userDidChange()
+        }
+
+        await manager.processUnfinishedTransactions()
+
+        XCTAssertFalse(access.snapshot().allows(payment, userId: uid))
+        XCTAssertTrue(facade.finishedTransactions.isEmpty)
+        XCTAssertTrue(manager.deferredPurchasesMulticast.clearBacklog().isEmpty)
+    }
+
+    func testReplayDecisionCannotRestoreARejectionAfterSameUIDLogout() async throws {
+        let gate = TransactionReportsGate()
+        manager = makeManager(reportsGate: gate)
+        let session = gate.currentSession
+        let payment = makeTransaction(id: "paid")
+        let access = TransactionAccess(localStorage: localStorage)
+        try access.recordReplay("paid", reportedBy: uid, result: .rejected)
+        manager.userDidChange()
+        manager.recordReplayDecision("paid", userId: uid, result: .rejected, session: session)
+
+        let rejected = try localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self)
+        XCTAssertNil(rejected)
+        XCTAssertFalse(access.snapshot().allows(payment, userId: uid))
+        facade.unfinishedTransactionsResult = [payment]
+        await manager.processUnfinishedTransactions()
+        XCTAssertEqual(service.sentTransactions.count, 1)
+    }
+
     func testDelayedRefusalDoesNotBanTheNewUsersSweep() async {
         let payment = makeTransaction(id: "delayed-denial")
         let blocked = PurchasesAsyncGate()
@@ -2519,6 +2614,9 @@ final class PurchasesManagerTests: XCTestCase {
         manager.userDidChange()
         await blocked.open()
         _ = await first.value
+        let journal = TransactionAccess(localStorage: localStorage).snapshot()
+        XCTAssertTrue(journal.denials.contains("delayed-denial"))
+        XCTAssertNil(journal.owners["delayed-denial"], "a refusal cannot assign an unowned payment")
         service.error = nil
         service.onSend = nil
         facade.unfinishedTransactionsResult = [payment]

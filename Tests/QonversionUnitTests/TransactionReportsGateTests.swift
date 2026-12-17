@@ -76,7 +76,8 @@ final class TransactionReportsGateTests: XCTestCase {
         XCTAssertNil(gate.tryTakeForObservation("tx", in: session) {
             XCTFail("Reset discarded the parked observation")
         })
-        gate.observeReplay { [weak gate] id, _, _ in
+        gate.observeReplay { [weak gate] id, _, _, generation in
+            XCTAssertEqual(generation, session)
             gate?.release(replay)
             XCTAssertNil(gate?.tryTake(id, in: session))
             gate?.reset()

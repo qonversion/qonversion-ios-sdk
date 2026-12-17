@@ -177,8 +177,7 @@ private extension EntitlementsManager {
             // plus local calculation; the error surfaces only with nothing to serve.
             let transactions: [Qonversion.Transaction] = await storeKitFacade.currentEntitlements()
             let context: LocalCalculationContext = await localCalculationContext(for: transactions)
-            // A rejected persist means the user changed mid-run: the merge
-            // describes the previous user, so the original failure surfaces instead.
+            // A local result can be served only for a stable user and purchase owner.
             guard let fallback = localFallbackEntitlements(for: transactions, context: context, generation: generation) else { throw error }
             // A refusal only settles that transaction. A different purchase
             // may still be unresolved because its mapping is unavailable.
@@ -306,12 +305,13 @@ private extension EntitlementsManager {
         )
     }
 
-    /// nil means the persist was rejected by a user change — the result
-    /// describes somebody else and must not be served.
+    /// Returns nil if the session changed or ongoing ownership updates
+    /// prevent committing a consistent result.
     func localFallbackEntitlements(
         for transactions: [Qonversion.Transaction],
         context: LocalCalculationContext,
-        generation: Int
+        generation: Int,
+        retryOnAccessChange: Bool = true
     ) -> (grants: [String: Qonversion.Entitlement], allExcluded: Bool)? {
         let products = productsDataSource.cachedProducts()
         let access = transactionAccess.snapshot()
@@ -371,7 +371,12 @@ private extension EntitlementsManager {
         let merged = EntitlementsCalculator.merge(calculated, into: uncontradicted) { id in
             sources[id] = calculatedSources[id]
         }
-        guard persist(merged, ifGenerationIs: generation, isBackendAnswer: false, localSources: sources) else { return nil }
+        guard persist(merged, ifGenerationIs: generation, isBackendAnswer: false, localSources: sources, expectedAccess: access) else {
+            // A refusal or transfer can arrive on the same account. Reuse the
+            // StoreKit context and recompute once, keeping independent grants.
+            guard retryOnAccessChange, currentGeneration() == generation else { return nil }
+            return localFallbackEntitlements(for: transactions, context: context, generation: generation, retryOnAccessChange: false)
+        }
 
         return (servable(merged), !transactions.isEmpty && excluded.count == transactions.count)
     }
@@ -470,15 +475,23 @@ private extension EntitlementsManager {
         }
     }
 
-    /// The generation check and the write are one step: a user switch between
-    /// them would resurrect the previous user's entitlements. false means the
-    /// write was refused — the caller must not serve the value.
+    /// Check the session and, for local grants, the ownership used in the
+    /// calculation. Neither can change between the check and the cache write.
     @discardableResult
-    func persist(_ entitlements: [String: Qonversion.Entitlement], ifGenerationIs generation: Int, isBackendAnswer: Bool, localSources: [String: LocalGrantSource] = [:]) -> Bool {
+    func persist(_ entitlements: [String: Qonversion.Entitlement], ifGenerationIs generation: Int, isBackendAnswer: Bool, localSources: [String: LocalGrantSource] = [:], expectedAccess: TransactionAccess.State? = nil) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard generation == cacheGeneration else { return false }
+        if let expectedAccess {
+            return transactionAccess.withUnchangedState(expectedAccess) {
+                writeEntitlements(entitlements, isBackendAnswer: isBackendAnswer, localSources: localSources)
+            }
+        }
+        writeEntitlements(entitlements, isBackendAnswer: isBackendAnswer, localSources: localSources)
+        return true
+    }
 
+    private func writeEntitlements(_ entitlements: [String: Qonversion.Entitlement], isBackendAnswer: Bool, localSources: [String: LocalGrantSource]) {
         do {
             // A failed replacement must leave the previous grants and their
             // provenance together, including the index of a pre-upgrade cache.
@@ -492,8 +505,6 @@ private extension EntitlementsManager {
         } catch {
             logger.error("Failed to persist entitlements: " + error.message)
         }
-
-        return true
     }
 }
 
@@ -506,7 +517,7 @@ struct TransactionAccess {
     private static let lock = NSLock()
     let localStorage: LocalStorageInterface
 
-    struct State: Codable {
+    struct State: Codable, Equatable {
         var owners: [String: String] = [:]
         var denials: Set<String> = []
         var queued: Set<String> = []
@@ -595,6 +606,14 @@ struct TransactionAccess {
         Self.lock.withLock { read() }
     }
 
+    func withUnchangedState(_ expected: State, perform write: () -> Void) -> Bool {
+        Self.lock.withLock {
+            guard read() == expected else { return false }
+            write()
+            return true
+        }
+    }
+
     func owner(of transactionId: String) -> String? {
         snapshot().owners[transactionId]
     }
@@ -649,8 +668,11 @@ struct TransactionAccess {
         }
     }
 
-    func reject(_ transactionId: String) {
+    func reject(_ transactionId: String, reportedBy userId: String? = nil) {
         update { state in
+            // A late refusal cannot undo a transfer. For an unassigned
+            // purchase, deny offline access without inventing an owner.
+            if let userId, let owner = state.owners[transactionId], owner != userId { return }
             state.remember(transactionId)
             state.denials.insert(transactionId)
         }
