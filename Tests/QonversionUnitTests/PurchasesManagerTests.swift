@@ -2841,10 +2841,9 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(userManager.switchedToUserIds, ["QON_owner"])
     }
 
-    func testSyncHistoricalDataSwitchesToTheOwnerEvenWhenTheListenerAlreadyClaimedTheGate() async {
+    func testSyncHistoricalDataSwitchesToTheOwnerEvenWhenTheListenerAlreadyClaimedTheGate() async throws {
         let transaction = makeTransaction(id: "t1")
-        manager.transactionUpdated(transaction)
-        await waitUntil { self.service.sentTransactions.count >= 1 }
+        try await completeListenerReport(transaction)
 
         facade.historicalDataResult = [transaction]
         service.reportedOwnerUserId = "QON_owner"

@@ -577,7 +577,7 @@ final class IntegrationTests: XCTestCase {
             transactionId: "tx-dup"
         ))
 
-        subMgmt.assembly.replayStoredRequests()
+        let replay = subMgmt.assembly.replayStoredRequests()
         defer { barrier.continuation.finish() }
         for _ in 0..<200 where subMgmt.network.recordedRequests("POST", "/v4/users/*/purchases").isEmpty {
             try await Task.sleep(nanoseconds: 10_000_000)
@@ -586,10 +586,8 @@ final class IntegrationTests: XCTestCase {
         try await Self.requireParkedSweep(subMgmt.purchasesManager)
         XCTAssertTrue(subMgmt.storeKit.finishedTransactions.isEmpty)
         barrier.continuation.finish()
+        try await requireReplayCompletion(replay)
         let storage = subMgmt.assembly.servicesAssembly.miscAssembly.requestsStorage()
-        for _ in 0..<200 where !storage.fetchRequests().isEmpty {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
         XCTAssertTrue(storage.fetchRequests().isEmpty)
         XCTAssertEqual(subMgmt.storeKit.finishedTransactions.compactMap(\.id), ["tx-dup"])
         let access = TransactionAccess(localStorage: subMgmt.assembly.servicesAssembly.miscAssembly.localStorage())
@@ -878,7 +876,7 @@ extension IntegrationTests {
             var events = barrier.stream.makeAsyncIterator()
             _ = await events.next()
         }
-        world.assembly.replayStoredRequests()
+        let replay = world.assembly.replayStoredRequests()
         for _ in 0..<200 where world.network.recordedRequests("POST", route).count < 2 {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -887,9 +885,7 @@ extension IntegrationTests {
         try await Self.requireParkedSweep(world.purchasesManager)
         try await identifySecondAccount()
         barrier.continuation.finish()
-        for _ in 0..<200 where !queue.fetchRequests().isEmpty {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        try await requireReplayCompletion(replay)
 
         XCTAssertTrue(queue.fetchRequests().isEmpty)
         let journal = TransactionAccess(localStorage: misc.localStorage()).snapshot()

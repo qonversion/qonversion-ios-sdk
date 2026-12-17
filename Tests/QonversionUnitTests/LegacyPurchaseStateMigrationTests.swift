@@ -374,7 +374,7 @@ final class LegacyMigrationHostDefaultsTests: XCTestCase {
         super.tearDown()
     }
 
-    func testRepeatedSDKLaunchesPreserveBothLegacyRequestQueuesInEachDefaultsSuite() throws {
+    func testRepeatedSDKLaunchesPreserveBothLegacyRequestQueuesInEachDefaultsSuite() async throws {
         let suite = try XCTUnwrap(UserDefaults(suiteName: "qonversion.localstorage.main"))
         let suiteArchives = try legacyRequestArchives(transactionId: "123")
         let hostArchives = try legacyRequestArchives(transactionId: "456")
@@ -387,7 +387,7 @@ final class LegacyMigrationHostDefaultsTests: XCTestCase {
 
         for _ in 0..<2 {
             let assembly = QonversionAssembly(apiKey: "test-key", userDefaults: hostDefaults, launchMode: .analytics)
-            assembly.replayStoredRequests()
+            try await requireReplayCompletion(assembly.replayStoredRequests())
             for (key, archive) in suiteArchives {
                 XCTAssertEqual(suite.data(forKey: key), archive, "6.x SDK suite: \(key)")
             }

@@ -28,6 +28,22 @@ func requireCheckpoint(_ expectation: XCTestExpectation, file: StaticString = #f
     }
 }
 
+/// A queue row can disappear before its StoreKit callback finishes.
+func requireReplayCompletion(_ task: Task<Void, Never>?, file: StaticString = #filePath, line: UInt = #line) async throws {
+    let replay = try XCTUnwrap(task, "Expected a replay task", file: file, line: line)
+    let completed = XCTestExpectation(description: "legacy staging and replay callbacks finished")
+    Task {
+        await replay.value
+        completed.fulfill()
+    }
+    do {
+        try await requireCheckpoint(completed, file: file, line: line)
+    } catch {
+        replay.cancel()
+        throw error
+    }
+}
+
 private enum CheckpointError: Error {
     case missed
 }
