@@ -9,5 +9,5 @@ import Foundation
 /// provides no runtime version metadata, so the version lives in this constant
 /// and the release tooling rewrites it.
 enum SDKVersion {
-    static let current: String = "1.0"
+    static let current: String = "7.0.0-alpha.1"
 }
