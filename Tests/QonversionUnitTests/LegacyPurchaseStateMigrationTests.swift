@@ -264,6 +264,38 @@ final class LegacyPurchaseStateMigrationTests: XCTestCase {
 
     // MARK: - the host-provided defaults (the ObjC dual write)
 
+    func testCorruptHostOptionsRetryOnlyWithTheOriginalMirrorProjectAndUser() throws {
+        let options = LegacyArchivedPurchaseOptions(quantity: 1, contextKeys: ["offer"], screenUid: "paywall")
+        let archive = try legacyArchive(of: ["pro": options])
+        hostDefaults.set("buyer", forKey: LegacyDefaults.userIdKey)
+        hostDefaults.set(Data([0x01]), forKey: legacyOptionsKey)
+        legacyDefaults.set("buyer", forKey: LegacyDefaults.userIdKey)
+        legacyDefaults.set(archive, forKey: legacyOptionsKey)
+        targetDefaults.droppedKey = associationsKey
+        let migration = makeMigration()
+        migration.run(apiKey: "project")
+        XCTAssertEqual(legacyDefaults.data(forKey: legacyOptionsKey), archive)
+
+        // Account adoption consumes the old IDs even when the cache write failed.
+        hostDefaults.set(true, forKey: LegacyDefaults.migrationCompleteKey)
+        hostDefaults.removeObject(forKey: LegacyDefaults.userIdKey)
+        hostDefaults.set("buyer", forKey: UserServiceStorageKeys.userIdKey.rawValue)
+        legacyDefaults.removeObject(forKey: LegacyDefaults.userIdKey)
+        targetDefaults.droppedKey = nil
+        migration.run(apiKey: "other")
+        XCTAssertTrue(try storedAssociations().isEmpty)
+        legacyDefaults.set("another-user", forKey: LegacyDefaults.userIdKey)
+        migration.run(apiKey: "project")
+        XCTAssertTrue(try storedAssociations().isEmpty)
+        XCTAssertEqual(legacyDefaults.data(forKey: legacyOptionsKey), archive)
+
+        legacyDefaults.removeObject(forKey: LegacyDefaults.userIdKey)
+        XCTAssertEqual(migration.run(apiKey: "project"), .init(migratedAssociations: 1))
+        XCTAssertEqual(try storedAssociations()["pro"]?.screenUid, "paywall")
+        XCTAssertNil(hostDefaults.object(forKey: legacyOptionsKey))
+        XCTAssertNil(legacyDefaults.object(forKey: legacyOptionsKey))
+    }
+
     func testTheHostProvidedDefaultsAreThePreferredSource() throws {
         // QNUserDefaultsStorage wrote every blob to BOTH the suite and the
         // host's customUserDefaults, and read the custom one first.

@@ -123,24 +123,75 @@ final class QonversionAssembly {
 
     /// Resends requests that failed on transport in previous sessions —
     /// called once per initialization by the facade, after the graph is built.
-    func replayStoredRequests() {
+    @discardableResult
+    func replayStoredRequests() -> Task<Void, Never>? {
         let processor = servicesAssembly.requestProcessor()
         let migration = LegacyPurchaseReportMigration(
             host: miscAssembly.userDefaults, mirror: UserDefaults(suiteName: LegacyDefaults.suiteName),
             apiKey: miscAssembly.apiKey, userId: miscAssembly.internalConfig.userId
         )
-        guard migration.hasArchives else {
-            processor.processStoredRequests()
-            return
-        }
+        guard migration.hasArchives else { return processor.processStoredRequests() }
 
         let store = servicesAssembly.storeKitFacade()
         let service = servicesAssembly.purchasesService()
         let queue = miscAssembly.requestsStorage()
         let access = TransactionAccess(localStorage: miscAssembly.localStorage())
-        Task {
-            await migration.stage(store: store, service: service, queue: queue, access: access)
-            processor.processStoredRequests()
+        // Snapshot only the payer's IDs before replay can remove the rows.
+        // A logout during history also resets the in-memory reports gate.
+        let queued = Set(queue.fetchRequests().compactMap { request -> String? in
+            guard request.purchaseUserId == migration.userId else { return nil }
+            if let id = request.transactionId { return id }
+            // Older Swift queues only carried this ID in the dedup key.
+            let prefix = "createPurchase-\(migration.userId)-"
+            guard let key = request.dedupKey, key.hasPrefix(prefix) else { return nil }
+            return String(key.dropFirst(prefix.count))
+        })
+        let replay = processor.processStoredRequests()
+
+        // A second full pass would immediately retry failed purchases and
+        // auxiliary requests. Restrict reads to the new reports, but keep
+        // all acknowledgement and retry writes on the original queue.
+        struct MigratedReports: RequestsStorageInterface {
+            let queue: RequestsStorageInterface
+            let userId: String
+            let ids: Set<String>
+
+            func fetchRequests() -> [StoredRequest] {
+                queue.fetchRequests().filter { $0.purchaseUserId == userId && $0.transactionId.map(ids.contains) == true }
+            }
+
+            var cleanGeneration: Int { queue.cleanGeneration }
+            func clean() { queue.clean() }
+            func remove(_ request: StoredRequest) { queue.remove(request) }
+            func append(_ request: StoredRequest, ifGenerationIs generation: Int) {
+                queue.append(request, ifGenerationIs: generation)
+            }
+            func replace(_ request: StoredRequest, with replacement: StoredRequest, ifGenerationIs generation: Int) {
+                queue.replace(request, with: replacement, ifGenerationIs: generation)
+            }
+            func removeAll(ifGenerationIs generation: Int, where shouldRemove: @Sendable (StoredRequest) -> Bool) {
+                queue.removeAll(ifGenerationIs: generation, where: shouldRemove)
+            }
+        }
+
+        let provider = miscAssembly.internalConfig
+        let gate = miscAssembly.transactionReportsGate()
+        let session = gate.currentSession
+        return Task {
+            let added = await migration.stage(store: store, service: service, queue: queue, access: access) { id in
+                queued.contains(id) || (gate.wasReported(id) && gate.currentSession == session)
+            }
+            if !added.isEmpty, let base = processor as? RequestProcessor {
+                let reports = MigratedReports(queue: queue, userId: migration.userId, ids: added)
+                let followUp = RequestProcessor(
+                    baseURL: base.baseURL, networkProvider: base.networkProvider, headersBuilder: base.headersBuilder,
+                    errorHandler: base.errorHandler, decoder: base.decoder, retriableRequestKinds: base.retriableRequestKinds,
+                    requestsStorage: reports, rateLimiter: base.rateLimiter, reportsGate: base.reportsGate,
+                    criticalErrorLatch: base.criticalErrorLatch, userIdProvider: provider, transactionAccess: access
+                )
+                await followUp.processStoredRequests()?.value
+            }
+            await replay?.value
         }
     }
 

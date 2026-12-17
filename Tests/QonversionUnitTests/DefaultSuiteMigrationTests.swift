@@ -49,6 +49,69 @@ final class DefaultSuiteMigrationTests: XCTestCase {
         XCTAssertNil(observed.object(forKey: queue))
     }
 
+    func testDroppedOrdinaryWriteRetainsCompleteSourceUntilRetry() throws {
+        let suite = "migration-refused-" + UUID().uuidString
+        let observed = try XCTUnwrap(ObservedDefaults(suiteName: suite))
+        defer { observed.removePersistentDomain(forName: suite) }
+        let uid = UserServiceStorageKeys.userIdKey.rawValue
+        let cache = "qonversion.keys.entitlements"
+        let queue = SDKStorageKeys.requests(forApiKey: "project")
+        let keys = [cache, uid, SDKStorageKeys.apiKey, queue]
+        source.set("project", forKey: SDKStorageKeys.apiKey)
+        source.set("buyer", forKey: uid)
+        source.set(Data("grants".utf8), forKey: cache)
+        source.set(try JSONEncoder().encode([report("paid")]), forKey: queue)
+        let snapshot = source.dictionaryWithValues(forKeys: keys)
+        let migration = DefaultSuiteMigration(source: source, destination: observed)
+        observed.droppedWriteKey = cache
+        migration.move(keys: keys)
+        XCTAssertEqual(source.dictionaryWithValues(forKeys: keys) as NSDictionary, snapshot as NSDictionary)
+
+        observed.droppedWriteKey = nil
+        migration.move(keys: keys)
+        XCTAssertEqual(observed.dictionaryWithValues(forKeys: keys) as NSDictionary, snapshot as NSDictionary)
+        for key in keys { XCTAssertNil(source.object(forKey: key)) }
+    }
+
+    func testDefaultLaunchKeepsTheOriginalAccountWhenAnInterruptedQueueCopyCannotDecode() throws {
+        let standard = UserDefaults.standard
+        let sdk = QonversionDefaults.resolve(nil)
+        let uid = UserServiceStorageKeys.userIdKey.rawValue
+        let original = UserServiceStorageKeys.originalUserIdKey.rawValue
+        let queue = SDKStorageKeys.requests(forApiKey: "project")
+        let keys = SDKStorageKeys.defaultSuiteMigrationKeys(currentApiKey: "project", standardDefaults: standard)
+        let saved = keys.map { standard.object(forKey: $0) }
+        let savedSuite = sdk.persistentDomain(forName: QonversionDefaults.suiteName)
+        sdk.removePersistentDomain(forName: QonversionDefaults.suiteName)
+        defer {
+            sdk.removePersistentDomain(forName: QonversionDefaults.suiteName)
+            if let savedSuite { sdk.setPersistentDomain(savedSuite, forName: QonversionDefaults.suiteName) }
+            for (key, value) in zip(keys, saved) { standard.set(value, forKey: key) }
+        }
+        for key in keys { standard.removeObject(forKey: key) }
+        standard.set("project", forKey: SDKStorageKeys.apiKey)
+        standard.set("buyer", forKey: uid)
+        standard.set("anonymous", forKey: original)
+        let unknown = Data("unknown-queue-format".utf8)
+        standard.set(unknown, forKey: queue)
+        // A previous migration stopped after copying the queue but before the UID.
+        sdk.set(unknown, forKey: queue)
+
+        let launch = QonversionAssembly(apiKey: "project", userDefaults: nil)
+        XCTAssertEqual(launch.servicesAssembly.miscAssembly.internalConfig.userId, "buyer")
+        XCTAssertEqual(sdk.string(forKey: original), "anonymous")
+        XCTAssertEqual(sdk.data(forKey: queue), unknown)
+        XCTAssertEqual(standard.data(forKey: queue), unknown)
+        XCTAssertEqual(standard.string(forKey: uid), "buyer")
+
+        let valid = try JSONEncoder().encode([report("paid")])
+        standard.set(valid, forKey: queue)
+        sdk.removeObject(forKey: queue)
+        _ = QonversionAssembly(apiKey: "project", userDefaults: nil)
+        XCTAssertEqual(sdk.data(forKey: queue), valid)
+        XCTAssertNil(standard.object(forKey: queue))
+    }
+
     private func prepareQueues() -> (String, [String]) {
         for defaults in [source!, destination!] {
             defaults.set("project", forKey: SDKStorageKeys.apiKey)
@@ -149,6 +212,8 @@ final class DefaultSuiteMigrationTests: XCTestCase {
 
     func testAuxiliaryOverflowKeepsBothQueuesUntilSpaceIsAvailableAndNeverCountsPayments() throws {
         let (key, keys) = prepareQueues()
+        destination.removeObject(forKey: SDKStorageKeys.apiKey)
+        destination.removeObject(forKey: UserServiceStorageKeys.userIdKey.rawValue)
         let old = RequestsStorage(userDefaults: source, storeKey: key)
         let current = RequestsStorage(userDefaults: destination, storeKey: key)
         let full = (0..<RequestsStorage.maxStoredRequests).map { auxiliary("createDevice-\($0)", "device") }
@@ -161,6 +226,8 @@ final class DefaultSuiteMigrationTests: XCTestCase {
         migration.move(keys: keys)
         XCTAssertEqual(source.data(forKey: key), original)
         XCTAssertEqual(source.string(forKey: "qonversion.keys.userId"), "buyer")
+        XCTAssertEqual(destination.string(forKey: SDKStorageKeys.apiKey), "project")
+        XCTAssertEqual(destination.string(forKey: UserServiceStorageKeys.userIdKey.rawValue), "buyer")
         XCTAssertEqual(current.fetchRequests(), full)
 
         current.remove(full[0])

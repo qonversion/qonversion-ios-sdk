@@ -22,32 +22,39 @@ final class DefaultSuiteMigration {
             // The account and project form a single snapshot. Filling individual
             // gaps from a different domain can grant its cached access to this user.
             // Leave a conflicting source intact, including undelivered payments.
-            for identityKey in [SDKStorageKeys.apiKey, "qonversion.keys.userId"] {
+            let identityKeys = [SDKStorageKeys.apiKey, UserServiceStorageKeys.userIdKey.rawValue]
+            for identityKey in identityKeys {
                 if let current = destination.string(forKey: identityKey),
                    current != source.string(forKey: identityKey) {
                     return
                 }
             }
 
-            // Keep the entire identity snapshot in the source until every
-            // pending write has a destination. An interruption during copy
-            // can then resume without failing the account check above.
+            // Initialization continues even if a queue merge must wait. Establish
+            // the project and UID before publishing user state, and copy the
+            // rest of the account before UserService can seed a new identity.
+            let allowed = Set(keys)
+            let identity = identityKeys.filter(allowed.contains)
+            let queues = allowed.filter { $0.hasPrefix(SDKStorageKeys.requests(forApiKey: "")) }
+            let ordinary = allowed.subtracting(identity).subtracting(queues)
             var copied: [String] = []
-            for key in Set(keys) {
-                guard let sourceValue = source.object(forKey: key) else {
-                    continue
-                }
-
-                if key.hasPrefix(SDKStorageKeys.requests(forApiKey: "")) {
-                    // Preserve the entire source, including its identity, if
-                    // either queue cannot be reconciled or the write fails.
-                    guard let data = sourceValue as? Data, copyQueue(data, forKey: key) else { return }
-                } else if destination.object(forKey: key) == nil {
+            for key in identity + ordinary {
+                guard let sourceValue = source.object(forKey: key) else { continue }
+                if destination.object(forKey: key) == nil {
                     destination.set(sourceValue, forKey: key)
+                    guard let stored = destination.object(forKey: key) as? NSObject,
+                          stored.isEqual(sourceValue) else { return }
                 }
                 copied.append(key)
             }
-            for key in copied {
+            for key in queues {
+                guard let sourceValue = source.object(forKey: key) else { continue }
+                guard let data = sourceValue as? Data, copyQueue(data, forKey: key) else { return }
+                copied.append(key)
+            }
+            // Keep the source intact until every copy is verified. Retire
+            // identity last so interrupted cleanup can resume for this owner.
+            for key in copied.reversed() {
                 source.removeObject(forKey: key)
             }
         }

@@ -369,16 +369,65 @@ final class LegacyEntitlementsMigrationTests: XCTestCase {
         XCTAssertNil(legacyDefaults.object(forKey: legacyTransferredKey))
     }
 
+    func testCorruptHostRecoversMatchingMirrorGrantsClocksAndMapping() throws {
+        for defaults in [targetDefaults!, legacyDefaults!] {
+            defaults.set("buyer", forKey: LegacyDefaults.userIdKey)
+        }
+        targetDefaults.set(Data([0x01]), forKey: legacyEntitlementsKey)
+        targetDefaults.set(999.0, forKey: legacyTimestampKey)
+        targetDefaults.set(try legacyArchive(of: ["wrong": "shape"]), forKey: legacyRelationKey)
+        let grant = LegacyArchivedEntitlement(entitlementID: "vip")
+        legacyDefaults.set(try legacyArchive(of: ["vip": grant]), forKey: legacyEntitlementsKey)
+        legacyDefaults.set(123.5, forKey: legacyTimestampKey)
+        legacyDefaults.set(try legacyArchive(of: ["pro": ["vip"]]), forKey: legacyRelationKey)
+
+        let outcome = makeMigration(hostDefaults: targetDefaults).run(apiKey: "project")
+
+        XCTAssertEqual(outcome, .init(migratedRelations: 1, migratedEntitlements: 1))
+        let grants = try storage.object(forKey: entitlementsKey, dataType: [String: Qonversion.Entitlement].self)
+        XCTAssertEqual(grants?["vip"]?.active, true)
+        XCTAssertEqual(storage.double(forKey: entitlementsTimestampKey), 123.5)
+        XCTAssertEqual(storage.double(forKey: backendTimestampKey), 123.5)
+        let mapping = try storage.object(forKey: productPermissionsKey, dataType: [String: [String]].self)
+        XCTAssertEqual(mapping, ["pro": ["vip"]])
+        for defaults in [targetDefaults!, legacyDefaults!] {
+            for key in [legacyEntitlementsKey, legacyTimestampKey, legacyRelationKey] {
+                XCTAssertNil(defaults.object(forKey: key))
+            }
+        }
+    }
+
+    func testCorruptHostLeavesMirrorsForOtherUsersOrProjectsUntouched() throws {
+        let archive = try legacyArchive(of: ["pro": ["vip"]])
+        targetDefaults.set("buyer", forKey: LegacyDefaults.userIdKey)
+        for (project, user) in [("project", "someone-else"), ("other", "buyer")] {
+            targetDefaults.set(Data([0x01]), forKey: legacyRelationKey)
+            legacyDefaults.set(user, forKey: LegacyDefaults.userIdKey)
+            legacyDefaults.set(project, forKey: SDKStorageKeys.apiKey)
+            legacyDefaults.set(archive, forKey: legacyRelationKey)
+
+            let outcome = makeMigration(hostDefaults: targetDefaults).run(apiKey: "project")
+
+            XCTAssertTrue(outcome.relationDecodeFailed)
+            XCTAssertNil(targetDefaults.object(forKey: productPermissionsKey))
+            XCTAssertEqual(legacyDefaults.data(forKey: legacyRelationKey), archive)
+        }
+    }
+
     func testUndecodableDataIsConsumedAndReported() {
         // Not retried on every launch forever, and not silently either.
         legacyDefaults.set(Data([0x01, 0x02, 0x03]), forKey: legacyEntitlementsKey)
         legacyDefaults.set(Data([0x04, 0x05]), forKey: legacyRelationKey)
 
-        let outcome = makeMigration().run()
+        targetDefaults.set(Data([0x06]), forKey: legacyEntitlementsKey)
+        targetDefaults.set(Data([0x07]), forKey: legacyRelationKey)
+        let outcome = makeMigration(hostDefaults: targetDefaults).run()
 
         XCTAssertTrue(outcome.entitlementsDecodeFailed)
         XCTAssertTrue(outcome.relationDecodeFailed)
         XCTAssertEqual(outcome.migratedEntitlements, 0)
+        XCTAssertNil(targetDefaults.object(forKey: legacyEntitlementsKey))
+        XCTAssertNil(targetDefaults.object(forKey: legacyRelationKey))
         XCTAssertNil(legacyDefaults.object(forKey: legacyEntitlementsKey))
         XCTAssertNil(legacyDefaults.object(forKey: legacyRelationKey))
     }

@@ -73,6 +73,7 @@ struct LegacyPurchaseStateMigration {
         do {
             try migration.consume(LegacyKeys.purchaseOptions.rawValue) { sources in
                 try migratePurchaseOptions(from: sources, into: &outcome)
+                return !outcome.optionsDecodeFailed
             }
         } catch {
             logger.warning("Failed to store the migrated purchase contexts: " + error.message)
@@ -81,6 +82,7 @@ struct LegacyPurchaseStateMigration {
         do {
             try migration.consume(LegacyKeys.historicalDataSynced.rawValue) { sources in
                 try migrateHistoricalDataFlag(from: sources, into: &outcome)
+                return true
             }
         } catch {
             logger.warning("Failed to store the historical sync flag: " + error.message)
@@ -96,11 +98,11 @@ struct LegacyPurchaseStateMigration {
     // MARK: - Private
 
     private func migratePurchaseOptions(from sources: [UserDefaults], into outcome: inout Outcome) throws {
-        guard let data: Data = LegacyDefaults.data(forKey: LegacyKeys.purchaseOptions.rawValue, in: sources) else { return }
-
-        let mappings: [String: AnyClass] = ["QONPurchaseOptions": LegacyArchivedPurchaseOptions.self]
-        guard let root = LegacyDefaults.unarchivedRoot(from: data, classMappings: mappings),
-              let archived = root as? [String: LegacyArchivedPurchaseOptions] else {
+        let legacyKey = LegacyKeys.purchaseOptions.rawValue
+        guard let (archived, _) = LegacyDefaults.archive(
+            forKey: legacyKey, in: sources, as: [String: LegacyArchivedPurchaseOptions].self,
+            classMappings: ["QONPurchaseOptions": LegacyArchivedPurchaseOptions.self]
+        ) else {
             outcome.optionsDecodeFailed = true
             return
         }
@@ -229,6 +231,13 @@ enum LegacyDefaults {
         init(host: UserDefaults?, suite: UserDefaults?, apiKey: String?) {
             self.host = host
             self.apiKey = apiKey
+            // 6.x did not stamp its cache with a project. If the suite also
+            // carries an explicit project, never use a conflicting mirror.
+            let suite = suite.flatMap { defaults -> UserDefaults? in
+                if let apiKey, let project = defaults.string(forKey: SDKStorageKeys.apiKey),
+                   project != apiKey { return nil }
+                return defaults
+            }
             completed = host?.bool(forKey: migrationCompleteKey) == true
             let currentUid = host?.string(forKey: UserServiceStorageKeys.userIdKey.rawValue)
             if completed {
@@ -241,20 +250,25 @@ enum LegacyDefaults {
             }
         }
 
-        func consume(_ key: String, metadata: [String] = [], write: ([UserDefaults]) throws -> Void) rethrows {
+        func consume(_ key: String, metadata: [String] = [], write: ([UserDefaults]) throws -> Bool) rethrows {
             let pendingKey = "qonversion.keys.legacyRetry." + key
             let keys = [key] + metadata
             let sources = readableSources(pendingKey: pendingKey, keys: keys)
             guard !sources.isEmpty else { return }
-            // Metadata alone cannot complete a retry while the mirror that
-            // supplied the archive is unavailable or belongs to another UID.
-            if completed && !sources.contains(where: { $0.object(forKey: key) != nil }) { return }
-
-            do {
-                try write(sources)
-            } catch {
-                if !completed { recordFailure(pendingKey: pendingKey, keys: keys, sources: sources) }
-                throw error
+            if sources.contains(where: { $0.object(forKey: key) != nil }) {
+                do {
+                    let decoded = try write(sources)
+                    // The only usable copy may be a temporarily unavailable
+                    // mirror. Retire corrupt archives only after checking both.
+                    if !decoded, completed, host?.dictionary(forKey: pendingKey)?["mirror"] != nil,
+                       !sources.contains(where: { $0 === mirror }) { return }
+                } catch {
+                    if !completed { recordFailure(pendingKey: pendingKey, keys: keys, sources: sources) }
+                    throw error
+                }
+            } else if completed {
+                // Metadata alone cannot complete a retry.
+                return
             }
 
             for key in keys { remove(key, from: sources) }
@@ -313,11 +327,17 @@ enum LegacyDefaults {
         }
     }
 
-    static func data(forKey key: String, in sources: [UserDefaults]) -> Data? {
+    /// Validate the root before choosing a copy. Only a decode failure can
+    /// fall through to the mirror; a failed write must retry the same snapshot.
+    static func archive<Value>(
+        forKey key: String, in sources: [UserDefaults], as type: Value.Type,
+        classMappings: [String: AnyClass] = [:], accepting: (Value) -> Bool = { _ in true }
+    ) -> (Value, UserDefaults)? {
         for source in sources {
-            if let data: Data = source.data(forKey: key) {
-                return data
-            }
+            guard let data = source.data(forKey: key),
+                  let value = unarchivedRoot(from: data, classMappings: classMappings) as? Value,
+                  accepting(value) else { continue }
+            return (value, source)
         }
 
         return nil
@@ -407,12 +427,15 @@ struct LegacyPurchaseReportMigration {
         "qonversion.keys.legacyPurchaseReports.\(apiKey.utf8.count).\(apiKey).\(userId)"
     }
 
-    func stage(store: StoreKitFacadeInterface, service: PurchasesServiceInterface, queue: RequestsStorageInterface, access: TransactionAccess) async {
-        guard !apiKey.isEmpty, !userId.isEmpty else { return }
+    @discardableResult
+    func stage(store: StoreKitFacadeInterface, service: PurchasesServiceInterface, queue: RequestsStorageInterface,
+               access: TransactionAccess, alreadyHandled: (String) -> Bool = { _ in false }) async -> Set<String> {
+        guard !apiKey.isEmpty, !userId.isEmpty else { return [] }
         var staged = Set(host.stringArray(forKey: stagedKey) ?? [])
         let candidates = Set(sources.flatMap { purchases(in: $0) }).filter { !staged.contains($0.transaction_id) }
-        guard !candidates.isEmpty, let history = try? await store.historicalData() else { return }
+        guard !candidates.isEmpty, let history = try? await store.historicalData() else { return [] }
 
+        var added = Set<String>()
         let byId = Dictionary(grouping: candidates, by: \.transaction_id)
         for transaction in history {
             guard let id = transaction.id, !staged.contains(id),
@@ -424,14 +447,21 @@ struct LegacyPurchaseReportMigration {
             // next entry while this loop is staging the previous one.
             guard !access.snapshot().excludes(id, userId: userId) else { continue }
 
-            service.enqueueForUserCreation(transaction, userId: userId, options: nil, trigger: .handleStoreKit2Transactions)
-            // Claim the transfer only once its new durable copy exists.
-            // Every retry from here on is owned by the v4 queue.
-            if queue.fetchRequests().contains(where: { $0.transactionId == id && $0.purchaseUserId == userId }) {
-                staged.insert(id)
-                host.set(staged.sorted(), forKey: stagedKey)
+            // Replay or the unfinished sweep may have delivered the purchase
+            // while history was suspended. A live failure may have queued it.
+            func isQueued() -> Bool {
+                queue.fetchRequests().contains { $0.transactionId == id && $0.purchaseUserId == userId }
             }
+            if !alreadyHandled(id) && !isQueued() {
+                service.enqueueForUserCreation(transaction, userId: userId, options: nil, trigger: .handleStoreKit2Transactions)
+                // Claim the transfer only once its new durable copy exists.
+                guard isQueued() else { continue }
+                added.insert(id)
+            }
+            staged.insert(id)
+            host.set(staged.sorted(), forKey: stagedKey)
         }
+        return added
     }
 
     private func purchases(in source: UserDefaults) -> [Purchase] {
