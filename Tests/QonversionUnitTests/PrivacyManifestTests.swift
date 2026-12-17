@@ -15,32 +15,20 @@ final class PrivacyManifestTests: XCTestCase {
 
     // MARK: - locating the manifest that actually ships
 
-    /// The manifest as the build copies it into the product, falling back to
-    /// the checked-in file so the test also runs under the Xcode project.
-    private static func manifestURL() -> URL? {
-        if let bundled: URL = bundledManifestURL() {
-            return bundled
-        }
-
-        return sourceManifestURL()
-    }
-
     private static func bundledManifestURL() -> URL? {
-        let testBundleURL: URL = Bundle(for: PrivacyManifestTests.self).bundleURL
-        let roots: [URL] = [testBundleURL, testBundleURL.deletingLastPathComponent()]
+        #if SWIFT_PACKAGE
+        let testBundle = Bundle(for: PrivacyManifestTests.self)
+        // Xcode embeds package resources in the test bundle. SwiftPM can
+        // also place the resource bundle beside the test product.
+        let bundleName = "Qonversion_Qonversion"
+        let resourceBundleURL = testBundle.url(forResource: bundleName, withExtension: "bundle")
+            ?? testBundle.bundleURL.deletingLastPathComponent().appendingPathComponent(bundleName + ".bundle")
+        guard let productBundle = Bundle(url: resourceBundleURL) else { return nil }
+        #else
+        let productBundle = Bundle(for: Qonversion.self)
+        #endif
 
-        for root in roots {
-            guard let entries: [URL] = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { continue }
-
-            for entry in entries where entry.pathExtension == "bundle" {
-                let candidate: URL = entry.appendingPathComponent("PrivacyInfo.xcprivacy")
-                if FileManager.default.fileExists(atPath: candidate.path) {
-                    return candidate
-                }
-            }
-        }
-
-        return nil
+        return productBundle.url(forResource: "PrivacyInfo", withExtension: "xcprivacy")
     }
 
     private static func repositoryRoot() -> URL {
@@ -50,14 +38,8 @@ final class PrivacyManifestTests: XCTestCase {
             .deletingLastPathComponent()
     }
 
-    private static func sourceManifestURL() -> URL? {
-        let url: URL = repositoryRoot().appendingPathComponent("Sources/PrivacyInfo.xcprivacy")
-
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
-    }
-
     private func manifest() throws -> [String: Any] {
-        let url: URL = try XCTUnwrap(Self.manifestURL(), "no privacy manifest was found")
+        let url: URL = try XCTUnwrap(Self.bundledManifestURL(), "no privacy manifest was found in the SDK product")
         let data = try Data(contentsOf: url)
         let plist: Any = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
 
