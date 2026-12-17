@@ -71,6 +71,39 @@ final class RemoteConfigManagerTests: XCTestCase {
 
     // MARK: - bundled fallback file (production parity)
 
+    func testSwitchDuringBundledReadCancelsSingleAndListLoads() async {
+        final class SwitchingFallback: FallbackServiceInterface {
+            weak var manager: RemoteConfigManager?
+            var data: FallbackData?
+
+            func obtainFallbackData() -> FallbackData? {
+                manager?.userDidChange()
+                return data
+            }
+        }
+
+        stubFallbackConfigs()
+        remoteConfigService.error = retriableError()
+        let fallback = SwitchingFallback()
+        fallback.data = fallbackService.fallbackData
+        let manager = RemoteConfigManager(remoteConfigService: remoteConfigService, userManager: userManager,
+                                          userPropertiesManager: userPropertiesManager, fallbackService: fallback, logger: LoggerWrapper())
+        fallback.manager = manager
+        let loads: [() async throws -> Void] = [
+            { _ = try await manager.loadRemoteConfig(contextKey: "main") },
+            { _ = try await manager.loadRemoteConfigList() },
+            { _ = try await manager.loadRemoteConfigList(contextKeys: ["main"], includeEmptyContextKey: false) },
+        ]
+        for load in loads {
+            do {
+                try await load()
+                XCTFail("A switch during fallback selection must cancel the load")
+            } catch {
+                XCTAssertEqual((error as? QonversionError)?.type, .cancelled)
+            }
+        }
+    }
+
     func testRetriableLoadFailureFallsBackToTheBundledConfig() async throws {
         remoteConfigService.error = retriableError()
         stubFallbackConfigs()
@@ -1117,12 +1150,73 @@ final class RemoteConfigManagerTests: XCTestCase {
         }
     }
 
+    func testSwitchWhileObtainingAssignmentUserCancelsBeforeSending() async {
+        userManager.onObtainUser = { [manager] in
+            manager?.userDidChange()
+            return Qonversion.User(id: "new")
+        }
+
+        do {
+            try await manager.detachUserFromExperiment(id: "exp")
+            XCTFail("An assignment must not cross a switch at the user gate")
+        } catch {
+            XCTAssertEqual((error as? QonversionError)?.type, .cancelled)
+        }
+        XCTAssertTrue(remoteConfigService.detachedExperimentIds.isEmpty)
+    }
+
+    func testPreviousUsersAttachPreservesNewUsersCacheAndInFlightLoad() async throws {
+        let processor = MockRequestProcessor()
+        // The global uid can already be updated before our observer runs.
+        let config = InternalConfig(userId: "new")
+        userManager.user = Qonversion.User(id: "old")
+        let service = RemoteConfigService(requestProcessor: processor, userIdProvider: config, logger: LoggerWrapper())
+        let manager = RemoteConfigManager(remoteConfigService: service, userManager: userManager,
+                                          userPropertiesManager: userPropertiesManager, fallbackService: fallbackService, logger: LoggerWrapper())
+        let attach = TestGate("old user's attachment")
+        let load = TestGate("new user's second load")
+        // The mock consumes answers in completion order.
+        processor.results = [makeRemoteConfig(contextKey: "cached"), EmptyApiResponse(), makeRemoteConfig(contextKey: "pending")]
+        processor.onProcess = { [weak processor] in
+            switch processor?.processedRequests.count {
+            case 1: await attach.wait()
+            case 3: await load.wait()
+            default: break
+            }
+        }
+
+        async let attaching: Void = manager.attachUserToRemoteConfig(id: "rc")
+        try await requireCheckpoint(attach.entered)
+        if case .attachUserToRemoteConfig(let uid, _, _, _) = processor.processedRequests.first {
+            XCTAssertEqual(uid, "old")
+        } else {
+            XCTFail("Expected an attachment")
+        }
+        userManager.user = Qonversion.User(id: "new")
+        manager.userDidChange()
+        _ = try await manager.loadRemoteConfig(contextKey: "cached")
+        async let pending = manager.loadRemoteConfig(contextKey: "pending")
+        try await requireCheckpoint(load.entered)
+        await attach.open()
+        try await attaching
+        await load.open()
+        _ = try await pending
+        XCTAssertEqual(processor.processedRequests.count, 3, "The new user's load should not reissue")
+        _ = try await manager.loadRemoteConfig(contextKey: "cached")
+        XCTAssertEqual(processor.processedRequests.count, 3, "The new user's cached result should survive")
+    }
+
     func testAFailedAttachLeavesTheCacheAlone() async throws {
         remoteConfigService.remoteConfigResult = makeRemoteConfig(contextKey: "main", identifier: "cached")
         _ = try await manager.loadRemoteConfig(contextKey: "main")
         remoteConfigService.error = MockError.stubbed
 
-        _ = try? await manager.attachUserToRemoteConfig(id: "rc-1")
+        do {
+            try await manager.attachUserToRemoteConfig(id: "rc-1")
+            XCTFail("Expected the attach to fail even with a warm cache")
+        } catch {
+            XCTAssertEqual(error as? MockError, .stubbed)
+        }
 
         remoteConfigService.error = nil
         let config: Qonversion.RemoteConfig = try await manager.loadRemoteConfig(contextKey: "main")

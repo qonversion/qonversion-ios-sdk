@@ -117,6 +117,37 @@ final class DeviceManagerTests: XCTestCase {
 
     // MARK: - collectDeviceInfo
 
+    func testSwitchDuringCollectionKeepsTheOriginalRequestOwnerAndCreatesOnceForTheNewUser() async throws {
+        for hasStoredDevice in [false, true] {
+            let config = InternalConfig(userId: "old")
+            let processor = MockRequestProcessor()
+            let service = DeviceService(requestProcessor: processor, localStorage: MockLocalStorage(),
+                                        userIdProvider: config, encoder: JSONEncoder())
+            let collector = MockDeviceInfoCollector()
+            let manager = DeviceManager(deviceInfoCollector: collector, deviceService: service, logger: LoggerWrapper())
+            if hasStoredDevice { try service.save(device: makeTestDevice(osVersion: "16.0")) }
+            processor.results = [collector.device, collector.device]
+            collector.onFirstDeviceInfo = { [weak manager] in
+                config.userId = "new"
+                manager?.userDidChange()
+            }
+
+            await manager.collectDeviceInfo()
+            // Drain the chain. An identical snapshot must cost no extra request.
+            await manager.collectDeviceInfo()
+
+            let requests = processor.processedRequests.map { request -> String in
+                switch request {
+                case .createDevice(let uid, _, _, _): return "create " + uid
+                case .updateDevice(let uid, _, _, _): return "update " + uid
+                default: return "unexpected"
+                }
+            }
+            XCTAssertEqual(requests, [hasStoredDevice ? "update old" : "create old", "create new"])
+            XCTAssertEqual(try service.currentDevice(), collector.device)
+        }
+    }
+
     func testCollectDeviceInfoCreatesDeviceWhenNoCurrentDevice() async {
         deviceInfoCollector.device = makeTestDevice()
         deviceService.current = nil

@@ -24,10 +24,14 @@ final class DeviceManager: DeviceManagerInterface, @unchecked Sendable {
     /// report — but its snapshot must not be written back over the record the
     /// switch cleared, or the new user never gets a device row.
     private var deviceGeneration = 0
+    // InternalConfig changes before observers run. Keep the uid paired with
+    // its generation even in that window.
+    private var reporter: DeviceServiceInterface
 
     init(deviceInfoCollector: DeviceInfoCollectorInterface, deviceService: DeviceServiceInterface, logger: LoggerWrapper) {
         self.deviceInfoCollector = deviceInfoCollector
         self.deviceService = deviceService
+        self.reporter = deviceService.boundToCurrentUser()
         self.logger = logger
     }
 
@@ -35,12 +39,8 @@ final class DeviceManager: DeviceManagerInterface, @unchecked Sendable {
         await enqueueCollect().value
     }
 
-    func clearStoredDevice() {
-        deviceService.removeStoredDevice()
-    }
-
     func collectAdvertisingId() {
-        let currentDevice: Device? = currentDevice()
+        let currentDevice: Device? = storedDevice(from: Result { try deviceService.currentDevice() })
         let advertisingId: String? = deviceInfoCollector.advertisingId()
 
         guard let advertisingId else {
@@ -79,25 +79,19 @@ extension DeviceManager {
     }
 
     private func performCollect() async {
-        let generation: Int = currentGeneration()
-        let deviceInfo: Device = await deviceInfoCollector.deviceInfo()
-
-        let currentDevice: Device? = currentDevice()
-
+        // A switch during collection must not change either the request uid
+        // or the create/update decision for the departing user.
+        let (generation, reporter, record) = chainLock.withLock {
+            (deviceGeneration, self.reporter, Result { try deviceService.currentDevice() })
+        }
+        let currentDevice = storedDevice(from: record)
+        let deviceInfo = await deviceInfoCollector.deviceInfo()
         if currentDevice == nil {
-            return await create(deviceInfo: deviceInfo, generation: generation)
+            return await create(deviceInfo: deviceInfo, reporter: reporter, generation: generation)
         }
 
         guard deviceInfo != currentDevice else { return }
-
-        return await update(deviceInfo: deviceInfo, generation: generation)
-    }
-
-    private func currentGeneration() -> Int {
-        chainLock.lock()
-        defer { chainLock.unlock() }
-
-        return deviceGeneration
+        await update(deviceInfo: deviceInfo, reporter: reporter, generation: generation)
     }
 
     /// Checks the generation and writes in one step, so a switch landing
@@ -116,9 +110,9 @@ extension DeviceManager {
     /// next local collection, and an echo differing in any field (a
     /// server-side advertising id, a normalised value, a truncated answer)
     /// would make that comparison non-empty on every launch from then on.
-    private func create(deviceInfo: Device, generation: Int) async {
+    private func create(deviceInfo: Device, reporter: DeviceServiceInterface, generation: Int) async {
         do {
-            _ = try await deviceService.create(device: deviceInfo)
+            _ = try await reporter.create(device: deviceInfo)
             try persist(deviceInfo, ifGenerationIs: generation)
             return logger.info(LoggerInfoMessages.deviceCreated.rawValue)
         } catch {
@@ -126,9 +120,9 @@ extension DeviceManager {
         }
     }
 
-    private func update(deviceInfo: Device, generation: Int) async {
+    private func update(deviceInfo: Device, reporter: DeviceServiceInterface, generation: Int) async {
         do {
-            _ = try await deviceService.update(device: deviceInfo)
+            _ = try await reporter.update(device: deviceInfo)
             try persist(deviceInfo, ifGenerationIs: generation)
             return logger.info(LoggerInfoMessages.deviceUpdated.rawValue)
         } catch {
@@ -136,14 +130,13 @@ extension DeviceManager {
         }
     }
 
-    private func currentDevice() -> Device? {
-        var currentDevice: Device? = nil
+    private func storedDevice(from result: Result<Device?, Error>) -> Device? {
         do {
-            currentDevice = try deviceService.currentDevice()
+            return try result.get()
         } catch {
             logger.error("Failed to load current device from storage: " + error.message)
+            return nil
         }
-        return currentDevice
     }
 }
 
@@ -152,15 +145,12 @@ extension DeviceManager {
 extension DeviceManager: UserChangedObserver {
 
     func userDidChange() {
-        chainLock.lock()
-        deviceGeneration += 1
-        chainLock.unlock()
-
-        // The stored record belongs to the previous user — drop it and
-        // create the new user's device row right away, not on the next launch.
-        clearStoredDevice()
-        Task { [weak self] in
-            await self?.collectDeviceInfo()
+        chainLock.withLock {
+            deviceGeneration += 1
+            reporter = deviceService.boundToCurrentUser()
+            // A queued pass must never see the old record in the new generation.
+            deviceService.removeStoredDevice()
         }
+        _ = enqueueCollect()
     }
 }

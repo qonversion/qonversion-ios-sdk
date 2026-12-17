@@ -239,6 +239,47 @@ final class UserPropertiesManagerTests: XCTestCase {
 
     // MARK: - user switch
 
+    func testIncomingTimerIsRearmedOnlyIfItFiredWhileTheOldPostWasInFlight() async throws {
+        for fireEarly in [true, false] {
+            let requestProcessor = MockRequestProcessor()
+            let timer = AttributionSchedule()
+            let manager = UserPropertiesManager(
+                requestProcessor: requestProcessor, propertiesStorage: propertiesStorage,
+                delayCalculator: IncrementalDelayCalculator(), userIdProvider: config,
+                userManager: userManager, integrationsInfoCollector: integrationsCollector, logger: LoggerWrapper(),
+                scheduleProperties: { delay, action in
+                    timer.schedule(delay, action: action)
+                    return Task {}
+                }
+            )
+            defer { manager.clearDelayedProperties() }
+            let oldPost = TestGate("outgoing property post")
+            config.userId = "old"
+            requestProcessor.results = [MockError.stubbed, propertiesSaved]
+            requestProcessor.onProcess = { await oldPost.wait() }
+            propertiesStorage.save(.init(key: "shared", value: "value"))
+            async let sending: Void = manager.sendProperties()
+            try await requireCheckpoint(oldPost.entered)
+
+            config.userId = "new"
+            manager.userDidChange()
+            manager.setCustomUserProperty(key: "shared", value: "value")
+            if fireEarly { try await timer.take(5)() }
+            await oldPost.open()
+            try await sending
+
+            XCTAssertEqual(timer.delays, [5])
+            XCTAssertEqual(propertiesStorage.all().count, 1)
+            try await timer.take(5)()
+            XCTAssertTrue(propertiesStorage.all().isEmpty)
+            XCTAssertTrue(timer.delays.isEmpty)
+            XCTAssertEqual(requestProcessor.processedRequests.compactMap { request -> String? in
+                if case .sendProperties(let uid, _, _, _) = request { return uid }
+                return nil
+            }, ["old", "new"])
+        }
+    }
+
     func testAUserSwitchDropsThePendingPropertiesBatch() async throws {
         // Properties queued under the previous uid must never be posted under
         // the new one.

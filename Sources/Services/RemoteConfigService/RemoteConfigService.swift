@@ -54,6 +54,14 @@ final class RemoteConfigService: RemoteConfigServiceInterface {
         }
     }
 
+    func forAssignments(userId: String) -> RemoteConfigServiceInterface {
+        struct Owner: UserIdProvider {
+            let id: String
+            func getUserId() -> String { id }
+        }
+        return RemoteConfigService(requestProcessor: requestProcessor, userIdProvider: Owner(id: userId), logger: logger)
+    }
+
     func attachUserToRemoteConfig(id: String) async throws {
         do {
             let request: Request = Request.attachUserToRemoteConfig(userId: userIdProvider.getUserId(), remoteConfigId: id)

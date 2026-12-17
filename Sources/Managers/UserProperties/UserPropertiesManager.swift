@@ -52,6 +52,7 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
     /// Nil means this platform has no attribution token.
     typealias AttributionTokenReader = @Sendable () throws -> String?
     typealias HandoffScheduler = @Sendable (@escaping @Sendable () async -> Void) -> Void
+    typealias PropertyScheduler = @Sendable (TimeInterval, @escaping @Sendable () async -> Void) -> Task<Void, Error>
     typealias AttributionScheduler = @Sendable (TimeInterval, @escaping @Sendable () async -> Void) -> Void
 
     private static let attributionAttemptDelays: [TimeInterval] = [5, 30, 120, 600]
@@ -63,6 +64,7 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
     private let attributionTokenReader: AttributionTokenReader
     private let scheduleAttribution: AttributionScheduler
     private let scheduleHandoff: HandoffScheduler
+    private let scheduleProperties: PropertyScheduler
     private let now: @Sendable () -> Date
     private var unconditionalAttributionScheduled = false
 
@@ -99,12 +101,16 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
         attributionTokenReader: @escaping AttributionTokenReader = UserPropertiesManager.adServicesAttributionToken,
         scheduleAttribution: @escaping AttributionScheduler = UserPropertiesManager.scheduleAttributionAfterDelay,
         scheduleHandoff: @escaping HandoffScheduler = { action in Task { await action() } },
+        scheduleProperties: @escaping PropertyScheduler = { delay, action in
+            Task<Void, Error>.delayed(byTimeInterval: delay, operation: action)
+        },
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.attributionTokenReader = attributionTokenReader
         self.scheduleAttribution = scheduleAttribution
         self.now = now
         self.scheduleHandoff = scheduleHandoff
+        self.scheduleProperties = scheduleProperties
         self.requestProcessor = requestProcessor
         self.propertiesStorage = propertiesStorage
         self.delayCalculator = delayCalculator
@@ -573,7 +579,7 @@ extension UserPropertiesManager {
         // A retry supersedes a schedule left over from setProperty.
         sendingTask?.cancel()
 
-        sendingTask = Task<Void, Error>.delayed(byTimeInterval: TimeInterval(delaySec)) {
+        sendingTask = scheduleProperties(TimeInterval(delaySec)) {
             self.clearScheduledTask()
             do {
                 try await self.sendProperties()
@@ -606,7 +612,7 @@ extension UserPropertiesManager {
             guard let self else { return false }
             // Cleared before the value reaches the awaiters, so a forced send
             // resuming right after can start the next round.
-            defer { self.clearSendingInFlight() }
+            defer { self.clearSendingInFlight(generation: generation) }
 
             return await self.performSend(generation: generation)
         }
@@ -621,10 +627,16 @@ extension UserPropertiesManager {
         return sendingInFlight
     }
 
-    private func clearSendingInFlight() {
+    private func clearSendingInFlight(generation: Int) {
         stateLock.lock()
         defer { stateLock.unlock() }
         sendingInFlight = nil
+
+        // The incoming user's timer may have fired while this cancelled post
+        // still held the slot. Same-user posts own their own retry budget.
+        if generation != identityGeneration, sendingTask == nil, !propertiesStorage.all().isEmpty {
+            scheduleSendingPropertiesLocked(withDelay: sendPropertiesRetryDelay)
+        }
     }
 
     private func retrySendingProperties(generation: Int) {

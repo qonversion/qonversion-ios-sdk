@@ -114,7 +114,10 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
             // error that outlived its user both satisfy the fallback rule, but
             // neither may be answered once the user is no longer current.
             if error.isCancellation || !isCurrentUser(userGeneration) { throw abandoned(error) }
-            guard error.allowsBundledRemoteConfigFallback, let fallback: Qonversion.RemoteConfig = fallbackRemoteConfig(for: finalKey) else { throw error }
+            guard error.allowsBundledRemoteConfigFallback else { throw error }
+            let fallback = fallbackRemoteConfig(for: finalKey)
+            guard isCurrentUser(userGeneration) else { throw abandoned(error) }
+            guard let fallback else { throw error }
 
             logger.warning("Remote config request failed, using the bundled fallback file: " + error.message)
             return fallback
@@ -281,10 +284,13 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
             return remoteConfigList
         } catch {
             if error.isCancellation || !isCurrentUser(userGeneration) { throw abandoned(error) }
-            guard error.allowsBundledRemoteConfigFallback, let configs: [Qonversion.RemoteConfig] = fallbackService.obtainFallbackData()?.remoteConfigs else { throw error }
+            guard error.allowsBundledRemoteConfigFallback else { throw error }
+            let configs = fallbackService.obtainFallbackData()?.remoteConfigs.map(fallback)
+            guard isCurrentUser(userGeneration) else { throw abandoned(error) }
+            guard let configs else { throw error }
 
             logger.warning("Remote config list request failed, using the bundled fallback file: " + error.message)
-            return Qonversion.RemoteConfigList(remoteConfigs: fallback(configs))
+            return Qonversion.RemoteConfigList(remoteConfigs: configs)
         }
     }
 
@@ -314,19 +320,19 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
     // MARK: - Attach / detach
 
     func attachUserToRemoteConfig(id: String) async throws {
-        try await changeAssignment { try await self.remoteConfigService.attachUserToRemoteConfig(id: id) }
+        try await changeAssignment { try await $0.attachUserToRemoteConfig(id: id) }
     }
 
     func detachUserFromRemoteConfig(id: String) async throws {
-        try await changeAssignment { try await self.remoteConfigService.detachUserFromRemoteConfig(id: id) }
+        try await changeAssignment { try await $0.detachUserFromRemoteConfig(id: id) }
     }
 
     func attachUserToExperiment(id: String, groupId: String) async throws {
-        try await changeAssignment { try await self.remoteConfigService.attachUserToExperiment(id: id, groupId: groupId) }
+        try await changeAssignment { try await $0.attachUserToExperiment(id: id, groupId: groupId) }
     }
 
     func detachUserFromExperiment(id: String) async throws {
-        try await changeAssignment { try await self.remoteConfigService.detachUserFromExperiment(id: id) }
+        try await changeAssignment { try await $0.detachUserFromExperiment(id: id) }
     }
 
     /// Gated on user stability (an attach mid-identify would bind the
@@ -334,11 +340,15 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
     /// ``invalidateRemoteConfigsCache()`` (6.18 parity): in-flight loads
     /// re-issue and deliver the post-change evaluation. The invalidation runs
     /// after the backend confirmed the change, so the re-issue cannot race it.
-    private func changeAssignment(_ change: () async throws -> Void) async throws {
+    private func changeAssignment(_ change: (RemoteConfigServiceInterface) async throws -> Void) async throws {
         try await awaitUserStability()
-        _ = try await userManager.obtainUser()
-        try await change()
-        invalidateRemoteConfigsCache()
+        let generation = currentUserGeneration()
+        let user = try await userManager.obtainUser()
+        guard isCurrentUser(generation) else { throw abandoned(CancellationError()) }
+        // A switch after this check must not redirect the write to a user
+        // whose cache this completion cannot invalidate.
+        try await change(remoteConfigService.forAssignments(userId: user.id))
+        invalidateRemoteConfigsCache(ifUserIs: generation)
     }
 
     // MARK: - Invalidation
@@ -352,8 +362,13 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
     ///   uncached, new callers start a fresh load.
     /// - An in-flight list is delivered uncached.
     func invalidateRemoteConfigsCache() {
+        invalidateRemoteConfigsCache(ifUserIs: nil)
+    }
+
+    private func invalidateRemoteConfigsCache(ifUserIs generation: Int?) {
         lock.lock()
         defer { lock.unlock() }
+        guard generation == nil || generation == userGeneration else { return }
 
         cacheGeneration += 1
         loadedConfigs = [:]
