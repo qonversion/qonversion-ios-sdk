@@ -10,7 +10,8 @@ import Foundation
 // @unchecked: lock-guarded over thread-safe UserDefaults.
 class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
 
-    /// Bounds UserDefaults growth; the oldest requests are dropped first.
+    /// Applies to auxiliary traffic only. A paid consumable may have no
+    /// second source once the host has finished the StoreKit transaction.
     static let maxStoredRequests = 50
 
     let userDefaults: UserDefaults
@@ -40,10 +41,15 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        guard _cleanGeneration == generation else { return }
+        guard request.isPurchaseReport || _cleanGeneration == generation else { return }
 
         var requests: [StoredRequest] = fetchStoredRequests()
-        if let dedupKey = request.dedupKey, let index = requests.firstIndex(where: { $0.dedupKey == dedupKey }) {
+        if let dedupKey = request.dedupKey, let index = requests.firstIndex(where: {
+            $0.dedupKey == dedupKey && (!request.isPurchaseReport || $0.purchaseUserId == request.purchaseUserId)
+        }) {
+            // Keep the original signed payload, attribution and prerequisites.
+            if request.isPurchaseReport { return }
+
             // Device and attribution keys identify the RESOURCE, not the
             // payload, so a second append under the same key is usually a
             // fresher state (an IDFA collected after the first failure) that
@@ -59,8 +65,11 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
         }
 
         requests.append(request)
-        if requests.count > Self.maxStoredRequests {
-            requests.removeFirst(requests.count - Self.maxStoredRequests)
+        if !request.isPurchaseReport && requests.count > Self.maxStoredRequests {
+            let auxiliary = requests.indices.filter { !requests[$0].isPurchaseReport }
+            for index in auxiliary.dropLast(Self.maxStoredRequests).reversed() {
+                requests.remove(at: index)
+            }
         }
 
         persist(requests)
@@ -81,7 +90,7 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        guard _cleanGeneration == generation else { return }
+        guard request.isPurchaseReport || _cleanGeneration == generation else { return }
 
         var requests: [StoredRequest] = fetchStoredRequests()
         guard let index = requests.firstIndex(of: request) else { return }
@@ -118,7 +127,12 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
         defer { lock.unlock() }
 
         _cleanGeneration += 1
-        userDefaults.removeObject(forKey: storeKey)
+        let purchases = fetchStoredRequests().filter(\.isPurchaseReport)
+        if purchases.isEmpty {
+            userDefaults.removeObject(forKey: storeKey)
+        } else {
+            persist(purchases)
+        }
     }
 
     private func fetchStoredRequests() -> [StoredRequest] {

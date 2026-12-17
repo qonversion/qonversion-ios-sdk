@@ -14,6 +14,9 @@ protocol PurchasesServiceInterface {
     @discardableResult
     func send(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger) async throws -> String?
 
+    /// Stores the complete report if the first user creation failed.
+    func enqueueForUserCreation(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger)
+
     /// Requests a backend-signed promotional offer for the store product. The
     /// app account token becomes part of the signed payload, so it must be the
     /// one the purchase is made with.

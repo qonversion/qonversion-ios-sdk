@@ -435,8 +435,8 @@ final class RequestProcessorTests: XCTestCase {
     }
 
     func testDeliveredPurchaseReportRemovesItsQueuedCopy() async {
-        // The queued copy may sit under the PREVIOUS uid — matching goes by
-        // transaction id, not by the full dedup key.
+        // Entries written before the separate transactionId field still
+        // match by exact dedup key and original owner.
         requestsStorage.append(StoredRequest(url: "https://api2.qonversion.io/v4/users/OLD_UID/purchases", method: "POST", body: nil, dedupKey: "createPurchase-OLD_UID-tx42"))
         let processor = makeProcessor(retriableRequestKinds: [.createPurchase])
         networkProvider.response = makeHTTPResponse(statusCode: 200)
@@ -444,8 +444,11 @@ final class RequestProcessorTests: XCTestCase {
         let body: RequestBodyDict = ["store_data": ["transaction_id": "tx42"] as RequestBodyDict]
 
         _ = try? await processor.process(request: Request.createPurchase(userId: "NEW_UID", body: body), responseType: EmptyApiResponse.self)
+        XCTAssertEqual(requestsStorage.storedRequests.count, 1, "an unrelated UID must not clear the report")
 
-        XCTAssertTrue(requestsStorage.storedRequests.isEmpty, "replaying the queued copy would double-report the purchase")
+        networkProvider.responseData = Data()
+        _ = try? await processor.process(request: Request.createPurchase(userId: "OLD_UID", body: body), responseType: EmptyApiResponse.self)
+        XCTAssertTrue(requestsStorage.storedRequests.isEmpty, "an exact match is delivered even with an empty response")
     }
 
     func testDeliveredReportDoesNotEvictAnUnrelatedPurchaseOfAHostileUid() async {
@@ -644,10 +647,7 @@ final class RequestProcessorTests: XCTestCase {
                        "the transaction id keys the dedup so the same purchase never queues twice")
     }
 
-    func testAFailedLiveRequestIsNotQueuedAfterAUserSwitch() async {
-        // The request left for the PREVIOUS uid; the switch cleaned the queue
-        // while it was in flight. Re-queueing it now would replay the previous
-        // user's purchase in the next session, under the new uid.
+    func testLiveTransportFailureIsQueuedForTheOriginalUserAfterASwitch() async {
         let gate = ProcessorAsyncGate()
         networkProvider.onSend = { await gate.wait() }
         networkProvider.error = URLError(.notConnectedToInternet)
@@ -662,10 +662,10 @@ final class RequestProcessorTests: XCTestCase {
         await gate.open()
         _ = await sending.value
 
-        XCTAssertTrue(requestsStorage.storedRequests.isEmpty, "the entry belongs to the previous user")
+        XCTAssertEqual(requestsStorage.storedRequests.compactMap(\.purchaseUserId), ["OLD_UID"])
     }
 
-    func testARejectedLiveRequestIsNotQueuedAfterAUserSwitch() async {
+    func testLiveServerFailureIsQueuedForTheOriginalUserAfterASwitch() async {
         // Same window, the 5xx branch: the backend answered "not processed"
         // for a request that belongs to the previous user.
         let gate = ProcessorAsyncGate()
@@ -683,7 +683,19 @@ final class RequestProcessorTests: XCTestCase {
         await gate.open()
         _ = await sending.value
 
-        XCTAssertTrue(requestsStorage.storedRequests.isEmpty, "the entry belongs to the previous user")
+        XCTAssertEqual(requestsStorage.storedRequests.compactMap(\.purchaseUserId), ["OLD_UID"])
+    }
+
+    func testPurchaseTimeoutOrMissingRelationPreservesTheReport() async {
+        let processor = makeProcessor(retriableRequestKinds: [.createPurchase])
+        for status in [404, 408] {
+            networkProvider.response = makeHTTPResponse(statusCode: status)
+            errorHandler.errorToReturn = QonversionError(type: .invalidRequest)
+            let body: RequestBodyDict = ["store_data": ["transaction_id": "tx-\(status)"] as RequestBodyDict]
+            _ = try? await processor.process(request: .createPurchase(userId: "u", body: body), responseType: EmptyApiResponse.self)
+        }
+
+        XCTAssertEqual(requestsStorage.storedRequests.compactMap(\.transactionId), ["tx-404", "tx-408"])
     }
 
     func testSamePurchaseFailingTwiceIsQueuedOnce() async {

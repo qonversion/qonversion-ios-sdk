@@ -75,6 +75,22 @@ final class PurchasesService: PurchasesServiceInterface {
 
     @discardableResult
     func send(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger) async throws -> String? {
+        let request = purchaseRequest(transaction, userId: userId, options: options)
+        do {
+            let response: PurchaseReportResponse = try await requestProcessor.process(request: request, responseType: PurchaseReportResponse.self, trigger: trigger)
+
+            return response.userId
+        } catch {
+            throw QonversionError(type: .purchaseReportingFailed, message: nil, error: error)
+        }
+    }
+
+    func enqueueForUserCreation(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger) {
+        let request = purchaseRequest(transaction, userId: userId, options: options)
+        requestProcessor.enqueueForUserCreation(request, trigger: trigger)
+    }
+
+    private func purchaseRequest(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?) -> Request {
         // The v4 store_data shape for the app_store platform; the signed
         // transaction (jws) travels in the receipt slot, the ids next to it
         // let the backend resolve and dedupe before verification.
@@ -115,14 +131,7 @@ final class PurchasesService: PurchasesServiceInterface {
             body["screen_uid"] = screenUid
         }
 
-        let request = Request.createPurchase(userId: userId, body: body)
-        do {
-            let response: PurchaseReportResponse = try await requestProcessor.process(request: request, responseType: PurchaseReportResponse.self, trigger: trigger)
-
-            return response.userId
-        } catch {
-            throw QonversionError(type: .purchaseReportingFailed, message: nil, error: error)
-        }
+        return .createPurchase(userId: userId, body: body)
     }
 
     func promotionalOffer(userId: String, offerId: String, productStoreId: String, appAccountToken: UUID?) async throws -> Qonversion.PromotionalOffer {

@@ -693,12 +693,16 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     func handle(transactions: [Qonversion.Transaction]) async -> Bool {
         guard !transactions.isEmpty else { return true }
 
-        let userId: String
+        // The user service has already reserved a local UID. Pin it before
+        // awaiting user creation: an identify can complete during the wait.
+        let userId = userIdProvider.getUserId()
         do {
-            _ = try await userManager.obtainUser()
-            userId = userIdProvider.getUserId()
+            try await requireReportingUser(userId)
         } catch {
-            logger.error("Skipping handed transactions: no backend user: " + error.message)
+            for transaction in transactions {
+                queueBeforeUserCreation(transaction, userId: userId, trigger: .handleStoreKit2Transactions)
+            }
+            logger.error("Deferring handed transactions: no backend user: " + error.message)
             return false
         }
 
@@ -871,6 +875,22 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         return !hadFailures
     }
 
+    private func requireReportingUser(_ userId: String) async throws {
+        _ = try await userManager.obtainUser()
+        guard userId == userIdProvider.getUserId() else { throw CancellationError() }
+    }
+
+    /// Only stable transaction IDs can safely be recovered by a later replay.
+    /// The signed transaction and attribution travel together with the UID.
+    private func queueBeforeUserCreation(_ transaction: Qonversion.Transaction, userId: String, trigger: RequestTrigger) {
+        guard !userId.isEmpty, let id = transaction.id, !id.isEmpty,
+              !isRejectedTransaction(id), transaction.revocationDate == nil else { return }
+        if let owner = transactionAccess.owner(of: id), owner != userId { return }
+
+        let options = trigger == .handleStoreKit2Transactions ? nil : reportOptions(for: transaction)
+        purchasesService.enqueueForUserCreation(transaction, userId: userId, options: options, trigger: trigger)
+    }
+
     func processUnfinishedTransactions() async {
         let transactions: [Qonversion.Transaction] = await storeKitFacade.unfinishedTransactions()
         // The store's own answer to "what can still come back": whatever is in
@@ -878,12 +898,14 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         protectUnfinished(transactions.compactMap(\.id))
         guard !transactions.isEmpty else { return }
 
-        let userId: String
+        let userId = userIdProvider.getUserId()
         do {
-            _ = try await userManager.obtainUser()
-            userId = userIdProvider.getUserId()
+            try await requireReportingUser(userId)
         } catch {
-            logger.error("Skipping unfinished transactions: no backend user: " + error.message)
+            for transaction in transactions where !isPurchasing(transaction.productId) {
+                queueBeforeUserCreation(transaction, userId: userId, trigger: .initialization)
+            }
+            logger.error("Deferring unfinished transactions: no backend user: " + error.message)
             return
         }
 
@@ -935,10 +957,13 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         if let userId {
             reportUserId = userId
         } else {
+            reportUserId = userIdProvider.getUserId()
             do {
-                _ = try await userManager.obtainUser()
-                reportUserId = userIdProvider.getUserId()
+                try await requireReportingUser(reportUserId)
             } catch {
+                if claim?.wasReported != true {
+                    queueBeforeUserCreation(transaction, userId: reportUserId, trigger: trigger)
+                }
                 if let claim {
                     reportsGate.release(claim)
                 }

@@ -706,6 +706,17 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertTrue(facade.finishedTransactions.isEmpty, "observed updates are never finished by the SDK")
     }
 
+    func testObservedUpdateKeepsTheReportIfUserCreationFails() async {
+        userManager.error = MockError.stubbed
+        manager.transactionUpdated(makeTransaction(id: "observed-cold"))
+
+        await waitUntil { !self.service.pendingPurchases.isEmpty }
+        XCTAssertEqual(service.pendingPurchases.first?.transaction.id, "observed-cold")
+        XCTAssertEqual(service.pendingPurchases.first?.userId, uid)
+        XCTAssertTrue(service.sentTransactions.isEmpty)
+        XCTAssertTrue(facade.finishedTransactions.isEmpty)
+    }
+
     func testObservedUpdateReportFailureIsSwallowed() async {
         service.error = MockError.stubbed
 
@@ -2072,6 +2083,8 @@ final class PurchasesManagerTests: XCTestCase {
         await manager.handle(transactions: [makeTransaction(id: "t1")])
 
         XCTAssertTrue(service.sentTransactions.isEmpty)
+        XCTAssertEqual(service.pendingPurchases.map(\.userId), [uid])
+        XCTAssertEqual(service.pendingPurchases.map(\.trigger), [.handleStoreKit2Transactions])
     }
 
     // MARK: - restore user switching
@@ -2715,6 +2728,8 @@ final class PurchasesManagerTests: XCTestCase {
 
         XCTAssertTrue(service.sentTransactions.isEmpty)
         XCTAssertTrue(facade.finishedTransactions.isEmpty)
+        XCTAssertEqual(service.pendingPurchases.map(\.userId), [uid])
+        XCTAssertEqual(service.pendingPurchases.map(\.trigger), [.initialization])
     }
 
     // MARK: - sweep vs listener dedup

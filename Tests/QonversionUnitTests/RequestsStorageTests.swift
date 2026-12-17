@@ -130,6 +130,25 @@ final class RequestsStorageTests: XCTestCase {
         XCTAssertEqual(fetched.last?.url, "https://request-\(RequestsStorage.maxStoredRequests + 4)")
     }
 
+    func testPurchaseAndAuxiliaryQueuesDoNotEvictEachOther() {
+        let storage = makeStorage(TestDefaults.makeIsolated())
+        let oldGeneration = storage.cleanGeneration
+        storage.clean()
+        let purchase = StoredRequest(url: "https://api/v4/users/old%2Fuid/purchases", method: "POST", body: nil,
+                                     dedupKey: "createPurchase-old/uid-1", transactionId: "1")
+        storage.append(purchase, ifGenerationIs: oldGeneration)
+        for index in 0..<(RequestsStorage.maxStoredRequests + 5) {
+            storage.append(makeRequest(url: "https://aux-\(index)"))
+        }
+        let queued = storage.fetchRequests()
+        XCTAssertEqual(queued.first?.purchaseUserId, "old/uid")
+        XCTAssertEqual(queued.count, RequestsStorage.maxStoredRequests + 1)
+        XCTAssertEqual(queued[1].url, "https://aux-5")
+
+        storage.clean()
+        XCTAssertEqual(storage.fetchRequests(), [purchase])
+    }
+
     func testAppendSkipsDuplicateDedupKey() {
         // The same purchase failing twice must not queue twice.
         let storage = makeStorage(TestDefaults.makeIsolated())

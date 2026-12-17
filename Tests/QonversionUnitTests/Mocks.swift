@@ -85,6 +85,12 @@ final class MockRequestProcessor: RequestProcessorInterface {
         return typed
     }
 
+    private(set) var pendingPurchases: [Request] = []
+
+    func enqueueForUserCreation(_ request: Request, trigger: RequestTrigger) {
+        pendingPurchases.append(request)
+    }
+
     private(set) var processStoredRequestsCallsCount = 0
     func processStoredRequests() {
         processStoredRequestsCallsCount += 1
@@ -249,7 +255,7 @@ final class MockRequestsStorage: RequestsStorageInterface {
     private(set) var cleanGeneration = 0
 
     func append(_ request: StoredRequest, ifGenerationIs generation: Int) {
-        guard cleanGeneration == generation else { return }
+        guard request.isPurchaseReport || cleanGeneration == generation else { return }
         if let dedupKey = request.dedupKey, storedRequests.contains(where: { $0.dedupKey == dedupKey }) {
             return
         }
@@ -263,7 +269,7 @@ final class MockRequestsStorage: RequestsStorageInterface {
     }
 
     func replace(_ request: StoredRequest, with replacement: StoredRequest, ifGenerationIs generation: Int) {
-        guard cleanGeneration == generation, let index = storedRequests.firstIndex(of: request) else { return }
+        guard request.isPurchaseReport || cleanGeneration == generation, let index = storedRequests.firstIndex(of: request) else { return }
 
         storedRequests[index] = replacement
     }
@@ -281,7 +287,7 @@ final class MockRequestsStorage: RequestsStorageInterface {
     func clean() {
         cleanCallsCount += 1
         cleanGeneration += 1
-        storedRequests = []
+        storedRequests.removeAll { !$0.isPurchaseReport }
     }
 }
 
@@ -912,6 +918,17 @@ final class MockPurchasesService: PurchasesServiceInterface {
 
     var promotionalOfferResult: Qonversion.PromotionalOffer?
     private(set) var promotionalOfferCalls: [(userId: String, offerId: String, productStoreId: String, appAccountToken: UUID?)] = []
+
+    private var _pendingPurchases: [(transaction: Qonversion.Transaction, userId: String, trigger: RequestTrigger)] = []
+    var pendingPurchases: [(transaction: Qonversion.Transaction, userId: String, trigger: RequestTrigger)] {
+        serviceStateLock.withLock { _pendingPurchases }
+    }
+
+    func enqueueForUserCreation(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger) {
+        serviceStateLock.withLock {
+            _pendingPurchases.append((transaction, userId, trigger))
+        }
+    }
 
     var reportedOwnerUserId: String?
 

@@ -97,6 +97,22 @@ final class ApiKeyChangeCleanerTests: XCTestCase {
         XCTAssertNotNil(storage.data(forKey: deviceKey))
     }
 
+    func testProjectSwitchRetainsOnlyPurchasesInTheirOriginalPartition() throws {
+        let cleaner = makeCleaner()
+        cleaner.run(apiKey: "a")
+        let first = RequestsStorage(userDefaults: defaults, storeKey: SDKStorageKeys.requests(forApiKey: "a"))
+        let second = RequestsStorage(userDefaults: defaults, storeKey: SDKStorageKeys.requests(forApiKey: "b"))
+        let purchase = StoredRequest(url: "https://api/v4/users/A/purchases", method: "POST", body: Data("signed".utf8),
+                                     dedupKey: "createPurchase-A-1", transactionId: "1", requiresUserCreation: true)
+        first.append(purchase)
+        first.append(StoredRequest(url: "https://api/v4/users/A/devices", method: "POST", body: nil, dedupKey: "createDevice-A"))
+
+        cleaner.run(apiKey: "b")
+        XCTAssertTrue(second.fetchRequests().isEmpty)
+        cleaner.run(apiKey: "a")
+        XCTAssertEqual(first.fetchRequests(), [purchase])
+    }
+
     // MARK: - A changed key
 
     func testAChangedKeyDropsEverySdkOwnedKey() throws {

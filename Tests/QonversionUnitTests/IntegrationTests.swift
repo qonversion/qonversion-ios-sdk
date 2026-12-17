@@ -203,6 +203,104 @@ final class IntegrationTests: XCTestCase {
 
     // MARK: - 3. offline report, replayed on the next launch
 
+    func testRetryQueueRetainsEveryHandedPurchaseDuringOutage() async {
+        world.stubHappyUser()
+        world.network.stub("POST", "/v4/users/*/purchases", status: 503,
+                           body: #"{"error":{"code":"purchase_data_unavailable","message":"retry"}}"#)
+        let transactions = (1...51).map { index in
+            Qonversion.Transaction(id: "paid-\(index)", originalId: "paid-\(index)", productId: "coins", jws: "signed-\(index)")
+        }
+        let delivered = await world.purchasesManager.handle(transactions: transactions)
+        XCTAssertFalse(delivered)
+        let records = world.assembly.servicesAssembly.miscAssembly.requestsStorage().fetchRequests()
+        let received = world.network.recordedRequests("POST", "/v4/users/*/purchases").count
+        XCTAssertEqual(received, 51)
+        let missing = transactions.compactMap(\.id).filter { id in !records.contains { $0.transactionId == id } }
+        XCTAssertEqual(missing, [], "Every purchase that awaits delivery needs an independently recoverable report")
+    }
+
+    func testColdUserPurchaseSurvivesFailedReplayAndResumesAfterUserConflict() async throws {
+        world.network.stub("POST", "/v4/users", status: 503, body: #"{"error":{"code":"service_unavailable"}}"#)
+        let transaction = Qonversion.Transaction(id: "cold-1", originalId: "cold-1", productId: "coins", jws: "signed-cold-1")
+        let delivered = await world.purchasesManager.handle(transactions: [transaction])
+        XCTAssertFalse(delivered)
+        let records = world.assembly.servicesAssembly.miscAssembly.requestsStorage().fetchRequests()
+        let cold = try XCTUnwrap(records.first { $0.transactionId == "cold-1" })
+        XCTAssertEqual(cold.purchaseUserId, world.uid)
+        XCTAssertTrue(cold.requiresUserCreation)
+        XCTAssertEqual(cold.attempt, 0)
+        XCTAssertTrue(world.network.recordedRequests("POST", "/v4/users/*/purchases").isEmpty)
+
+        let outage = SdkWorld(userDefaults: world.userDefaults)
+        let queue = outage.assembly.servicesAssembly.miscAssembly.requestsStorage()
+        // An independent request after the purchase anchors the async replay.
+        let auxiliary = StoredRequest(url: "https://api/v4/devices", method: "POST", body: nil, dedupKey: "createDevice-test")
+        queue.append(auxiliary)
+        outage.network.stub("POST", "/v4/users", status: 503)
+        outage.network.stub("POST", "/v4/devices")
+        outage.assembly.replayStoredRequests()
+        let deadline = Date().addingTimeInterval(3)
+        while queue.fetchRequests().contains(auxiliary) && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertFalse(queue.fetchRequests().contains(auxiliary))
+        XCTAssertEqual(outage.network.recordedRequests("POST", "/v4/users").count, 1)
+        XCTAssertTrue(outage.network.recordedRequests("POST", "/v4/users/*/purchases").isEmpty)
+        XCTAssertTrue(queue.fetchRequests().contains(cold))
+
+        // Even if the auxiliary user retry no longer exists, the payment
+        // itself remembers to create the original backend user first.
+        queue.clean()
+        let healthy = SdkWorld(userDefaults: world.userDefaults)
+        healthy.network.stub("POST", "/v4/users", status: 422, body: #"{"error":{"code":"already_exists","message":"known"}}"#)
+        healthy.network.stub("POST", "/v4/users/*/purchases")
+        try await replayPurchases(in: healthy)
+        XCTAssertEqual(healthy.network.allRequests().compactMap { $0.url?.path }, ["/v4/users", "/v4/users/\(world.uid)/purchases"])
+        let report = try XCTUnwrap(healthy.network.recordedRequests("POST", "/v4/users/*/purchases").first)
+        XCTAssertEqual(report.value(forHTTPHeaderField: "Attempt"), "1")
+        XCTAssertEqual(report.value(forHTTPHeaderField: "Trigger"), "HandleStoreKit2Transactions")
+        XCTAssertEqual(report.httpBody, cold.body)
+        let body = try JSONSerialization.jsonObject(with: XCTUnwrap(report.httpBody)) as? [String: Any]
+        XCTAssertEqual((body?["store_data"] as? [String: Any])?["receipt"] as? String, "signed-cold-1")
+    }
+
+    func testIdentitySwitchAndRelaunchResendTheOriginalUsersPayment() async throws {
+        world.stubHappyUser()
+        world.network.stub("POST", "/v4/users/*/purchases", status: 503)
+        let transaction = Qonversion.Transaction(id: "paid-consumable", productId: "consumable", jws: "verified")
+        let sent = await world.purchasesManager.handle(transactions: [transaction])
+        XCTAssertFalse(sent)
+        let original = world.uid
+        let config = world.assembly.servicesAssembly.miscAssembly
+        let access = TransactionAccess(localStorage: config.localStorage())
+        XCTAssertEqual(access.owner(of: "paid-consumable"), original)
+        world.network.stub("GET", "/v4/identities/*", status: 404, body: #"{"error":{"code":"not_found"}}"#)
+        world.network.stub("POST", "/v4/identities", body: #"{"id":"ext","user_id":"QON_account_b"}"#)
+        world.network.stub("GET", "/v4/users/QON_account_b", body: #"{"id":"QON_account_b","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+        _ = try await world.userManager.identify("ext")
+        XCTAssertEqual(world.uid, "QON_account_b")
+
+        let relaunched = SdkWorld(userDefaults: world.userDefaults)
+        let pending = relaunched.assembly.servicesAssembly.miscAssembly.requestsStorage().fetchRequests()
+        XCTAssertEqual(pending.compactMap(\.transactionId), ["paid-consumable"])
+        XCTAssertEqual(pending.compactMap(\.purchaseUserId), [original])
+        relaunched.network.stub("POST", "/v4/users/*/purchases")
+        try await replayPurchases(in: relaunched)
+        XCTAssertEqual(relaunched.network.recordedRequests("POST", "/v4/users/*/purchases").compactMap { $0.url?.path },
+                       ["/v4/users/\(original)/purchases"])
+        XCTAssertEqual(relaunched.uid, "QON_account_b")
+    }
+
+    private func replayPurchases(in launch: SdkWorld) async throws {
+        let queue = launch.assembly.servicesAssembly.miscAssembly.requestsStorage()
+        launch.assembly.replayStoredRequests()
+        let deadline = Date().addingTimeInterval(3)
+        while queue.fetchRequests().contains(where: \.isPurchaseReport) && Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertFalse(queue.fetchRequests().contains(where: \.isPurchaseReport))
+    }
+
     func testOfflineReportIsReplayedByTheNextLaunch() async throws {
         world.stubHappyUser()
         world.network.stub("POST", "/v4/users/*/purchases", transportError: URLError(.notConnectedToInternet))

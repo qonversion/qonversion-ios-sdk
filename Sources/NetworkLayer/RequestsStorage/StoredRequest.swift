@@ -42,7 +42,7 @@ struct StoredRequest: Codable, Equatable {
     }
 
     var isPurchaseReport: Bool {
-        transactionId != nil || dedupKey?.hasPrefix("createPurchase-") == true || purchaseUserId != nil
+        transactionId != nil || dedupKey?.hasPrefix("createPurchase-") == true
     }
 
     /// The host handed over the report before the backend user was ready.

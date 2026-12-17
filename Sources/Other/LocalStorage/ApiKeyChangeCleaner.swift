@@ -30,10 +30,16 @@ struct ApiKeyChangeCleaner {
         for key in SDKStorageKeys.unscoped {
             localStorage.removeObject(forKey: key)
         }
-        // Per-key by construction, so they could be left behind — but nothing
-        // will ever read the previous project's copies again.
         localStorage.removeObject(forKey: SDKStorageKeys.products(forApiKey: storedApiKey))
-        localStorage.removeObject(forKey: SDKStorageKeys.requests(forApiKey: storedApiKey))
+        // Preserve signed purchases in the old project's partition. Only a
+        // launch with the original project key may resume delivery.
+        let requestsKey = SDKStorageKeys.requests(forApiKey: storedApiKey)
+        let requests = try? localStorage.object(forKey: requestsKey, dataType: [StoredRequest].self)
+        if let purchases = requests?.filter(\.isPurchaseReport), !purchases.isEmpty {
+            try? localStorage.set(purchases, forKey: requestsKey)
+        } else {
+            localStorage.removeObject(forKey: requestsKey)
+        }
 
         localStorage.set(string: apiKey, forKey: SDKStorageKeys.apiKey)
         logger.info("The project key changed — the previous project's cached data was dropped.")

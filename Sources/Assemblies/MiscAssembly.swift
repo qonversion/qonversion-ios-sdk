@@ -161,7 +161,7 @@ final class MiscAssembly {
     
 }
 
-/// Clears the offline replay queue when the SDK switches users.
+/// Clears auxiliary retries on user switch, preserving UID-bound payments.
 private final class ReplayQueueUserObserver: UserChangedObserver {
 
     private let requestsStorage: RequestsStorageInterface

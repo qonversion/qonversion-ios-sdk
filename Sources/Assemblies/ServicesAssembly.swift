@@ -152,7 +152,7 @@ final class ServicesAssembly {
         // Shared SDK-wide, unlike the processor itself.
         let criticalErrorLatch: CriticalErrorLatch = miscAssembly.criticalErrorLatch()
 
-        let processor = RequestProcessor(baseURL: baseURL, networkProvider: networkProvider, headersBuilder: headersBuilder, errorHandler: errorHandler, decoder: decoder, retriableRequestKinds: retriableRequestKinds, requestsStorage: requestsStorage, rateLimiter: rateLimiter, delayCalculator: miscAssembly.delayCalculator(), reportsGate: reportsGate, criticalErrorLatch: criticalErrorLatch)
+        let processor = RequestProcessor(baseURL: baseURL, networkProvider: networkProvider, headersBuilder: headersBuilder, errorHandler: errorHandler, decoder: decoder, retriableRequestKinds: retriableRequestKinds, requestsStorage: requestsStorage, rateLimiter: rateLimiter, delayCalculator: miscAssembly.delayCalculator(), reportsGate: reportsGate, criticalErrorLatch: criticalErrorLatch, userIdProvider: miscAssembly.userIdProvider(), transactionAccess: TransactionAccess(localStorage: miscAssembly.localStorage()))
         
         return processor
     }
