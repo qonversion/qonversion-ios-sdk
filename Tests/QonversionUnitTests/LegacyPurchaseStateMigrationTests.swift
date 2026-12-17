@@ -16,7 +16,7 @@ final class LegacyPurchaseStateMigrationTests: XCTestCase {
 
     private var legacyDefaults: UserDefaults!
     private var hostDefaults: UserDefaults!
-    private var targetDefaults: UserDefaults!
+    private var targetDefaults: MigrationDefaults!
     private var storage: LocalStorage!
 
     private let legacyOptionsKey = "com.qonversion.keys.purchases.options"
@@ -29,7 +29,7 @@ final class LegacyPurchaseStateMigrationTests: XCTestCase {
         super.setUp()
         legacyDefaults = TestDefaults.makeIsolated("legacy")
         hostDefaults = TestDefaults.makeIsolated("host")
-        targetDefaults = TestDefaults.makeIsolated("target")
+        targetDefaults = MigrationDefaults(suiteName: UUID().uuidString)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let decoder = JSONDecoder()
@@ -71,6 +71,71 @@ final class LegacyPurchaseStateMigrationTests: XCTestCase {
     }
 
     // MARK: - the purchase context
+
+    func testThrowingOptionsWriteKeepsTheArchiveForRetry() throws {
+        let options = LegacyArchivedPurchaseOptions(quantity: 1, contextKeys: ["a"], screenUid: nil)
+        let archive = try legacyArchive(of: ["pro": options])
+        legacyDefaults.set(archive, forKey: legacyOptionsKey)
+        let failing = MockLocalStorage()
+        failing.setError = MockError.stubbed
+        let migration = LegacyPurchaseStateMigration(localStorage: failing, logger: LoggerWrapper(), legacyDefaults: legacyDefaults)
+
+        XCTAssertEqual(migration.run().migratedAssociations, 0)
+        XCTAssertEqual(legacyDefaults.data(forKey: legacyOptionsKey), archive)
+
+        failing.setError = nil
+        XCTAssertEqual(migration.run().migratedAssociations, 1)
+        XCTAssertNil(legacyDefaults.object(forKey: legacyOptionsKey))
+    }
+
+    func testDroppedMergeKeepsBothCopiesAndConsumesOnlyTheSyncedFlag() throws {
+        let options = LegacyArchivedPurchaseOptions(quantity: 1, contextKeys: ["a"], screenUid: "old")
+        let archive = try legacyArchive(of: ["pro": options, "plus": options])
+        let sources: [UserDefaults] = [hostDefaults, legacyDefaults]
+        for source in sources {
+            source.set(archive, forKey: legacyOptionsKey)
+            source.set(true, forKey: legacyHistoricalKey)
+        }
+        try storage.set(["pro": PurchaseAssociations(contextKeys: nil, screenUid: "current")], forKey: associationsKey)
+        targetDefaults.droppedKey = associationsKey
+
+        let outcome = makeMigration().run()
+        XCTAssertEqual(outcome.migratedAssociations, 0)
+        XCTAssertTrue(outcome.migratedHistoricalFlag)
+        XCTAssertNil(try storedAssociations()["plus"])
+        for source in sources {
+            XCTAssertEqual(source.data(forKey: legacyOptionsKey), archive)
+            XCTAssertNil(source.object(forKey: legacyHistoricalKey))
+        }
+
+        targetDefaults.droppedKey = nil
+        XCTAssertEqual(makeMigration().run().migratedAssociations, 1)
+        XCTAssertEqual(try storedAssociations()["pro"]?.screenUid, "current")
+        XCTAssertEqual(try storedAssociations()["plus"]?.contextKeys, ["a"])
+        XCTAssertNil(hostDefaults.object(forKey: legacyOptionsKey))
+        XCTAssertNil(legacyDefaults.object(forKey: legacyOptionsKey))
+    }
+
+    func testDroppedFlagDoesNotHoldBackOptionsAndRetriesIndependently() throws {
+        let options = LegacyArchivedPurchaseOptions(quantity: 1, contextKeys: ["a"], screenUid: nil)
+        legacyDefaults.set(try legacyArchive(of: ["pro": options]), forKey: legacyOptionsKey)
+        hostDefaults.set(true, forKey: legacyHistoricalKey)
+        legacyDefaults.set(true, forKey: legacyHistoricalKey)
+        targetDefaults.droppedKey = historicalKey
+
+        let outcome = makeMigration().run()
+        XCTAssertFalse(outcome.migratedHistoricalFlag)
+        XCTAssertEqual(outcome.migratedAssociations, 1)
+        XCTAssertNil(legacyDefaults.object(forKey: legacyOptionsKey))
+        XCTAssertTrue(hostDefaults.bool(forKey: legacyHistoricalKey))
+        XCTAssertTrue(legacyDefaults.bool(forKey: legacyHistoricalKey))
+
+        targetDefaults.droppedKey = nil
+        XCTAssertTrue(makeMigration().run().migratedHistoricalFlag)
+        XCTAssertTrue(storage.bool(forKey: historicalKey))
+        XCTAssertNil(hostDefaults.object(forKey: legacyHistoricalKey))
+        XCTAssertNil(legacyDefaults.object(forKey: legacyHistoricalKey))
+    }
 
     func testLegacyPurchaseOptionsBecomePurchaseAssociations() throws {
         // The ObjC SDK removed the entry only after a SUCCESSFUL report, so

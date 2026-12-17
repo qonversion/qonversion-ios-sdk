@@ -23,9 +23,8 @@ import Foundation
 ///     no-op after the first success. Losing it re-sends the user's entire
 ///     purchase history to the backend once more.
 ///
-/// Nothing this SDK has already written is overwritten, and the legacy keys are
-/// consumed either way: undecodable data must not be retried on every launch
-/// forever.
+/// Existing values win. Consume undecodable options, but keep each usable
+/// source until its own replacement can be read back.
 struct LegacyPurchaseStateMigration {
 
     /// What the run actually managed to carry over. Returned (and logged) so
@@ -70,11 +69,19 @@ struct LegacyPurchaseStateMigration {
     func run() -> Outcome {
         var outcome = Outcome()
         let sources = LegacyDefaults.readableSources(host: hostDefaults, suite: legacyDefaults)
-        migratePurchaseOptions(from: sources, into: &outcome)
-        migrateHistoricalDataFlag(from: sources, into: &outcome)
+        do {
+            try migratePurchaseOptions(from: sources, into: &outcome)
+            LegacyDefaults.remove(LegacyKeys.purchaseOptions.rawValue, from: sources)
+        } catch {
+            logger.warning("Failed to store the migrated purchase contexts: " + error.message)
+        }
 
-        LegacyDefaults.remove(LegacyKeys.purchaseOptions.rawValue, from: sources)
-        LegacyDefaults.remove(LegacyKeys.historicalDataSynced.rawValue, from: sources)
+        do {
+            try migrateHistoricalDataFlag(from: sources, into: &outcome)
+            LegacyDefaults.remove(LegacyKeys.historicalDataSynced.rawValue, from: sources)
+        } catch {
+            logger.warning("Failed to store the historical sync flag: " + error.message)
+        }
 
         if outcome != Outcome() {
             logger.info("Migrated the previous SDK generation's purchase state: \(outcome.migratedAssociations) purchase contexts, historical sync flag \(outcome.migratedHistoricalFlag ? "carried over" : "absent").")
@@ -85,7 +92,7 @@ struct LegacyPurchaseStateMigration {
 
     // MARK: - Private
 
-    private func migratePurchaseOptions(from sources: [UserDefaults], into outcome: inout Outcome) {
+    private func migratePurchaseOptions(from sources: [UserDefaults], into outcome: inout Outcome) throws {
         guard let data: Data = LegacyDefaults.data(forKey: LegacyKeys.purchaseOptions.rawValue, in: sources) else { return }
 
         let mappings: [String: AnyClass] = ["QONPurchaseOptions": LegacyArchivedPurchaseOptions.self]
@@ -95,7 +102,8 @@ struct LegacyPurchaseStateMigration {
             return
         }
 
-        var associations: [String: PurchaseAssociations] = (try? localStorage.object(forKey: TargetKeys.purchaseAssociations.rawValue, dataType: [String: PurchaseAssociations].self)) ?? [:]
+        let key = TargetKeys.purchaseAssociations.rawValue
+        var associations = try localStorage.object(forKey: key, dataType: [String: PurchaseAssociations].self) ?? [:]
         var migrated = 0
         for (storeProductId, options) in archived {
             // Never over an answer this SDK already has.
@@ -107,19 +115,17 @@ struct LegacyPurchaseStateMigration {
         }
         guard migrated > 0 else { return }
 
-        do {
-            try localStorage.set(associations, forKey: TargetKeys.purchaseAssociations.rawValue)
-            outcome.migratedAssociations = migrated
-        } catch {
-            logger.warning("Failed to store the migrated purchase contexts: " + error.message)
-        }
+        try LegacyDefaults.storeVerified(associations, forKey: key, in: localStorage)
+        outcome.migratedAssociations = migrated
     }
 
-    private func migrateHistoricalDataFlag(from sources: [UserDefaults], into outcome: inout Outcome) {
-        guard !localStorage.bool(forKey: TargetKeys.historicalDataSynced.rawValue) else { return }
+    private func migrateHistoricalDataFlag(from sources: [UserDefaults], into outcome: inout Outcome) throws {
+        let key = TargetKeys.historicalDataSynced.rawValue
+        guard !localStorage.bool(forKey: key) else { return }
         guard LegacyDefaults.bool(forKey: LegacyKeys.historicalDataSynced.rawValue, in: sources) else { return }
 
-        localStorage.set(bool: true, forKey: TargetKeys.historicalDataSynced.rawValue)
+        localStorage.set(bool: true, forKey: key)
+        guard localStorage.bool(forKey: key) else { throw LegacyDefaults.UnverifiedWrite(key: key) }
         outcome.migratedHistoricalFlag = true
     }
 }
@@ -165,7 +171,7 @@ final class LegacyArchivedPurchaseOptions: NSObject, NSCoding {
     }
 }
 
-// MARK: - Shared legacy reads
+// MARK: - Shared legacy storage
 
 /// The Objective-C SDK wrote every blob to BOTH its own suite and the
 /// host-provided `customUserDefaults`, and read the custom one first. Every
@@ -175,6 +181,27 @@ enum LegacyDefaults {
     static let suiteName = "qonversion.localstorage.main"
     static let userIdKey = "com.qonversion.keys.storedUserID"
     static let migrationCompleteKey = "qonversion.keys.legacyAccountMigrated"
+
+    struct UnverifiedWrite: LocalizedError {
+        let key: String
+        var errorDescription: String? { "Could not verify the stored value for \(key)." }
+    }
+
+    static func storeVerified<Value: Codable>(_ value: Value, forKey key: String, in storage: LocalStorageInterface) throws {
+        try storage.set(value, forKey: key)
+        guard let stored = try storage.object(forKey: key, dataType: Value.self) else {
+            throw UnverifiedWrite(key: key)
+        }
+
+        // Entitlement and PurchaseAssociations aren't Equatable. Compare their
+        // complete cache representations at the SDK encoder's date precision.
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = .sortedKeys
+        guard try encoder.encode(stored) == encoder.encode(value) else {
+            throw UnverifiedWrite(key: key)
+        }
+    }
 
     /// The 6.x host defaults have priority. A mirror naming another account
     /// cannot fill in missing values for this one.
