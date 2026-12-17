@@ -130,24 +130,24 @@ final class DeviceServiceTests: XCTestCase {
         XCTAssertEqual(Set(body.keys), expectedKeys)
     }
 
-    func testAFractionalInstallDateIsNormalisedToWholeSeconds() {
+    func testAFractionalInstallDateIsNormalisedToWholeSeconds() async {
         // APFS reports the Documents creation date with sub-second precision,
         // while the wire and the storage both carry whole seconds.
         let collector = DeviceInfoCollector(installDateProvider: { Date(timeIntervalSince1970: 1_700_000_000.75) })
 
-        let device: Device = collector.deviceInfo()
+        let device: Device = await collector.deviceInfo()
 
         XCTAssertEqual(device.installDate, 1_700_000_000)
     }
 
-    func testACollectedSnapshotSurvivesTheStorageRoundTripUnchanged() throws {
+    func testACollectedSnapshotSurvivesTheStorageRoundTripUnchanged() async throws {
         // The stored snapshot is what "has the device changed?" is judged
         // against. A value the storage codec cannot return unchanged makes the
         // diff non-empty forever, so every launch sends a device update.
         let storage = MockLocalStorage()
         let service = makeService(storage: storage)
         let collector = DeviceInfoCollector(installDateProvider: { Date(timeIntervalSince1970: 1_700_000_000.75) })
-        let collected: Device = collector.deviceInfo()
+        let collected: Device = await collector.deviceInfo()
 
         try service.save(device: collected)
 
@@ -286,11 +286,11 @@ final class DeviceServiceTests: XCTestCase {
 
 final class DevicePlatformTests: XCTestCase {
 
-    func testThePlatformIsTheOneThisBuildRunsOn() {
+    func testThePlatformIsTheOneThisBuildRunsOn() async {
         // The value is part of the v4 contract; visionOS used to report as iOS.
         let collector = DeviceInfoCollector()
 
-        let osName: String = collector.deviceInfo().osName
+        let osName: String = await collector.deviceInfo().osName
 
         #if targetEnvironment(macCatalyst)
         XCTAssertEqual(osName, "macCatalyst")
@@ -307,15 +307,18 @@ final class DevicePlatformTests: XCTestCase {
         #endif
     }
 
-    func testTheHeaderCarriesTheSamePlatformAsTheDeviceRecord() {
+    func testTheHeaderCarriesTheSamePlatformAsTheDeviceRecord() async {
         let collector = DeviceInfoCollector()
 
-        XCTAssertEqual(collector.headerDeviceInfo().osName, collector.deviceInfo().osName)
+        let device = await collector.deviceInfo()
+        let header = collector.headerDeviceInfo()
+        XCTAssertEqual(header.osName, device.osName)
+        XCTAssertEqual(header.osVersion, device.osVersion)
     }
 
-    func testCountryAndLanguageStayIsoIdentifiers() {
+    func testCountryAndLanguageStayIsoIdentifiers() async {
         // Owner decision: ISO country and language codes ARE the v4 contract.
-        let device: Device = DeviceInfoCollector().deviceInfo()
+        let device: Device = await DeviceInfoCollector().deviceInfo()
 
         if let country: String = device.country {
             XCTAssertEqual(country, country.uppercased())

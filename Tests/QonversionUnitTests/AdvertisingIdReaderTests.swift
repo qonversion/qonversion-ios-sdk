@@ -26,10 +26,11 @@ final class AdvertisingIdReaderTests: XCTestCase {
 
     // MARK: - The collector keeps its wire behaviour
 
-    func testDeviceInfoCollectorReportsNoAdvertisingIdWithoutTheProvider() {
+    func testDeviceInfoCollectorReportsNoAdvertisingIdWithoutTheProvider() async {
         let collector = DeviceInfoCollector()
 
         XCTAssertNil(collector.advertisingId())
-        XCTAssertNil(collector.deviceInfo().advertisingId)
+        let device = await collector.deviceInfo()
+        XCTAssertNil(device.advertisingId)
     }
 }

@@ -80,7 +80,7 @@ extension DeviceManager {
 
     private func performCollect() async {
         let generation: Int = currentGeneration()
-        let deviceInfo: Device = deviceInfoCollector.deviceInfo()
+        let deviceInfo: Device = await deviceInfoCollector.deviceInfo()
 
         let currentDevice: Device? = currentDevice()
 
