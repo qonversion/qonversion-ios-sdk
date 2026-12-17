@@ -109,6 +109,46 @@ final class EntitlementsManagerTests: XCTestCase {
         ]
     }
 
+    func testExcludedTransactionCannotHideAnUnresolvedPurchase() async throws {
+        service.error = QonversionError(type: .internal)
+        let access = TransactionAccess(localStorage: storage)
+        access.confirm("foreign", ownerId: "previous")
+        access.confirm("owned", ownerId: uid)
+        let foreign = Qonversion.Transaction(id: "foreign", productId: "store.other", purchaseDate: Date())
+        let owned = Qonversion.Transaction(id: "owned", productId: "store.current", purchaseDate: Date())
+        facade.currentEntitlementsResult = [foreign, owned]
+        await assertNothingServed(.internal)
+
+        // All rights have now been explicitly ruled out. No mapping is needed.
+        access.reject("owned")
+        let excluded = try await manager.resolvedEntitlements()
+        XCTAssertTrue(excluded.entitlements.isEmpty)
+        XCTAssertEqual(excluded.source, .localCalculation)
+    }
+
+    func testEvictedRejectionCannotResurrectAnOfflineGrant() async throws {
+        setupLocalCalculationContext()
+        let access = TransactionAccess(localStorage: storage)
+        access.bindIfUnknown("t1", to: uid, directPurchase: true)
+        service.entitlementsResult = [webEntitlement(id: "independent")]
+        _ = try await manager.entitlements()
+        let first = await manager.localFallbackEntitlements(for: facade.currentEntitlementsResult)
+        XCTAssertEqual(Set(first.keys), ["premium", "independent"])
+        access.reject("t1")
+
+        // Fill the journal in memory to avoid 1000 JSON round trips.
+        var state = access.snapshot()
+        for index in 1...1000 { state.remember("other-\(index)") }
+        XCTAssertFalse(state.denials.contains("t1"))
+        XCTAssertNil(state.owners["t1"])
+        try storage.set(state, forKey: TransactionAccess.storageKey)
+
+        let fresh = try await makeManager().entitlements()
+        XCTAssertEqual(Set(fresh.keys), ["independent"])
+        let offline = await makeManager().localFallbackEntitlements(for: facade.currentEntitlementsResult)
+        XCTAssertEqual(Set(offline.keys), ["independent"])
+    }
+
     func testUnreadableJournalAfterUserSwitchCannotGrantUnknownPurchases() async throws {
         setupLocalCalculationContext()
         let access = TransactionAccess(localStorage: storage)

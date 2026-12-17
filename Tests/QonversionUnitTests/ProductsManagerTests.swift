@@ -81,6 +81,36 @@ final class ProductsManagerTests: XCTestCase {
 
     // MARK: - offline catalog for the local entitlements calculation (A2.5)
 
+    func testLocalCalculationUsesRefreshedStoreIdsEvenWhenEnrichmentFails() async throws {
+        productsService.productsResult = [makeProduct(storeId: "old")]
+        _ = try await manager.products()
+        clock.advance(60)
+        productsService.productsResult = [makeProduct(storeId: "new")]
+        storeKitFacade.productsError = MockError.stubbed
+        let refreshed = try await manager.products()
+        XCTAssertEqual(refreshed.map(\.storeId), ["new"])
+        XCTAssertEqual(manager.loadedProducts.map(\.storeId), ["old"])
+
+        func grants(_ storeId: String) -> Bool {
+            let tx = Qonversion.Transaction(id: "purchase", productId: storeId, purchaseDate: Date())
+            let result = EntitlementsCalculator.calculate(
+                transactions: [tx], products: manager.cachedProducts(), mapping: ["q_main": ["premium"]]
+            )
+            return result["premium"]?.active == true
+        }
+        XCTAssertTrue(grants("new"))
+        XCTAssertFalse(grants("old"))
+
+        manager.startObservingStorefrontChanges()
+        try await requireCacheCheckpoint { self.storeKitFacade.hasStorefrontSubscriber }
+        storeKitFacade.emitStorefrontChange()
+        try await requireCacheCheckpoint { self.manager.loadedProducts.isEmpty }
+        XCTAssertTrue(grants("new"))
+        manager.userDidChange()
+        XCTAssertTrue(grants("new"))
+        XCTAssertTrue(manager.loadedProducts.isEmpty)
+    }
+
     func testCachedProductsFallBackToThePersistedCatalog() async throws {
         productsService.productsResult = [makeProduct(qonversionId: "q_pro", storeId: "store_pro")]
         _ = try await manager.products()

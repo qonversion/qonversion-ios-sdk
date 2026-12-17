@@ -175,9 +175,9 @@ private extension EntitlementsManager {
             // A rejected persist means the user changed mid-run: the merge
             // describes the previous user, so the original failure surfaces instead.
             guard let fallback = localFallbackEntitlements(for: transactions, context: context, generation: generation) else { throw error }
-            // An explicit refusal or an assignment to another UID is evidence
-            // of no access. No data at all still surfaces the network error.
-            guard !fallback.grants.isEmpty || fallback.hasVerdict else { throw error }
+            // A refusal only settles that transaction. A different purchase
+            // may still be unresolved because its mapping is unavailable.
+            guard !fallback.grants.isEmpty || fallback.allExcluded else { throw error }
 
             return ResolvedEntitlements(entitlements: fallback.grants, source: .localCalculation)
         }
@@ -308,7 +308,7 @@ private extension EntitlementsManager {
         for transactions: [Qonversion.Transaction],
         context: LocalCalculationContext,
         generation: Int
-    ) -> (grants: [String: Qonversion.Entitlement], hasVerdict: Bool)? {
+    ) -> (grants: [String: Qonversion.Entitlement], allExcluded: Bool)? {
         let products = productsDataSource.cachedProducts()
         let access = transactionAccess.snapshot()
         let userId = userIdProvider.getUserId()
@@ -355,7 +355,7 @@ private extension EntitlementsManager {
         }
         guard persist(merged, ifGenerationIs: generation, isBackendAnswer: false, localSources: sources) else { return nil }
 
-        return (servable(merged), !excluded.isEmpty)
+        return (servable(merged), !transactions.isEmpty && excluded.count == transactions.count)
     }
 
     /// The persisted entitlements, as they were written. Honors the configured

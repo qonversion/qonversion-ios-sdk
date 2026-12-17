@@ -115,11 +115,15 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
     func cachedProducts() -> [Qonversion.Product] {
         lock.lock()
         let loaded = _loadedProducts
-        let catalog = loaded.isEmpty ? localCatalog ?? persistedCatalog() : nil
+        let catalog = localCatalog ?? (loaded.isEmpty ? persistedCatalog() : loaded)
         lock.unlock()
 
-        if !loaded.isEmpty { return loaded }
+        // StoreKit can fail after a refresh has changed the ID pairs. Reuse
+        // subscription periods from the enriched copy only for the same catalog.
         if let catalog, !catalog.isEmpty {
+            if loaded.elementsEqual(catalog, by: { $0.qonversionId == $1.qonversionId && $0.storeId == $1.storeId }) {
+                return loaded
+            }
             reportProductsWithoutStoreId(catalog)
             return catalog
         }
