@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Offline tests of storekit_lane.py: python3 .github/scripts/test_storekit_lane.py"""
 
+import io
+import json
 import os
+import subprocess
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -111,6 +115,75 @@ class PickSimulator(unittest.TestCase):
 
     def test_none_available(self):
         self.assertIsNone(storekit_lane.pick_simulator({"devices": {}}))
+
+
+class PrepareSimulator(unittest.TestCase):
+
+    RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-26-2"
+    UDID = "11111111-2222-4333-8444-555555555555"
+
+    def setUp(self):
+        diagnostics = mock.patch("sys.stderr", new_callable=io.StringIO)
+        diagnostics.start()
+        self.addCleanup(diagnostics.stop)
+        for target in ("subprocess.check_output", "subprocess.run", "time.sleep"):
+            patcher = mock.patch("storekit_lane." + target)
+            setattr(self, target.split(".")[-1], patcher.start())
+            self.addCleanup(patcher.stop)
+        environment = mock.patch.dict(os.environ, {"RUNNER_ENVIRONMENT": "self-hosted"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.phone = {"deviceTypeIdentifier": storekit_lane.PHONE_TYPE, "isAvailable": True, "udid": self.UDID}
+        newer = "com.apple.CoreSimulator.SimRuntime.iOS-26-5"
+        self.other_os = json.dumps({"runtimes": [{"identifier": newer, "isAvailable": True}],
+                                    "devices": {newer: [self.phone]}})
+
+    def listing(self, devices):
+        return json.dumps({"runtimes": [{"identifier": self.RUNTIME, "isAvailable": True}],
+                           "devices": {self.RUNTIME: devices}})
+
+    def test_waits_for_the_pinned_runtime_and_boots_the_existing_phone(self):
+        self.check_output.side_effect = [self.other_os, self.listing([self.phone])]
+        self.assertEqual(storekit_lane.prepare_simulator("26.2"), self.UDID)
+        self.run.assert_called_once_with(["xcrun", "simctl", "bootstatus", self.UDID, "-b"],
+                                         stdout=sys.stderr, check=True, timeout=180)
+
+    def test_creates_a_phone_only_on_the_pinned_runtime(self):
+        self.check_output.side_effect = [self.listing([dict(self.phone, isAvailable=False)]), self.UDID]
+        self.assertEqual(storekit_lane.prepare_simulator("26.2"), self.UDID)
+        self.assertEqual(self.check_output.call_args.args[0],
+                         ["xcrun", "simctl", "create", "StoreKit iOS 26.2", storekit_lane.PHONE_TYPE, self.RUNTIME])
+
+    def test_hosted_runner_installs_only_the_pinned_runtime_and_checks_it_again(self):
+        os.environ["RUNNER_ENVIRONMENT"] = "github-hosted"
+        self.check_output.side_effect = [self.other_os] * 3 + [self.listing([self.phone])]
+        self.assertEqual(storekit_lane.prepare_simulator("26.2"), self.UDID)
+        self.assertEqual(self.run.call_args_list[0].args[0],
+                         ["xcodebuild", "-downloadPlatform", "iOS", "-buildVersion", "26.2"])
+        self.assertEqual(self.run.call_args_list[1].args[0][2], "bootstatus")
+
+    def test_never_substitutes_a_different_os_or_downloads_on_a_local_mac(self):
+        self.check_output.return_value = self.other_os
+        with self.assertRaises(RuntimeError):
+            storekit_lane.prepare_simulator("26.2")
+        self.run.assert_not_called()
+
+    def test_failed_runtime_download_is_a_failure(self):
+        os.environ["RUNNER_ENVIRONMENT"] = "github-hosted"
+        self.check_output.return_value = self.other_os
+        self.run.side_effect = subprocess.CalledProcessError(1, ["xcodebuild"])
+        self.assertEqual(storekit_lane.main(["prepare-simulator", "--ios", "26.2"]), 1)
+
+    def test_a_download_that_did_not_install_the_pin_cannot_pass(self):
+        os.environ["RUNNER_ENVIRONMENT"] = "github-hosted"
+        self.check_output.return_value = self.other_os
+        self.assertEqual(storekit_lane.main(["prepare-simulator", "--ios", "26.2"]), 1)
+        self.assertEqual(self.run.call_count, 1)
+
+    def test_stalled_boot_is_a_failure(self):
+        self.check_output.return_value = self.listing([self.phone])
+        self.run.side_effect = subprocess.TimeoutExpired(["simctl", "bootstatus"], 180)
+        self.assertEqual(storekit_lane.main(["prepare-simulator", "--ios", "26.2"]), 1)
 
 
 if __name__ == "__main__":

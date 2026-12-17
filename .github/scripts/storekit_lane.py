@@ -3,6 +3,8 @@
 
   pick-simulator   print the UDID of an available iPhone simulator on the
                    newest installed iOS runtime (reads `simctl list --json`)
+  prepare-simulator   ensure an iPhone 17 Pro is booted on the pinned iOS
+                      runtime; only GitHub-hosted runners may download it
   assert-results   fail unless EVERY test declared in StoreKitSessionTests.swift
                    ran and passed in the result bundle — no skip, no expected
                    failure, no missing or unknown test. Reads the JSON of
@@ -13,9 +15,12 @@ Fail-closed: an unreadable or unfamiliar input is a failure, never a pass.
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
+import time
+import uuid
 
 SUITE = "StoreKitSessionTests"
 TEST_DECLARATION = re.compile(r"^\s*func\s+(test[A-Za-z0-9_]+)\s*\(\s*\)", re.MULTILINE)
@@ -90,11 +95,63 @@ def pick_simulator(listing):
     return None
 
 
+PHONE_TYPE = "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"
+
+
+def _runtime_devices(runtime):
+    # CoreSimulator can be empty on a newly started runner. Distinguish a
+    # missing runtime from an installed runtime without pre-created devices.
+    for attempt in range(3):
+        if attempt:
+            time.sleep(5)
+        try:
+            listing = json.loads(subprocess.check_output(
+                ["xcrun", "simctl", "list", "--json"], text=True, timeout=30))
+        except (subprocess.SubprocessError, ValueError) as error:
+            if attempt == 2:
+                raise
+            print(f"CoreSimulator not ready: {error}", file=sys.stderr)
+            continue
+        if any(r["identifier"] == runtime and r["isAvailable"] for r in listing["runtimes"]):
+            return listing["devices"].get(runtime, [])
+        print(f"Waiting for {runtime} (attempt {attempt + 1}/3)", file=sys.stderr)
+    return None
+
+
+def prepare_simulator(version):
+    if not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", version):
+        raise ValueError(f"expected a pinned iOS version, got {version!r}")
+    runtime = "com.apple.CoreSimulator.SimRuntime.iOS-" + version.replace(".", "-")
+    devices = _runtime_devices(runtime)
+    if devices is None and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+        print(f"Installing the pinned iOS {version} simulator runtime", file=sys.stderr)
+        subprocess.run(["xcodebuild", "-downloadPlatform", "iOS", "-buildVersion", version],
+                       stdout=sys.stderr, check=True, timeout=900)
+        devices = _runtime_devices(runtime)
+    if devices is None:
+        raise RuntimeError(f"iOS {version} simulator runtime unavailable; refusing another OS")
+
+    udid = next((device["udid"] for device in devices
+                 if device.get("isAvailable") and device.get("deviceTypeIdentifier") == PHONE_TYPE), None)
+    if not udid:
+        print(f"Creating iPhone 17 Pro on iOS {version}", file=sys.stderr)
+        udid = subprocess.check_output(
+            ["xcrun", "simctl", "create", f"StoreKit iOS {version}", PHONE_TYPE, runtime],
+            text=True, timeout=60).strip()
+    udid = str(uuid.UUID(udid)).upper()
+    print(f"Booting iPhone 17 Pro on iOS {version} ({udid})", file=sys.stderr)
+    subprocess.run(["xcrun", "simctl", "bootstatus", udid, "-b"],
+                   stdout=sys.stderr, check=True, timeout=180)
+    return udid
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("pick-simulator")
+    prepare = sub.add_parser("prepare-simulator")
+    prepare.add_argument("--ios", required=True)
 
     check = sub.add_parser("assert-results")
     check.add_argument("--xcresult", required=True)
@@ -104,6 +161,14 @@ def main(argv):
     check.add_argument("--results-json", help="read this JSON instead of calling xcresulttool (tests)")
 
     args = parser.parse_args(argv)
+
+    if args.command == "prepare-simulator":
+        try:
+            print(prepare_simulator(args.ios))
+        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError) as error:
+            print(f"StoreKit simulator preparation failed: {error}", file=sys.stderr)
+            return 1
+        return 0
 
     if args.command == "pick-simulator":
         listing = json.loads(subprocess.check_output(
