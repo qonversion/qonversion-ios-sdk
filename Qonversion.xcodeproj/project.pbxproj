@@ -221,6 +221,14 @@
 		ACD0E2000000000000000000D /* MoreView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD0E1000000000000000000D /* MoreView.swift */; };
 		ACD0E2000000000000000000E /* OtherView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD0E1000000000000000000E /* OtherView.swift */; };
 		ACD0E2000000000000000000F /* qonversion_ios_fallbacks.json in Resources */ = {isa = PBXBuildFile; fileRef = ACD0E1000000000000000000F /* qonversion_ios_fallbacks.json */; };
+		D23010000000000000000004 /* StoreKitTestHostApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = D23010000000000000000003 /* StoreKitTestHostApp.swift */; };
+		D23010000000000000000005 /* Qonversion.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 70F163A22B6D0D3D00033BEF /* Qonversion.framework */; };
+		D23010000000000000000006 /* Qonversion.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 70F163A22B6D0D3D00033BEF /* Qonversion.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		D23010000000000000000027 /* StoreKitSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D23010000000000000000023 /* StoreKitSessionTests.swift */; };
+		D23010000000000000000028 /* IntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D23010000000000000000024 /* IntegrationTests.swift */; };
+		D23010000000000000000029 /* Mocks.swift in Sources */ = {isa = PBXBuildFile; fileRef = D23010000000000000000025 /* Mocks.swift */; };
+		D2301000000000000000002A /* Qonversion.storekit in Resources */ = {isa = PBXBuildFile; fileRef = D23010000000000000000026 /* Qonversion.storekit */; };
+		D2301000000000000000002B /* Qonversion.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 70F163A22B6D0D3D00033BEF /* Qonversion.framework */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -245,6 +253,20 @@
 			remoteGlobalIDString = AC0DE0000000000000000071;
 			remoteInfo = NoCodes;
 		};
+		D2301000000000000000000B /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 70F163992B6D0D3D00033BEF /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 70F163A12B6D0D3D00033BEF;
+			remoteInfo = Qonversion;
+		};
+		D2301000000000000000002F /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 70F163992B6D0D3D00033BEF /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = D23010000000000000000001;
+			remoteInfo = StoreKitTestHost;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -256,6 +278,17 @@
 			files = (
 				AC0DE000000000000000007C /* NoCodes.framework in Embed Frameworks */,
 				70D877242B8F5B370059AA2B /* Qonversion.framework in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D2301000000000000000000A /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				D23010000000000000000006 /* Qonversion.framework in Embed Frameworks */,
 			);
 			name = "Embed Frameworks";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -488,6 +521,13 @@
 		ACD0E1000000000000000000D /* MoreView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoreView.swift; sourceTree = "<group>"; };
 		ACD0E1000000000000000000E /* OtherView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OtherView.swift; sourceTree = "<group>"; };
 		ACD0E1000000000000000000F /* qonversion_ios_fallbacks.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = qonversion_ios_fallbacks.json; sourceTree = "<group>"; };
+		D23010000000000000000002 /* StoreKitTestHost.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = StoreKitTestHost.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		D23010000000000000000003 /* StoreKitTestHostApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoreKitTestHostApp.swift; sourceTree = "<group>"; };
+		D23010000000000000000022 /* QonversionStoreKitTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = QonversionStoreKitTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		D23010000000000000000023 /* StoreKitSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoreKitSessionTests.swift; sourceTree = "<group>"; };
+		D23010000000000000000024 /* IntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IntegrationTests.swift; sourceTree = "<group>"; };
+		D23010000000000000000025 /* Mocks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Mocks.swift; sourceTree = "<group>"; };
+		D23010000000000000000026 /* Qonversion.storekit */ = {isa = PBXFileReference; lastKnownFileType = text; path = Resources/Qonversion.storekit; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -512,6 +552,22 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D23010000000000000000008 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D23010000000000000000005 /* Qonversion.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D2301000000000000000002D /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D2301000000000000000002B /* Qonversion.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -985,6 +1041,8 @@
 				70CD933B2BC6E2940039D65C /* Package.swift */,
 				70CD92F52BC6E22B0039D65C /* Sources */,
 				70D877102B8F4E5E0059AA2B /* Sample */,
+				D2301000000000000000000D /* StoreKitTestHost */,
+				D23010000000000000000031 /* QonversionStoreKitTests */,
 				70F163A32B6D0D3D00033BEF /* Products */,
 				70D876CD2B8634220059AA2B /* Frameworks */,
 				6ABCBE0F2B91C86D003DB107 /* Recovered References */,
@@ -997,6 +1055,8 @@
 				AC0DE0000000000000000070 /* NoCodes.framework */,
 				70F163A22B6D0D3D00033BEF /* Qonversion.framework */,
 				70D8770F2B8F4E5E0059AA2B /* Sample.app */,
+				D23010000000000000000002 /* StoreKitTestHost.app */,
+				D23010000000000000000022 /* QonversionStoreKitTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -1085,6 +1145,26 @@
 			path = Views;
 			sourceTree = "<group>";
 		};
+		D2301000000000000000000D /* StoreKitTestHost */ = {
+			isa = PBXGroup;
+			children = (
+				D23010000000000000000003 /* StoreKitTestHostApp.swift */,
+			);
+			path = Tests/StoreKitTestHost;
+			sourceTree = "<group>";
+		};
+		D23010000000000000000031 /* QonversionStoreKitTests */ = {
+			isa = PBXGroup;
+			children = (
+				D23010000000000000000023 /* StoreKitSessionTests.swift */,
+				D23010000000000000000024 /* IntegrationTests.swift */,
+				D23010000000000000000025 /* Mocks.swift */,
+				D23010000000000000000026 /* Qonversion.storekit */,
+			);
+			name = QonversionStoreKitTests;
+			path = Tests/QonversionUnitTests;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXHeadersBuildPhase section */
@@ -1155,6 +1235,43 @@
 			productReference = AC0DE0000000000000000070 /* NoCodes.framework */;
 			productType = "com.apple.product-type.framework";
 		};
+		D23010000000000000000001 /* StoreKitTestHost */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D2301000000000000000000E /* Build configuration list for PBXNativeTarget "StoreKitTestHost" */;
+			buildPhases = (
+				D23010000000000000000007 /* Sources */,
+				D23010000000000000000008 /* Frameworks */,
+				D23010000000000000000009 /* Resources */,
+				D2301000000000000000000A /* Embed Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				D2301000000000000000000C /* PBXTargetDependency */,
+			);
+			name = StoreKitTestHost;
+			productName = StoreKitTestHost;
+			productReference = D23010000000000000000002 /* StoreKitTestHost.app */;
+			productType = "com.apple.product-type.application";
+		};
+		D23010000000000000000021 /* QonversionStoreKitTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D23010000000000000000032 /* Build configuration list for PBXNativeTarget "QonversionStoreKitTests" */;
+			buildPhases = (
+				D2301000000000000000002C /* Sources */,
+				D2301000000000000000002D /* Frameworks */,
+				D2301000000000000000002E /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				D23010000000000000000030 /* PBXTargetDependency */,
+			);
+			name = QonversionStoreKitTests;
+			productName = QonversionStoreKitTests;
+			productReference = D23010000000000000000022 /* QonversionStoreKitTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -1170,6 +1287,13 @@
 					};
 					70F163A12B6D0D3D00033BEF = {
 						CreatedOnToolsVersion = 15.2;
+					};
+					D23010000000000000000001 = {
+						CreatedOnToolsVersion = 15.2;
+					};
+					D23010000000000000000021 = {
+						CreatedOnToolsVersion = 15.2;
+						TestTargetID = D23010000000000000000001;
 					};
 				};
 			};
@@ -1189,6 +1313,8 @@
 				70F163A12B6D0D3D00033BEF /* Qonversion */,
 				AC0DE0000000000000000071 /* NoCodes */,
 				70D8770E2B8F4E5E0059AA2B /* Sample */,
+				D23010000000000000000001 /* StoreKitTestHost */,
+				D23010000000000000000021 /* QonversionStoreKitTests */,
 			);
 		};
 /* End PBXProject section */
@@ -1218,6 +1344,21 @@
 			buildActionMask = 2147483647;
 			files = (
 				AC0DE0000000000000000200 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D23010000000000000000009 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D2301000000000000000002E /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D2301000000000000000002A /* Qonversion.storekit in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1447,6 +1588,24 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		D23010000000000000000007 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D23010000000000000000004 /* StoreKitTestHostApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D2301000000000000000002C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D23010000000000000000027 /* StoreKitSessionTests.swift in Sources */,
+				D23010000000000000000028 /* IntegrationTests.swift in Sources */,
+				D23010000000000000000029 /* Mocks.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -1464,6 +1623,16 @@
 			isa = PBXTargetDependency;
 			target = AC0DE0000000000000000071 /* NoCodes */;
 			targetProxy = AC0DE000000000000000007A /* PBXContainerItemProxy */;
+		};
+		D2301000000000000000000C /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 70F163A12B6D0D3D00033BEF /* Qonversion */;
+			targetProxy = D2301000000000000000000B /* PBXContainerItemProxy */;
+		};
+		D23010000000000000000030 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = D23010000000000000000001 /* StoreKitTestHost */;
+			targetProxy = D2301000000000000000002F /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -1786,6 +1955,88 @@
 			};
 			name = Release;
 		};
+		D2301000000000000000000F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = io.qonversion.sdk.StoreKitTestHost;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		D23010000000000000000010 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = io.qonversion.sdk.StoreKitTestHost;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		D23010000000000000000033 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = io.qonversion.sdk.StoreKitTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "QONVERSION_REQUIRE_STOREKIT $(inherited)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/StoreKitTestHost.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/StoreKitTestHost";
+			};
+			name = Debug;
+		};
+		D23010000000000000000034 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = io.qonversion.sdk.StoreKitTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "QONVERSION_REQUIRE_STOREKIT $(inherited)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/StoreKitTestHost.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/StoreKitTestHost";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -1821,6 +2072,24 @@
 			buildConfigurations = (
 				AC0DE0000000000000000075 /* Debug */,
 				AC0DE0000000000000000076 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D2301000000000000000000E /* Build configuration list for PBXNativeTarget "StoreKitTestHost" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D2301000000000000000000F /* Debug */,
+				D23010000000000000000010 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D23010000000000000000032 /* Build configuration list for PBXNativeTarget "QonversionStoreKitTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D23010000000000000000033 /* Debug */,
+				D23010000000000000000034 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

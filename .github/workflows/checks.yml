@@ -22,6 +22,29 @@ jobs:
         run: |
           swift test
 
+  # StoreKitSessionTests drive the production StoreKit code over a real
+  # SKTestSession. `swift test` above has no application host the
+  # storekitagent accepts, so they skip there. This job runs them inside the
+  # StoreKitTestHost app on an iOS simulator, where a skip is a failure: the
+  # target is compiled with QONVERSION_REQUIRE_STOREKIT and the script fails
+  # unless every declared test ran and passed. No credentials, no backend.
+  storekit:
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+      - name: StoreKit lane self-test
+        run: python3 .github/scripts/test_storekit_lane.py
+      - name: StoreKit session tests (app-hosted, iOS simulator)
+        run: .github/scripts/run_storekit_tests.sh
+      - name: Upload the result bundle
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: storekit-tests-xcresult
+          path: build/StoreKitTests.xcresult
+
   # The jobs above run on macOS, where everything wrapped in `#if os(iOS)`
   # compiles to nothing. That leaves the whole NoCodes presentation layer,
   # around 1700 lines, never built by CI, and files missing from the Xcode

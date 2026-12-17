@@ -26,6 +26,12 @@
 //  policy and a window (an accessory app without one makes
 //  StoreKit.Product.purchase() fail with StoreKitError.unknown).
 //
+//  CI does exactly that: the Xcode target QonversionStoreKitTests runs this
+//  file inside the StoreKitTestHost app on an iOS simulator, compiled with
+//  QONVERSION_REQUIRE_STOREKIT so a skip is impossible there, and
+//  .github/scripts/run_storekit_tests.sh additionally fails the lane unless
+//  every test declared here passed. See that script for the command.
+//
 
 #if canImport(StoreKitTest)
 
@@ -530,10 +536,17 @@ private extension StoreKitSessionTests {
     /// Whether this run must exercise real StoreKit — an unusable store then
     /// fails instead of skipping.
     static var storeKitIsRequired: Bool {
+        #if QONVERSION_REQUIRE_STOREKIT
+        // The app-hosted QonversionStoreKitTests target compiles this condition
+        // in: that lane exists to run this layer, so no environment can turn a
+        // missing store back into a skip there.
+        return true
+        #else
         let raw: String? = ProcessInfo.processInfo.environment[requireStoreKitVariable]
         guard let value: String = raw?.trimmingCharacters(in: .whitespaces), !value.isEmpty else { return false }
 
         return value != "0" && value.lowercased() != "false" && value.lowercased() != "no"
+        #endif
     }
 
     /// The bundled configuration. A host-app test target carries the file in
