@@ -63,6 +63,7 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
 
     private let attributionTokenReader: AttributionTokenReader
     private let scheduleAttribution: AttributionScheduler
+    private let onForceSendJoined: (@Sendable () -> Void)?
     private let scheduleHandoff: HandoffScheduler
     private let scheduleProperties: PropertyScheduler
     private let now: @Sendable () -> Date
@@ -73,6 +74,15 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
     /// bisection spans many round trips, and a switch landing between them
     /// hands the storage to the incoming user.
     private var identityGeneration: Int = 0
+
+    // A prepared transition can still be rejected by the user gate. Only a
+    // committed switch removes these values from normal retryable storage.
+    private var preparedHandoff: (userId: String, properties: [Qonversion.UserProperty])?
+    private struct Handoff {
+        let properties: [Qonversion.UserProperty]
+        let inFlight: Task<Bool, Never>?
+    }
+    private var committedHandoffs: [String: [Handoff]] = [:]
 
     /// Kept so the observer can be removed: a token-less registration lives
     /// as long as the process does, even after the manager is gone.
@@ -101,6 +111,7 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
         attributionTokenReader: @escaping AttributionTokenReader = UserPropertiesManager.adServicesAttributionToken,
         scheduleAttribution: @escaping AttributionScheduler = UserPropertiesManager.scheduleAttributionAfterDelay,
         scheduleHandoff: @escaping HandoffScheduler = { action in Task { await action() } },
+        onForceSendJoined: (@Sendable () -> Void)? = nil,
         scheduleProperties: @escaping PropertyScheduler = { delay, action in
             Task<Void, Error>.delayed(byTimeInterval: delay, operation: action)
         },
@@ -109,6 +120,7 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
         self.attributionTokenReader = attributionTokenReader
         self.scheduleAttribution = scheduleAttribution
         self.now = now
+        self.onForceSendJoined = onForceSendJoined
         self.scheduleHandoff = scheduleHandoff
         self.scheduleProperties = scheduleProperties
         self.requestProcessor = requestProcessor
@@ -315,6 +327,7 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
         var round: Int = 0
         while round < Constants.forceSendMaxRounds.rawValue {
             if let inFlight: Task<Bool, Never> = currentSendingTask() {
+                onForceSendJoined?()
                 _ = await inFlight.value
             }
 
@@ -350,18 +363,23 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
         return await postBatch(properties, userId: userId, generation: generation)
     }
 
-    // Preserve bare 400 handling for partial responses. When the API
-    // provides a classification, only split property validation failures.
-    private func isPropertyRejection(_ error: Error) -> Bool {
+    // V4 also returns invalid_data for a bad user_id, before inspecting
+    // properties. ApiError discards details[].field, so require independent
+    // evidence in the submitted chunk before splitting or dropping a singleton.
+    private func isPropertyRejection(_ error: Error, chunk: ArraySlice<Qonversion.UserProperty>, userId: String) -> Bool {
         guard let error = error as? QonversionError,
-              error.type == .unknown || error.type == .invalidRequest,
-              error.apiType == nil || error.apiType == "request",
-              error.backendStatusCode == 400 || error.backendStatusCode == 422 else { return false }
+              error.type == .invalidRequest, error.backendStatusCode == 400,
+              error.apiType == "request", error.apiCode == "invalid_data",
+              (1...256).contains(userId.utf8.count),
+              !userId.utf8.contains(where: { $0 < 32 || $0 == 127 }) else { return false }
 
-        switch error.apiCode {
-        case "invalid_data", "validation_error", "invalid_request": return true
-        case nil: return error.backendStatusCode == 400
-        default: return false
+        // Legacy stored values can predate the setter's key and value checks.
+        // Recheck each half, since a valid sibling can fail for a different reason.
+        return chunk.contains { property in
+            property.key.utf8.count > Constants.maxPropertyKeyBytes.rawValue ||
+            property.value.utf8.count > Constants.maxPropertyValueBytes.rawValue ||
+            property.key.range(of: "(?=.*[a-zA-Z])^[-a-zA-Z0-9_.:]+$", options: .regularExpression) == nil ||
+            property.value.rangeOfCharacter(from: Self.forbiddenValueCharacters) != nil
         }
     }
 
@@ -390,7 +408,7 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
                 do {
                     try await postChunk(chunk, userId: userId)
                 } catch {
-                    guard isPropertyRejection(error) else {
+                    guard isPropertyRejection(error, chunk: chunk, userId: userId) else {
                         if let generation {
                             retrySendingProperties(generation: generation)
                             return false
@@ -454,7 +472,11 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
     }
 
     func clearDelayedProperties() {
-        stateLock.lock()
+        stateLock.withLock { clearDelayedPropertiesLocked() }
+    }
+
+    private func clearDelayedPropertiesLocked() {
+        preparedHandoff = nil
         // Invalidate even a post that completes despite cancellation.
         identityGeneration += 1
         sendingTask?.cancel()
@@ -463,7 +485,6 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
         sendPropertiesRetryCount = 0
         sendPropertiesRetryDelay = Constants.sendPropertiesMinDelaySec.rawValue
         propertiesStorage.clear()
-        stateLock.unlock()
     }
 
 }
@@ -472,30 +493,46 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
 
 extension UserPropertiesManager: UserChangedObserver {
 
-    /// Synchronous handoff, not a flush: the snapshot below owns its uid and
-    /// its batch, so a post arriving arbitrarily late cannot misattribute them.
     func userWillChange() async {
+        let generation = stateLock.withLock { identityGeneration }
         let outgoingUserId = userIdProvider.getUserId()
-        let (outgoingBatch, inFlight) = stateLock.withLock {
-            identityGeneration += 1
-            let batch = propertiesStorage.all()
-            propertiesStorage.clear(properties: batch)
-            return (batch, sendingInFlight)
-        }
-        guard !outgoingBatch.isEmpty else { return }
-
-        // Wait only for the send that overlapped the snapshot. The switch
-        // proceeds independently and the outgoing uid stays pinned.
-        scheduleHandoff {
-            _ = await inFlight?.value
-            _ = await self.postBatch(outgoingBatch, userId: outgoingUserId, generation: nil)
+        stateLock.withLock {
+            guard generation == identityGeneration, outgoingUserId == userIdProvider.getUserId() else { return }
+            preparedHandoff = (outgoingUserId, propertiesStorage.all())
         }
     }
 
-    /// Anything queued after the handoff and before the switch completed is
-    /// dropped: it may not be posted under the uid the SDK just switched to.
     func userDidChange() {
-        clearDelayedProperties()
+        let userToDrain = stateLock.withLock { () -> String? in
+            defer { clearDelayedPropertiesLocked() }
+            guard let prepared = preparedHandoff else { return nil }
+            // A scheduled send may have acknowledged part of the batch since
+            // preparation. Values added after preparation belong to neither handoff.
+            let pending = Set(propertiesStorage.all())
+            let batch = prepared.properties.filter { pending.contains($0) }
+            guard !batch.isEmpty else { return nil }
+            let startDrain = committedHandoffs[prepared.userId] == nil
+            committedHandoffs[prepared.userId, default: []].append(Handoff(properties: batch, inFlight: sendingInFlight))
+            return startDrain ? prepared.userId : nil
+        }
+        if let userToDrain {
+            scheduleHandoff { await self.drainHandoffs(for: userToDrain) }
+        }
+    }
+
+    private func drainHandoffs(for userId: String) async {
+        // Keep the entry while posting, even when the queue is empty: another
+        // handoff for this UID must join this drain, never start a second one.
+        while let batch = stateLock.withLock({ () -> Handoff? in
+            guard committedHandoffs[userId]?.isEmpty == false else {
+                committedHandoffs.removeValue(forKey: userId)
+                return nil
+            }
+            return committedHandoffs[userId]?.removeFirst()
+        }) {
+            _ = await batch.inFlight?.value
+            _ = await postBatch(batch.properties, userId: userId, generation: nil)
+        }
     }
 }
 
