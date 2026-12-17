@@ -98,8 +98,13 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                 }
             }
 
+            // The gate still owns each claim until the parked StoreKit work
+            // takes it. Drain the HTTP queue without waiting for a finish,
+            // entitlement lookup, or a retry initiated by that observation.
+            var completions: [Task<Void, Never>] = []
+            let gate = self.reportsGate
             for stored in requests {
-                guard self.criticalError == nil else { return }
+                guard self.criticalError == nil else { break }
                 guard stored.isPurchaseReport || self.requestsStorage.cleanGeneration == generation else { continue }
                 if let key = stored.dedupKey, creationKeys.contains(key) { continue }
                 if stored.requiresUserCreation {
@@ -139,8 +144,8 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                 if let claim, claim.wasReported {
                     // A live send beat our queue snapshot. Preserve its owner
                     // and wake any sweep that arrived after we took the claim.
-                    await self.reportsGate.completeReplay(claim, userId: nil, result: .accepted(ownerId: nil))
                     self.requestsStorage.remove(stored)
+                    completions.append(Task { await gate.completeReplay(claim, userId: nil, result: .accepted(ownerId: nil)) })
                     continue
                 }
 
@@ -165,7 +170,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                             self.reportsGate.release(claim)
                         }
                         self.criticalErrorLatch.latch(responseError)
-                        return
+                        break
                     }
 
                     // For a purchase, a bad request body or a missing user
@@ -178,7 +183,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                         self.bumpAttempt(of: stored, ifGenerationIs: generation)
                         if let claim {
                             if statusCode >= 500 {
-                                await self.reportsGate.handOffFailedReplay(claim)
+                                completions.append(Task { await gate.handOffFailedReplay(claim) })
                             } else {
                                 // Respect throttling and avoid repeating a
                                 // malformed request against the same server.
@@ -199,23 +204,27 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                         if let id = stored.transactionId, let userId = stored.purchaseUserId {
                             try self.transactionAccess?.recordReplay(id, reportedBy: userId, result: result)
                         }
-                        if let claim {
-                            await self.reportsGate.completeReplay(claim, userId: stored.purchaseUserId, result: result)
-                        }
                         self.requestsStorage.remove(stored)
+                        if let claim {
+                            let userId = stored.purchaseUserId
+                            completions.append(Task { await gate.completeReplay(claim, userId: userId, result: result) })
+                        }
                     }
                 } catch {
                     // Kept in the queue for the next session.
                     self.bumpAttempt(of: stored, ifGenerationIs: generation)
                     if let claim {
                         if Self.isTransportFailure(error) {
-                            await self.reportsGate.handOffFailedReplay(claim)
+                            completions.append(Task { await gate.handOffFailedReplay(claim) })
                         } else {
                             self.reportsGate.release(claim)
                         }
                     }
                 }
             }
+            // Keep the replay task joinable until every scheduled callback
+            // finishes, including when a later request trips the latch.
+            for completion in completions { await completion.value }
         }
     }
     

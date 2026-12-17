@@ -302,6 +302,51 @@ final class RequestProcessorTests: XCTestCase {
         XCTAssertNotNil(reportsGate.tryTake("tx1"))
     }
 
+    func testReplayContinuesWhileTheFirstStoreKitObservationIsSuspended() async throws {
+        for transient in [false, true] {
+            let gate = TransactionReportsGate()
+            let access = TransactionAccess(localStorage: MockLocalStorage())
+            let provider = MockNetworkProvider()
+            let processor = makeProcessor(reportsGate: gate, networkProvider: provider, transactionAccess: access)
+            for id in ["first", "next"] {
+                requestsStorage.append(StoredRequest(
+                    url: baseURL + "v4/users/u/purchases", method: "POST", body: Data(id.utf8),
+                    dedupKey: "createPurchase-u-" + id, transactionId: id
+                ))
+            }
+
+            let observation = expectation(description: "StoreKit is waiting")
+            let nextSend = expectation(description: "Next payment was sent")
+            let blocked = ProcessorAsyncGate()
+            let session = gate.currentSession
+            provider.responseData = Data(#"{"user_id":"owner"}"#.utf8)
+            if transient { provider.errorSequence = [URLError(.networkConnectionLost), nil] }
+            provider.onSend = { [weak provider] in
+                guard provider?.sentRequests.count == 1 else {
+                    nextSend.fulfill()
+                    return
+                }
+                let claim = gate.tryTakeForObservation("first", in: session) {
+                    observation.fulfill()
+                    await blocked.wait()
+                }
+                XCTAssertNil(claim)
+            }
+            let replay = processor.processStoredRequests()
+            await fulfillment(of: [observation, nextSend], timeout: 1)
+            let first = requestsStorage.fetchRequests().first { $0.transactionId == "first" }
+            XCTAssertEqual(first?.attempt, transient ? 2 : nil)
+            XCTAssertEqual(access.snapshot().queued.contains("first"), transient)
+            XCTAssertEqual(access.owner(of: "first"), transient ? "u" : "owner")
+            await blocked.open()
+            await replay?.value
+            XCTAssertEqual(provider.sentRequests.count, 2)
+            XCTAssertTrue(gate.wasReported("next"))
+            XCTAssertEqual(gate.wasReported("first"), !transient)
+            XCTAssertEqual(requestsStorage.fetchRequests().compactMap(\.transactionId), transient ? ["first"] : [])
+        }
+    }
+
     func testReplayKeepsTheOriginalRequestUntilTheDecisionIsPersisted() async throws {
         let local = MockLocalStorage()
         let access = TransactionAccess(localStorage: local)

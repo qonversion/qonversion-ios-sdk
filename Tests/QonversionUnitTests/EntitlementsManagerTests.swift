@@ -226,6 +226,55 @@ final class EntitlementsManagerTests: XCTestCase {
         XCTAssertEqual(Set(offline.keys), ["web"])
     }
 
+    func testCachedRenewalFollowsItsOriginalOwnerEvenWithoutStoreKitData() async throws {
+        setupLocalCalculationContext()
+        service.entitlementsResult = [webEntitlement(id: "web")]
+        _ = try await manager.entitlements()
+        let renewal = Qonversion.Transaction(id: "renewal", originalId: "original", productId: "com.app.pro",
+                                             purchaseDate: Date().addingTimeInterval(-3600))
+        let cached = await manager.localFallbackEntitlements(for: [renewal])
+        XCTAssertEqual(Set(cached.keys), ["premium", "web"])
+        let access = TransactionAccess(localStorage: storage)
+        access.confirm("original", ownerId: "other")
+        XCTAssertFalse(access.snapshot().allows(renewal, userId: uid))
+
+        let fresh = try await makeManager().entitlements()
+        XCTAssertEqual(Set(fresh.keys), ["web"])
+        let offline = await makeManager().localFallbackEntitlements(for: [])
+        XCTAssertEqual(Set(offline.keys), ["web"])
+        let recalculated = await makeManager().localFallbackEntitlements(for: [renewal])
+        XCTAssertEqual(Set(recalculated.keys), ["web"])
+    }
+
+    func testLegacyCachedRenewalLearnsItsOriginalFromStoreKitBeforeMerging() async throws {
+        setupLocalCalculationContext()
+        try storage.set(["premium": serverEntitlement(id: "premium")], forKey: "qonversion.keys.entitlements")
+        try storage.set(["premium": "renewal"], forKey: TransactionAccess.localGrantsKey)
+        storage.set(double: Date().timeIntervalSince1970, forKey: "qonversion.keys.entitlementsTimestamp")
+        TransactionAccess(localStorage: storage).confirm("original", ownerId: "other")
+        let renewal = Qonversion.Transaction(id: "renewal", originalId: "original", productId: "com.app.pro",
+                                             purchaseDate: Date().addingTimeInterval(-3600))
+
+        let result = await manager.localFallbackEntitlements(for: [renewal])
+        XCTAssertNil(result["premium"])
+    }
+
+    func testAnExplicitOwnerForTheRenewalTakesPrecedenceOverTheOriginalOwner() async {
+        setupLocalCalculationContext()
+        let renewal = Qonversion.Transaction(id: "renewal", originalId: "original", productId: "com.app.pro",
+                                             purchaseDate: Date().addingTimeInterval(-3600))
+        let access = TransactionAccess(localStorage: storage)
+        access.confirm("original", ownerId: "other")
+        access.confirm("renewal", ownerId: uid)
+        let calculated = await manager.localFallbackEntitlements(for: [renewal])
+        XCTAssertEqual(calculated["premium"]?.active, true)
+        let offline = await makeManager().localFallbackEntitlements(for: [])
+        XCTAssertEqual(offline["premium"]?.active, true)
+        access.reject("renewal")
+        let denied = await makeManager().localFallbackEntitlements(for: [])
+        XCTAssertNil(denied["premium"])
+    }
+
     func testInterruptedLocalReplacementKeepsTheOriginalTransactionForDenial() async throws {
         setupLocalCalculationContext()
         service.entitlementsResult = [webEntitlement(id: "web")]
