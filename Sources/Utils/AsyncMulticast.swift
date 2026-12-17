@@ -85,10 +85,8 @@ final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
         return continuations.count
     }
 
-    func stream() -> AsyncStream<Element> {
-        // Slow consumers keep only the newest values instead of growing the
-        // buffer without bound.
-        return AsyncStream(bufferingPolicy: .bufferingNewest(Self.subscriberBufferSize)) { [weak self] continuation in
+    func stream(bufferingPolicy: AsyncStream<Element>.Continuation.BufferingPolicy = .bufferingNewest(AsyncMulticast<Element>.subscriberBufferSize)) -> AsyncStream<Element> {
+        return AsyncStream(bufferingPolicy: bufferingPolicy) { [weak self] continuation in
             guard let self else {
                 continuation.finish()
                 return
@@ -152,7 +150,7 @@ final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
 
     /// Registers the subscriber and hands it the backlog, all under one lock.
     /// The yields happen INSIDE the critical section on purpose:
-    /// `Continuation.yield` never blocks under `.bufferingNewest`, and doing
+    /// `Continuation.yield` never blocks, and doing
     /// it outside would let a value yielded concurrently reach this subscriber
     /// BEFORE the backlog it is supposed to follow — the host would see the
     /// launch purchase after the live one.

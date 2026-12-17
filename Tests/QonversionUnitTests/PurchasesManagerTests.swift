@@ -1300,10 +1300,13 @@ final class PurchasesManagerTests: XCTestCase {
             makeTransaction(id: "t\($0)", productId: "com.app.consumable")
         }
         facade.unfinishedTransactionsResult = transactions
-        let collector = StreamCollector(manager.deferredPurchases())
+        let subscription = manager.deferredPurchases()
 
+        // Subscribe first but leave the consumer suspended for the entire sweep.
+        // Scheduling must not decide whether a purchase reaches the host.
         await manager.processUnfinishedTransactions()
-        await waitUntil(timeout: 20.0) { await collector.received.count >= total }
+        let collector = StreamCollector(subscription)
+        await waitUntil { await collector.received.last?.transaction.id == "t\(total)" }
         let firstLaunch: [Qonversion.DeferredPurchase] = await collector.received
         XCTAssertEqual(firstLaunch.count, total, "every unfinished transaction reaches the host once")
 

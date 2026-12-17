@@ -249,7 +249,9 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     private let entitlementsMulticast = AsyncMulticast<[String: Qonversion.Entitlement]>(backlog: .replayed)
 
     func deferredPurchases() -> AsyncStream<Qonversion.DeferredPurchase> {
-        return deferredPurchasesMulticast.stream()
+        // An event enqueued here is marked as heard and will not be replayed.
+        // Keep it until the subscriber reads it, including a full launch sweep.
+        return deferredPurchasesMulticast.stream(bufferingPolicy: .unbounded)
     }
 
     /// The entitlements-only projection of the deferred purchases, plus the
