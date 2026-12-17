@@ -262,8 +262,7 @@ final class UserPropertiesManagerTests: XCTestCase {
     func testForceSendReturnsWhenTheOwnedBatchIsRewrittenWithNewValues() async throws {
         // A host that updates a property on a timer rewrites the same key with
         // a new value on every round trip. Bounding the drain loop by KEYS lets
-        // that keep the loop alive forever — and NoCodes awaits this call
-        // before showing a screen, so the screen never appears.
+        // that keep the loop alive forever.
         propertiesStorage.save(Qonversion.UserProperty(key: "ticking", value: "0"))
         requestProcessor.results = [SendUserPropertiesResult(savedProperties: [], propertyErrors: [])]
         requestProcessor.onProcess = { [weak self] in

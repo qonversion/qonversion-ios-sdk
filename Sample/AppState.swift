@@ -30,7 +30,6 @@ final class AppState: ObservableObject {
     @Published var errorMessage: String?
     @Published var successMessage: String?
 
-    @Published var noCodesEvents: [String] = []
     @Published var sdkEvents: [String] = []
 
     init() {
@@ -270,10 +269,6 @@ final class AppState: ObservableObject {
     func clearMessages() {
         errorMessage = nil
         successMessage = nil
-    }
-
-    func addNoCodesEvent(_ event: String) {
-        noCodesEvents.append(event)
     }
 
     func addSDKEvent(_ event: String) {

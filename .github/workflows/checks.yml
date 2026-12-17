@@ -50,14 +50,7 @@ jobs:
           name: storekit-tests-xcresult
           path: build/StoreKitTests.xcresult
 
-  # The jobs above run on macOS, where everything wrapped in `#if os(iOS)`
-  # compiles to nothing. That leaves the whole NoCodes presentation layer,
-  # around 1700 lines, never built by CI, and files missing from the Xcode
-  # target unnoticed.
-  #
-  # Every scheme is listed here: a source file that was never added to its
-  # target still builds under SPM, which reads the file system, and only fails
-  # under Xcode, which reads the target's file list.
+  # Build the iOS SDK and sample with the source lists from the Xcode project.
   xcode:
     runs-on: macos-latest
 
@@ -66,7 +59,7 @@ jobs:
       # the state of the others.
       fail-fast: false
       matrix:
-        scheme: [Qonversion, NoCodes, Sample]
+        scheme: [Qonversion, Sample]
 
     steps:
       - uses: actions/checkout@v4

@@ -34,15 +34,6 @@ struct MoreView: View {
                         )
                     }
 
-                    NavigationLink(destination: NoCodesView()) {
-                        MenuRow(
-                            icon: "doc.text.fill",
-                            title: "No-Codes",
-                            subtitle: "No-code screens & paywalls",
-                            color: .purple
-                        )
-                    }
-
                     NavigationLink(destination: OtherView()) {
                         MenuRow(
                             icon: "ellipsis.circle.fill",

@@ -8,7 +8,7 @@
 //
 
 import XCTest
-@_spi(QonversionInternal) @testable import Qonversion
+@testable import Qonversion
 
 final class ConfigurationTests: XCTestCase {
 

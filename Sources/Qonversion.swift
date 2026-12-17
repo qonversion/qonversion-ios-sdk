@@ -590,9 +590,6 @@ public final class Qonversion: @unchecked Sendable {
     /// SDK invalidates the cache on identity changes automatically. You also do
     /// not need it to recover from a locally bundled fallback config —
     /// fallbacks are never cached, so the next call retries the network.
-    ///
-    /// - Note: Only the remote config cache is affected. No-Codes screens are
-    ///   cached and shown independently.
     public func invalidateRemoteConfigsCache() {
         guard let managers: Managers = currentManagers() else {
             currentLogger().warning("Qonversion.invalidateRemoteConfigsCache called before Qonversion.initialize — there is no cache to invalidate yet.")

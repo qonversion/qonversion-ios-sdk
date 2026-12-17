@@ -45,8 +45,7 @@ extension Qonversion {
         ///     Qonversion-owned internal suite is used. Decide once, before the
         ///     first release: the SDK state does not move between the two
         ///     domains, so adding this later starts the install over as a new
-        ///     anonymous user with no entitlements cache. Pass the same
-        ///     instance to ``NoCodes/NoCodesConfiguration``.
+        ///     anonymous user with no entitlements cache.
         public init(apiKey: String, launchMode: LaunchMode, proxyURL: String? = nil, entitlementsCacheLifetime: EntitlementsCacheLifetime = .month, logLevel: LogLevel = .verbose, userDefaults: UserDefaults? = nil) {
             self.apiKey = apiKey
             self.launchMode = launchMode

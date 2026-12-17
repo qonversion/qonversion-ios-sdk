@@ -9,7 +9,7 @@ final class ForbiddenSymbolsGuardTests: XCTestCase {
         "sharedManager",
     ]
 
-    func testCoreAndNoCodesNeverNameTheAdvertisingFrameworkSymbols() throws {
+    func testCoreNeverNamesTheAdvertisingFrameworkSymbols() throws {
         let repositoryRoot: URL = repositoryRoot()
         let scannedFiles: [URL] = try scannedFiles(in: repositoryRoot)
         var offences: [String] = []
@@ -35,7 +35,7 @@ final class ForbiddenSymbolsGuardTests: XCTestCase {
         XCTAssertEqual(offences, [], "Only the optional provider may name the advertising identifier framework")
     }
 
-    /// Check the core, NoCodes and build manifests. The dedicated provider is the only allowed reader.
+    /// Check the core and build manifests. The dedicated provider is the only allowed reader.
     private func scannedFiles(in repositoryRoot: URL) throws -> [URL] {
         let sourcesDirectory: URL = repositoryRoot.appendingPathComponent("Sources")
 

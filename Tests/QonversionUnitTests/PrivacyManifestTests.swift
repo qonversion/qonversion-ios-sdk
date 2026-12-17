@@ -74,7 +74,7 @@ final class PrivacyManifestTests: XCTestCase {
     func testFileTimestampAccessIsDeclared() throws {
         // DeviceInfoCollector.installDate() reads FileAttributeKey.creationDate
         // through FileManager.attributesOfItem(atPath:) on every device
-        // collection, and the NoCodes collector does the same. Undeclared, that
+        // collection. Undeclared, that
         // is an App Store rejection for the host app.
         let reasons: [String] = try reasons(forCategory: "NSPrivacyAccessedAPICategoryFileTimestamp")
 
@@ -151,17 +151,16 @@ final class PrivacyManifestTests: XCTestCase {
 
     // MARK: - both build systems ship it
 
-    func testBothPackageTargetsCopyTheManifest() throws {
+    func testPackageCopiesTheManifest() throws {
         let package = try String(contentsOf: Self.repositoryRoot().appendingPathComponent("Package.swift"), encoding: .utf8)
 
         XCTAssertTrue(package.contains(#".copy("PrivacyInfo.xcprivacy")"#), "the Qonversion target must copy the manifest")
-        XCTAssertTrue(package.contains(#".copy("../PrivacyInfo.xcprivacy")"#), "the NoCodes target must copy the same manifest")
     }
 
-    func testBothXcodeTargetsCopyTheManifest() throws {
+    func testXcodeFrameworkCopiesTheManifest() throws {
         let project = try String(contentsOf: Self.repositoryRoot().appendingPathComponent("Qonversion.xcodeproj/project.pbxproj"), encoding: .utf8)
         let references: Int = project.components(separatedBy: "PrivacyInfo.xcprivacy in Resources */,").count - 1
 
-        XCTAssertEqual(references, 2, "the manifest must sit in the Resources phase of both the Qonversion and the NoCodes target")
+        XCTAssertEqual(references, 1, "the Qonversion framework resources must contain the privacy manifest")
     }
 }

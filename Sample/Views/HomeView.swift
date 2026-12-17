@@ -284,7 +284,7 @@ struct ConfigurationDialogView: View {
                     }
                 }
 
-                Section(footer: Text("Both the main SDK and No-Codes are pointed at this endpoint. The app will be closed after applying changes — reopen it manually.")) {
+                Section(footer: Text("The SDK uses this endpoint. The app will be closed after applying changes — reopen it manually.")) {
                     EmptyView()
                 }
             }

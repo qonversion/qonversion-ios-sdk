@@ -24,8 +24,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
     /// unfinished-transaction sweep run concurrently and must not both post
     /// the same purchase.
     let reportsGate: TransactionReportsGate
-    /// Shared with every other processor of the Qonversion target; NoCodes
-    /// keeps its own.
+    /// Shared with every other processor of the Qonversion target.
     let criticalErrorLatch: CriticalErrorLatch
 
     var criticalError: QonversionError? {

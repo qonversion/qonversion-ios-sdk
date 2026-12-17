@@ -295,7 +295,7 @@ ignored.
 
 For the standard integration, link the `Qonversion` package product. It includes the advertising identifier provider. Call `collectAdvertisingId()` after the user grants tracking permission.
 
-For an app migrating from the `Qonversion/NoIdfa` CocoaPods subspec or the `QonversionNoIdfa` SPM product, link `QonversionNoIdfa`. This omits the provider and its AdSupport dependency. Both products expose the `Qonversion` module and work with the optional `NoCodes` product. Select one core product per app.
+For an app migrating from the `Qonversion/NoIdfa` CocoaPods subspec or the `QonversionNoIdfa` SPM product, link `QonversionNoIdfa`. This omits the provider and its AdSupport dependency. Both products expose the `Qonversion` module. Select one core product per app.
 
 ### The identifier is no longer a user property
 
@@ -327,24 +327,9 @@ for you.
 
 When collecting Facebook integration data, the SDK reads the Facebook anonymous ID if the advertising identifier is unavailable. This includes apps using the `QonversionNoIdfa` product and devices where tracking permission was denied.
 
-## NoCodes
+## NoCodes screens
 
-NoCodes screens are part of this SDK, as a separate `NoCodes` library in the same package — add it to your app target next to `Qonversion` and `import NoCodes`. In the Objective-C SDK the module was compiled into the main framework, so the only integration change is the extra product and import.
-
-No-Codes is an iOS-only feature. The library resolves on the other platforms so a multi-platform package can depend on it unconditionally, but it exposes no entry point there — keep the calls behind `#if os(iOS)`.
-
-The API kept its shape: `NoCodes.initialize(with: NoCodesConfiguration(projectKey:))`, `showScreen(withContextKey:)`, `loadScreen(withContextKey:)`, `close()`, `setLocale(_:)`, `setTheme(_:)` and the `NoCodesDelegate` / `NoCodesScreenCustomizationDelegate` / `NoCodesCustomVariablesDelegate` / `NoCodesPurchaseDelegate` set. The differences to expect:
-
-| Objective-C SDK | Swift SDK |
-|---|---|
-| `showScreen(with id:)` *(deprecated)* | Removed — screens are addressed by their context key: `showScreen(withContextKey:)` |
-| `NoCodesScreenCustomizationDelegate.presentationConfigurationForScreen(id:)` | Removed together with the id-based entry point that used to call it. Configure the presentation in `presentationConfigurationForScreen(contextKey:)`; screens opened by an in-chain navigation action keep the configuration of the screen that opened them. |
-| Delegates retained by the SDK | Held **weakly**, like any UIKit delegate. All four protocols are class-bound now (`AnyObject`), so keep your own strong reference — a delegate created inline and passed to `NoCodesConfiguration` is released immediately and the callbacks stop arriving. |
-| `import NoCodes` re-exported the main SDK | Import both: `import Qonversion` is required wherever you touch `Qonversion.Product` (for example in a `NoCodesPurchaseDelegate` implementation) — the `@_exported` import is gone now that NoCodes is its own module. |
-| `noCodesFailedToExecute(action:error:)` had no working default | The protocol declared `noCodesFailedToExecute(action:error:)` while the default implementation was written for `noCodesFailedToExecute(action:)` — a different selector, so it never satisfied the requirement and every host had to implement the method. The default now matches the declared signature, like every other `NoCodesDelegate` method. The flip side: a misspelled signature compiles and silently loses the callbacks — the exact signature is `func noCodesFailedToExecute(action: NoCodesAction, error: Error?)`. |
-| Facade and delegates callable from any thread | Main-actor isolated: they present and hand out UIKit objects, so call them from the main actor and mark your delegate implementations `@MainActor`. `NoCodesConfiguration` is main-actor isolated too. |
-
-The bundled fallback file keeps the same name (`nocodes_fallbacks.json`) and shape.
+SDK 7.0 removes the `NoCodes` product and its screen presentation APIs. If your app shows dashboard-built screens through this module, keep using SDK 6.x until you replace that flow. When upgrading, remove the package product, its imports and its delegate setup. You can continue to use Remote Configs and purchase products from your own screens.
 
 ## Web2App redemption
 
@@ -372,13 +357,13 @@ finished a purchase, so the launch sweep cannot recover every archived report.
 
 ## Maintainer workflow for a 7.x alpha
 
-Preview the version of both Swift modules from the package root:
+Preview the SDK version from the package root:
 
 ```sh
 ruby fastlane/prepare_alpha.rb 7.0.0-alpha.1
 ```
 
 On the release branch based on `major/base`, apply the same change with
-`fastlane bump version:7.0.0-alpha.1` and review the diff of the two
-`SDKVersion.swift` files. The lane only prepares those local files. Publishing
+`fastlane bump version:7.0.0-alpha.1` and review the change to
+`Sources/SDKVersion.swift`. The lane updates the local version. Publishing
 an SPM version is a separate release decision after the alpha acceptance checks.

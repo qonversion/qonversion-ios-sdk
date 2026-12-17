@@ -7,7 +7,6 @@
 
 import SwiftUI
 import Qonversion
-import NoCodes
 
 @main
 struct SampleApp: App {
@@ -16,7 +15,6 @@ struct SampleApp: App {
 
     init() {
         SampleApp.initializeQonversion()
-        SampleApp.initializeNoCodes()
     }
 
     var body: some Scene {
@@ -51,20 +49,5 @@ struct SampleApp: App {
         Qonversion.initialize(with: configuration)
 
         Qonversion.shared.collectAdvertisingId()
-    }
-
-    private static func initializeNoCodes() {
-        let projectKey: String = ConfigurationManager.getProjectKey()
-        let proxyURL: String? = ConfigurationManager.getApiUrl()
-
-        // No-Codes is a separate SDK with its own configuration. Sending it to
-        // the same host matters: with the default it would call production
-        // while the main SDK talks to a local stack, and every screen would
-        // fail to load.
-        let configuration = NoCodesConfiguration(
-            projectKey: projectKey,
-            proxyURL: proxyURL
-        )
-        NoCodes.initialize(with: configuration)
     }
 }

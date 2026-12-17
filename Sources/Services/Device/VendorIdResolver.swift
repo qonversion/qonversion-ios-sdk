@@ -4,18 +4,17 @@ import Foundation
 /// identifier at all (a Mac with no readable built-in interface). A generated
 /// identifier is stored in the host-selected UserDefaults so later launches do
 /// not create another backend device.
-@_spi(QonversionInternal)
-public final class VendorIdResolver: @unchecked Sendable {
+final class VendorIdResolver: @unchecked Sendable {
 
-    public static let storageKey = "io.qonversion.sdk.storage.fallbackVendorId"
+    static let storageKey = "io.qonversion.sdk.storage.fallbackVendorId"
 
-    public typealias UUIDProvider = @Sendable () -> UUID
+    typealias UUIDProvider = @Sendable () -> UUID
 
     private let userDefaults: UserDefaults
     private let uuidProvider: UUIDProvider
     private static let lock = NSLock()
 
-    public init(
+    init(
         userDefaults: UserDefaults,
         uuidProvider: @escaping UUIDProvider = { UUID() }
     ) {
@@ -27,7 +26,7 @@ public final class VendorIdResolver: @unchecked Sendable {
     ///   means the platform has none at all. Pass false wherever it can appear
     ///   later — IDFV is nil until the first unlock after a reboot, and a
     ///   background launch before that must not latch a substitute for it.
-    public func resolve(systemVendorId: String?, systemIdentityIsFinal: Bool) -> String? {
+    func resolve(systemVendorId: String?, systemIdentityIsFinal: Bool) -> String? {
         Self.lock.lock()
         defer { Self.lock.unlock() }
 

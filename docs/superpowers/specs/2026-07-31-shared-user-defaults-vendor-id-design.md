@@ -1,5 +1,7 @@
 # Shared UserDefaults and Vendor ID Design
 
+Historical design from July 2026. SDK 7.0 now ships the core product without NoCodes. See the [migration guide](../../MIGRATION.md#nocodes-screens).
+
 ## Goal
 
 Make the main Qonversion SDK and NoCodes use the same configured persistence

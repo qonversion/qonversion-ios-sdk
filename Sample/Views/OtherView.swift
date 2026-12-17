@@ -78,7 +78,13 @@ struct OtherView: View {
     /// an app is free to show its own screen first.
     private var promoSection: some View {
         Card(title: "Promo Purchases") {
-            ActiveBadge(text: "Promo purchase intents are observed from launch")
+            HStack {
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundColor(.green)
+                Text("Promo purchase intents are observed from launch")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
 
             Text("Trigger one from App Store Connect's promoted in-app purchases. The intent appears in the SDK Events list on the Entitlements tab, and this sample completes it immediately.")
                 .font(.caption)

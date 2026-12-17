@@ -3,8 +3,7 @@ import Foundation
 /// Moves the SDK's allowlisted values out of the host application's standard
 /// defaults and keeps externally-authored compatibility values synchronized.
 ///
-/// One process-wide lock covers main SDK and NoCodes calls through
-/// `QonversionDefaults`, so concurrent initialization cannot interleave a
+/// One process-wide lock covers migrations so concurrent initialization cannot interleave a
 /// destination check with another migration.
 final class DefaultSuiteMigration {
 

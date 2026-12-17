@@ -1,5 +1,7 @@
 # Shared UserDefaults and Vendor ID Implementation Plan
 
+Historical design from July 2026. SDK 7.0 now ships the core product without NoCodes. See the [migration guide](../../MIGRATION.md#nocodes-screens).
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Make Qonversion and NoCodes share caller-selected or SDK-owned defaults and return one fallback vendor ID under concurrent initialization.
