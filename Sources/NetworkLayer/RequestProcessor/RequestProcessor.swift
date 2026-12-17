@@ -94,7 +94,8 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                 // presence check above, which the sweep triggers by evicting
                 // the queued copy when its own report is delivered.
                 let transactionId: String? = stored.transactionId
-                if let transactionId, !self.reportsGate.tryTake(transactionId) {
+                let claim = transactionId.flatMap(self.reportsGate.tryTake)
+                if transactionId != nil && claim == nil {
                     continue
                 }
 
@@ -115,8 +116,8 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                     // stops the replay with the queue intact, so the entries
                     // wait for a launch where the key works again.
                     if let responseError, responseError.type == .critical {
-                        if let transactionId {
-                            self.reportsGate.release(transactionId)
+                        if let claim {
+                            self.reportsGate.release(claim)
                         }
                         self.criticalErrorLatch.latch(responseError)
                         return
@@ -130,24 +131,24 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                         self.bumpAttempt(of: stored, ifGenerationIs: generation)
                         // Not delivered: let the next attempt (or the sweep)
                         // have the transaction back.
-                        if let transactionId {
-                            self.reportsGate.release(transactionId)
+                        if let claim {
+                            self.reportsGate.release(claim)
                         }
                     } else {
                         // Delivered. The replay cannot finish the StoreKit
                         // transaction nor surface it, so the id goes back to the
                         // sweep marked as reported — it completes the outcome
                         // without posting the purchase twice.
-                        if let transactionId {
-                            self.reportsGate.markReported(transactionId)
+                        if let claim {
+                            self.reportsGate.markReported(claim)
                         }
                         self.requestsStorage.remove(stored)
                     }
                 } catch {
                     // Kept in the queue for the next session.
                     self.bumpAttempt(of: stored, ifGenerationIs: generation)
-                    if let transactionId {
-                        self.reportsGate.release(transactionId)
+                    if let claim {
+                        self.reportsGate.release(claim)
                     }
                 }
             }

@@ -337,7 +337,7 @@ final class PurchasesManagerTests: XCTestCase {
         // Another flow owns the report of this transaction and invalidates
         // the window itself.
         let reportsGate = TransactionReportsGate()
-        XCTAssertTrue(reportsGate.tryTake("t1"))
+        XCTAssertNotNil(reportsGate.tryTake("t1"))
         manager = makeManager(launchMode: .subscriptionManagement, reportsGate: reportsGate)
         facade.purchaseResult = makeTransaction(id: "t1")
         entitlementsManager.entitlementsResult = ["premium": entitlement(id: "premium")]
@@ -486,7 +486,7 @@ final class PurchasesManagerTests: XCTestCase {
 
         // The report is still in flight: an automatic path arriving now finds
         // the id already claimed and never posts it a second time.
-        XCTAssertFalse(reportsGate.tryTake("race-1"), "the id must be claimed before the report goes out")
+        XCTAssertNil(reportsGate.tryTake("race-1"), "the id must be claimed before the report goes out")
 
         await gate.open()
         _ = try await purchase
@@ -506,6 +506,26 @@ final class PurchasesManagerTests: XCTestCase {
 
         XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["retry-1", "retry-1"],
                        "the failed report must stay retriable by the sweep")
+    }
+
+    func testStaleReportCannotChangeTheNewSessionsClaim() throws {
+        let gate = TransactionReportsGate()
+        let id = "shared-id"
+        let oldClaim = try XCTUnwrap(gate.tryTake(id))
+        gate.reset()
+        let newClaim = try XCTUnwrap(gate.tryTake(id))
+
+        gate.markDelivered(oldClaim)
+        XCTAssertFalse(gate.wasReported(id))
+        gate.release(oldClaim)
+        XCTAssertNil(gate.tryTake(id))
+        gate.markReported(oldClaim)
+        XCTAssertFalse(gate.wasReported(id))
+        XCTAssertNil(gate.tryTake(id))
+
+        gate.markReported(newClaim)
+        XCTAssertTrue(gate.wasReported(id))
+        XCTAssertNotNil(gate.tryTake(id))
     }
 
     func testUserChangeResetsTheReportsGate() async throws {
@@ -2139,7 +2159,7 @@ final class PurchasesManagerTests: XCTestCase {
         service.error = MockError.stubbed
         _ = try? await manager.restore()
 
-        XCTAssertFalse(reportsGate.tryTake("t1"), "a failed host-initiated report must not hand back an id another path still owns")
+        XCTAssertNil(reportsGate.tryTake("t1"), "a failed host-initiated report must not hand back an id another path still owns")
     }
 
     func testAFailedRestoreReportReleasesOnlyTheIdItClaimedItself() async throws {
@@ -2153,7 +2173,7 @@ final class PurchasesManagerTests: XCTestCase {
 
         _ = try? await manager.restore()
 
-        XCTAssertTrue(reportsGate.tryTake("t2"), "an id this call claimed must go back so the sweep or the listener can retry it")
+        XCTAssertNotNil(reportsGate.tryTake("t2"), "an id this call claimed must go back so the sweep or the listener can retry it")
     }
 
     func testRestoreSwitchesToTheOwnerEvenWhenALaterReportFails() async throws {
@@ -2466,14 +2486,14 @@ final class PurchasesManagerTests: XCTestCase {
     func testFailedHistoricalSyncWithAnotherHolderKeepsItsClaimAndRemainsRetriable() async {
         let reportsGate = TransactionReportsGate()
         manager = makeManager(reportsGate: reportsGate)
-        XCTAssertTrue(reportsGate.tryTake("t1"), "the other path holds the id, its report is not delivered yet")
+        XCTAssertNotNil(reportsGate.tryTake("t1"), "the other path holds the id, its report is not delivered yet")
         facade.historicalDataResult = [makeTransaction(id: "t1")]
 
         service.error = MockError.stubbed
         let synced = await manager.syncHistoricalData()
 
         XCTAssertEqual(service.sentTriggers, [.syncHistoricalData])
-        XCTAssertFalse(reportsGate.tryTake("t1"), "the other holder retains its claim")
+        XCTAssertNil(reportsGate.tryTake("t1"), "the other holder retains its claim")
         XCTAssertFalse(synced, "the host-initiated owner lookup failed")
         XCTAssertFalse(localStorage.bool(forKey: "qonversion.keys.historicalDataSynced"),
                        "the flag must not latch on a transaction nobody delivered")
@@ -2686,13 +2706,13 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(facade.finishedTransactions.map(\.id), ["swept-1"])
     }
 
-    func testTheSweepFinishesAndSurfacesATransactionTheReplayAlreadyReported() async {
+    func testTheSweepFinishesAndSurfacesATransactionTheReplayAlreadyReported() async throws {
         // The offline replay POSTs a queued report but cannot finish a StoreKit
         // transaction or emit a deferred purchase — the sweep completes the
         // outcome without posting the purchase a second time.
         let reportsGate = TransactionReportsGate()
-        _ = reportsGate.tryTake("replayed-1")
-        reportsGate.markReported("replayed-1")
+        let claim = try XCTUnwrap(reportsGate.tryTake("replayed-1"))
+        reportsGate.markReported(claim)
         manager = makeManager(launchMode: .subscriptionManagement, reportsGate: reportsGate)
         entitlementsManager.entitlementsResult = ["premium": entitlement(id: "premium")]
         facade.unfinishedTransactionsResult = [makeTransaction(id: "replayed-1")]

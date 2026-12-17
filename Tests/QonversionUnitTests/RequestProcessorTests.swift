@@ -243,7 +243,7 @@ final class RequestProcessorTests: XCTestCase {
         networkProvider.response = makeHTTPResponse(statusCode: 200)
         let processor = makeProcessor(reportsGate: reportsGate)
         // The sweep got there first.
-        XCTAssertTrue(reportsGate.tryTake("tx1"))
+        XCTAssertNotNil(reportsGate.tryTake("tx1"))
 
         processor.processStoredRequests()
         try? await Task.sleep(nanoseconds: 200_000_000)
@@ -272,7 +272,7 @@ final class RequestProcessorTests: XCTestCase {
 
         XCTAssertEqual(networkProvider.sentRequests.count, 1)
         XCTAssertTrue(reportsGate.wasReported("tx1"), "the delivery must be recorded so nobody posts it twice")
-        XCTAssertTrue(reportsGate.tryTake("tx1"), "the sweep must still be able to finish and surface it")
+        XCTAssertNotNil(reportsGate.tryTake("tx1"), "the sweep must still be able to finish and surface it")
     }
 
     func testAReplayThatTripsTheLatchKeepsItsEntryQueued() async {
@@ -315,7 +315,7 @@ final class RequestProcessorTests: XCTestCase {
         await waitUntil { latch.error != nil }
 
         XCTAssertFalse(reportsGate.wasReported("tx1"), "a rejected report is not a delivery")
-        XCTAssertTrue(reportsGate.tryTake("tx1"), "an undelivered report must not block the sweep")
+        XCTAssertNotNil(reportsGate.tryTake("tx1"), "an undelivered report must not block the sweep")
     }
 
     func testAFailedReplayReleasesTheTransactionForTheSweep() async {
@@ -333,7 +333,7 @@ final class RequestProcessorTests: XCTestCase {
         processor.processStoredRequests()
         await waitUntil { self.requestsStorage.storedRequests.first?.attempt == 2 }
 
-        XCTAssertTrue(reportsGate.tryTake("tx1"), "an undelivered report must not block the sweep")
+        XCTAssertNotNil(reportsGate.tryTake("tx1"), "an undelivered report must not block the sweep")
     }
 
     // MARK: - Attempt and Trigger headers (production parity)

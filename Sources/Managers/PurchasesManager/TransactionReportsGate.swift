@@ -35,44 +35,55 @@ import Foundation
 // on a user change must be ordered before the next restore call.
 final class TransactionReportsGate: @unchecked Sendable {
 
-    private let lock = NSLock()
-    private var takenIds: Set<String> = []
-    private var reportedIds: Set<String> = []
+    final class Claim: Sendable {
+        fileprivate let transactionId: String
+        let wasReported: Bool
 
-    func tryTake(_ id: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !takenIds.contains(id) else { return false }
-        takenIds.insert(id)
-        return true
+        fileprivate init(transactionId: String, wasReported: Bool) {
+            self.transactionId = transactionId
+            self.wasReported = wasReported
+        }
     }
 
-    func release(_ id: String) {
+    private let lock = NSLock()
+    private var claims: [String: Claim] = [:]
+    private var reportedIds: Set<String> = []
+
+    func tryTake(_ id: String) -> Claim? {
         lock.lock()
         defer { lock.unlock() }
-        guard takenIds.contains(id) else { return }
-        takenIds.remove(id)
+        guard claims[id] == nil else { return nil }
+        let claim = Claim(transactionId: id, wasReported: reportedIds.contains(id))
+        claims[id] = claim
+        return claim
+    }
+
+    func release(_ claim: Claim) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard claims[claim.transactionId] === claim else { return }
+        claims.removeValue(forKey: claim.transactionId)
     }
 
     /// The report reached the backend. Hands the id back so a path that can
     /// finish and surface the transaction may take it, while
     /// ``wasReported(_:)`` keeps that path from posting the purchase again.
-    func markReported(_ id: String) {
+    func markReported(_ claim: Claim) {
         lock.lock()
         defer { lock.unlock() }
-        guard takenIds.contains(id) else { return }
-        reportedIds.insert(id)
-        takenIds.remove(id)
+        guard claims[claim.transactionId] === claim else { return }
+        reportedIds.insert(claim.transactionId)
+        claims.removeValue(forKey: claim.transactionId)
     }
 
     /// The report reached the backend, but the id stays taken: for the holder
     /// that produces the whole outcome itself and never hands the transaction
     /// over. Only ``wasReported(_:)`` learns anything from it.
-    func markDelivered(_ id: String) {
+    func markDelivered(_ claim: Claim) {
         lock.lock()
         defer { lock.unlock() }
-        guard takenIds.contains(id) else { return }
-        reportedIds.insert(id)
+        guard claims[claim.transactionId] === claim else { return }
+        reportedIds.insert(claim.transactionId)
     }
 
     /// True when this transaction's report already reached the backend in this
@@ -88,7 +99,7 @@ final class TransactionReportsGate: @unchecked Sendable {
     func reset() {
         lock.lock()
         defer { lock.unlock() }
-        takenIds.removeAll()
+        claims.removeAll()
         reportedIds.removeAll()
     }
 }
