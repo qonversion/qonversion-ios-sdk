@@ -44,12 +44,16 @@ final class TransactionReportsGate: @unchecked Sendable {
     typealias Observation = @Sendable () async -> Void
 
     final class Claim: Sendable {
+        fileprivate enum Kind {
+            case report, replay, reservedObservation
+        }
+
         fileprivate let transactionId: String
-        fileprivate let isReplay: Bool
+        fileprivate let kind: Kind
         let wasReported: Bool
 
-        fileprivate init(transactionId: String, wasReported: Bool, isReplay: Bool) {
-            self.isReplay = isReplay
+        fileprivate init(transactionId: String, wasReported: Bool, kind: Kind) {
+            self.kind = kind
             self.transactionId = transactionId
             self.wasReported = wasReported
         }
@@ -69,8 +73,7 @@ final class TransactionReportsGate: @unchecked Sendable {
         return session
     }
 
-    /// The observer only persists the backend decision. It runs synchronously
-    /// before the next claimant can see the id and must not re-enter the gate.
+    /// Persist the backend decision while the replay still owns the id.
     func observeReplay(_ observer: @escaping ReplayObserver) {
         lock.lock()
         defer { lock.unlock() }
@@ -78,35 +81,47 @@ final class TransactionReportsGate: @unchecked Sendable {
     }
 
     func tryTake(_ id: String) -> Claim? {
-        take(id, isReplay: false)
+        take(id, kind: .report)
     }
 
     func tryTake(_ id: String, in session: Int) -> Claim? {
-        take(id, isReplay: false, in: session)
+        take(id, kind: .report, in: session)
     }
 
     func tryTakeForReplay(_ id: String, in session: Int) -> Claim? {
-        take(id, isReplay: true, in: session)
+        take(id, kind: .replay, in: session)
     }
 
     /// Never block an entire StoreKit sweep on one offline request. If the
     /// replay wins, retain one observation to complete the StoreKit lifecycle
     /// in this launch, after the backend has made a decision.
     func tryTakeForObservation(_ id: String, in session: Int, afterReplay: @escaping Observation) -> Claim? {
-        take(id, isReplay: false, in: session, afterReplay: afterReplay)
+        take(id, kind: .report, in: session, afterReplay: afterReplay)
     }
 
-    private func take(_ id: String, isReplay: Bool, in expectedSession: Int? = nil, afterReplay: Observation? = nil) -> Claim? {
+    /// Only the parked callback can exchange its reservation for a live claim.
+    /// Never fall back to a fresh take after a reset.
+    func takeReservedObservation(_ id: String, in expectedSession: Int) -> Claim? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard session == expectedSession, let reservation = claims[id],
+              reservation.kind == .reservedObservation else { return nil }
+        let claim = Claim(transactionId: id, wasReported: reservation.wasReported, kind: .report)
+        claims[id] = claim
+        return claim
+    }
+
+    private func take(_ id: String, kind: Claim.Kind, in expectedSession: Int? = nil, afterReplay: Observation? = nil) -> Claim? {
         lock.lock()
         defer { lock.unlock() }
         guard expectedSession == nil || expectedSession == session else { return nil }
         if let holder = claims[id] {
-            if holder.isReplay, let afterReplay {
+            if holder.kind == .replay, let afterReplay {
                 pendingObservations[id] = afterReplay
             }
             return nil
         }
-        let claim = Claim(transactionId: id, wasReported: reportedIds.contains(id), isReplay: isReplay)
+        let claim = Claim(transactionId: id, wasReported: reportedIds.contains(id), kind: kind)
         claims[id] = claim
         return claim
     }
@@ -120,30 +135,49 @@ final class TransactionReportsGate: @unchecked Sendable {
     }
 
     func completeReplay(_ claim: Claim, userId: String?, result: ReplayResult) async {
-        let resume = resolveReplay(claim, userId: userId, result: result)
+        // Consume the caller's claim before invoking the observer. While it
+        // persists the decision, observations can still park on this replay.
+        let id = claim.transactionId
+        let resolving = Claim(transactionId: id, wasReported: claim.wasReported, kind: .replay)
+        let observer = lock.withLock { () -> ReplayObserver? in
+            guard claims[id] === claim else { return nil }
+            claims[id] = resolving
+            return replayObserver
+        }
+        if let userId { observer?(id, userId, result) }
+        let resume = resolveReplay(resolving, result: result)
         await resume?()
     }
 
     /// Resume at most one sweep already waiting for this transaction.
     /// No new replay is scheduled. A reset invalidates the parked closure.
     func handOffFailedReplay(_ claim: Claim) async {
-        let resume = resolveReplay(claim, userId: nil, result: nil)
+        let resume = resolveReplay(claim, result: nil)
         await resume?()
     }
 
-    private func resolveReplay(_ claim: Claim, userId: String?, result: ReplayResult?) -> Observation? {
+    private func resolveReplay(_ claim: Claim, result: ReplayResult?) -> Observation? {
         lock.lock()
         defer { lock.unlock() }
         let id = claim.transactionId
         guard claims[id] === claim else { return nil }
-        if let userId, let result {
-            replayObserver?(id, userId, result)
-        }
         if case .accepted? = result {
             reportedIds.insert(id)
         }
-        claims.removeValue(forKey: id)
-        return pendingObservations.removeValue(forKey: id)
+        guard let observation = pendingObservations.removeValue(forKey: id) else {
+            claims.removeValue(forKey: id)
+            return nil
+        }
+
+        // Keep restore out until the parked observation re-enters the funnel.
+        let reservation = Claim(transactionId: id, wasReported: reportedIds.contains(id), kind: .reservedObservation)
+        claims[id] = reservation
+        return { [self] in
+            await observation()
+            // Early exits leave the reservation unused. An exchanged claim
+            // has a different identity and stays with the observation.
+            release(reservation)
+        }
     }
 
     /// The report reached the backend. Hands the id back so a path that can

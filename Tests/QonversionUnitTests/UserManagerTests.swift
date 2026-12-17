@@ -553,6 +553,67 @@ final class UserManagerTests: XCTestCase {
         XCTAssertEqual(storage.string(forKey: identityStorageKey), "host-account")
     }
 
+    func testOwnerSnapshotTakenDuringLogoutCannotSwitchTheUser() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        _ = try await manager.identify("host-account")
+        let gate = TestGate()
+        let handoff = FirstHandoffObserver(gate: gate)
+        notifier.add(observer: handoff)
+        defer { withExtendedLifetime(handoff) {} }
+        async let logout: Void = manager.logout()
+        try await requireCheckpoint(gate.entered)
+        let snapshot = await manager.identitySnapshot
+        service.userResult = try makeUser(id: ownerUid)
+        do {
+            try await manager.switchToUser(with: ownerUid, from: snapshot)
+            XCTFail("A restore switched the UID during logout")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .cancelled)
+        }
+        await gate.open()
+        await logout
+        do {
+            try await manager.switchToUser(with: ownerUid, from: snapshot)
+            XCTFail("A restore acquired during logout remained valid")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .cancelled)
+        }
+        XCTAssertEqual(config.userId, anonUid)
+    }
+
+    func testRestoreCapturedDuringSameUIDIdentifyCannotReplaceCommittedIdentity() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        let gate = TestGate()
+        service.onCreateIdentity = { await gate.wait() }
+        async let identity = manager.identify("host-account")
+        try await requireCheckpoint(gate.entered)
+        let snapshot = await manager.identitySnapshot
+        await gate.open()
+        _ = try await identity
+        service.userResult = try makeUser(id: ownerUid)
+        do {
+            try await manager.switchToUser(with: ownerUid, from: snapshot)
+            XCTFail("The host identity committed after this restore started")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .cancelled)
+        }
+        XCTAssertEqual(storage.string(forKey: identityStorageKey), "host-account")
+    }
+
+    func testOwnerSwitchFailureCarriesOnlyItsOwnCommittedSnapshot() async throws {
+        service.userError = MockError.stubbed
+        do {
+            try await manager.switchToUser(with: ownerUid, from: manager.identitySnapshot)
+            XCTFail("The owner's user fetch failed")
+        } catch let error as OwnerSwitchCommittedError {
+            let current = await manager.identitySnapshot
+            XCTAssertEqual(error.session, current)
+            XCTAssertEqual(current.userId, ownerUid)
+        }
+    }
+
     func testOwnerFetchFinishingAfterIdentifyPreservesTheNewIdentityRecord() async throws {
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
@@ -1243,4 +1304,15 @@ private final class SuspendingUserChangeObserver: UserChangedObserver, Sendable 
     }
 
     func userDidChange() {}
+}
+
+private actor FirstHandoffObserver: UserChangedObserver {
+    private var gate: TestGate?
+    init(gate: TestGate) { self.gate = gate }
+    func userWillChange() async {
+        let first = gate
+        gate = nil
+        await first?.wait()
+    }
+    nonisolated func userDidChange() {}
 }

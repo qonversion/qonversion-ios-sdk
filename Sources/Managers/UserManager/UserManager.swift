@@ -9,6 +9,12 @@ fileprivate enum Constants: String {
     case userKey = "qonversion.keys.user"
 }
 
+/// The restore committed this exact owner, but fetching its user record failed.
+struct OwnerSwitchCommittedError: Error {
+    let session: UserIdentitySnapshot
+    let underlying: Error
+}
+
 /// The user lifecycle gate. An actor: all state transitions are serialized,
 /// so user creation is single-flight by construction — concurrent callers
 /// share one in-flight pipeline task and receive the same user.
@@ -39,6 +45,7 @@ actor UserManager: UserManagerInterface {
     // A restore report must yield to host identity changes, including one
     // that links an external id without changing the Qonversion uid.
     private var identityRevision = 0
+    private var activeLogoutHandoffs = 0
 
     var identitySnapshot: UserIdentitySnapshot {
         UserIdentitySnapshot(userId: internalConfig.userId, revision: identityRevision)
@@ -169,6 +176,14 @@ actor UserManager: UserManagerInterface {
         // anonymous user changes nothing and must cost nothing.
         guard restoresOriginalUid || hadLinkedIdentity else { return }
 
+        activeLogoutHandoffs += 1
+        defer {
+            activeLogoutHandoffs -= 1
+            // A restore may have captured the outgoing UID while teardown
+            // was suspended. Even a same-UID logout ends that session.
+            identityRevision += 1
+        }
+
         // The last moment at which data queued by the user being logged out
         // can still leave under their uid.
         await userChangesNotifier.notifyUserWillChange()
@@ -192,9 +207,11 @@ actor UserManager: UserManagerInterface {
 
     func switchToUser(with uid: String, from session: UserIdentitySnapshot) async throws {
         do {
-            guard session == identitySnapshot, identifyInFlight == nil else { throw CancellationError() }
+            guard activeLogoutHandoffs == 0, session == identitySnapshot, identifyInFlight == nil else { throw CancellationError() }
             guard uid != internalConfig.userId else { return }
             try await switchUser(to: uid, ownerSession: session)
+        } catch let error as OwnerSwitchCommittedError {
+            throw error
         } catch {
             throw error.classifiedForPublicAPI
         }
@@ -382,6 +399,8 @@ private extension UserManager {
             }
         }
 
+        // Also retire restore snapshots acquired while this same-UID link was pending.
+        identityRevision += 1
         localStorage.set(string: externalId, forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)
         let user: Qonversion.User = try linkedUser(identityExternalId: externalId)
         // The uid did not move, but the identity is now attached: cached
@@ -451,7 +470,7 @@ private extension UserManager {
         // request path reads the uid at send time, so afterwards it is too late.
         await userChangesNotifier.notifyUserWillChange()
         try ensureSameSession(generation: generation, uid: outgoingUid)
-        if let ownerSession, ownerSession != identitySnapshot { throw CancellationError() }
+        if let ownerSession, activeLogoutHandoffs > 0 || ownerSession != identitySnapshot { throw CancellationError() }
 
         // An owner switch invalidates pending work just like identify. A
         // later return to the same UID must not revive the initial session.
@@ -471,7 +490,17 @@ private extension UserManager {
         // the uid switch, so a failed user fetch cannot leak them to the new uid.
         userChangesNotifier.notifyUserChanged()
 
-        let user: Qonversion.User = try await userService.user()
+        let user: Qonversion.User
+        do {
+            user = try await userService.user()
+        } catch {
+            try ensureSameSession(generation: generation, uid: uid)
+            if ownerSession != nil {
+                guard committedRevision == identityRevision else { throw CancellationError() }
+                throw OwnerSwitchCommittedError(session: identitySnapshot, underlying: error.classifiedForPublicAPI)
+            }
+            throw error
+        }
         try ensureSameSession(generation: generation, uid: uid)
         if ownerSession != nil, committedRevision != identityRevision { throw CancellationError() }
 

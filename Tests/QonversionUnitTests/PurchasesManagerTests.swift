@@ -568,9 +568,11 @@ final class PurchasesManagerTests: XCTestCase {
     func testStaleReportCannotChangeTheNewSessionsClaim() throws {
         let gate = TransactionReportsGate()
         let id = "shared-id"
-        let oldClaim = try XCTUnwrap(gate.tryTake(id))
+        let oldSession = gate.currentSession
+        let oldClaim = try XCTUnwrap(gate.tryTake(id, in: oldSession))
         gate.reset()
-        let newClaim = try XCTUnwrap(gate.tryTake(id))
+        XCTAssertNil(gate.tryTake(id, in: oldSession), "the previous session must not claim a free ID after reset")
+        let newClaim = try XCTUnwrap(gate.tryTake(id, in: gate.currentSession))
 
         gate.markDelivered(oldClaim)
         XCTAssertFalse(gate.wasReported(id))
@@ -634,6 +636,35 @@ final class PurchasesManagerTests: XCTestCase {
         _ = try await second.value
 
         XCTAssertEqual(facade.facadeRestoreCallsCount, 1, "concurrent restore() calls must join the in-flight run")
+    }
+
+    func testDisplacedStoreRestoreDoesNotReportTheReplacementUsersPurchaseTwice() async throws {
+        let prompt = TestGate()
+        facade.restoreResult = [makeTransaction(id: "paid")]
+        facade.onRestore = { await prompt.wait() }
+        let previous = manager.joinedRestoreTask()
+        try await requireCheckpoint(prompt.entered)
+        config.userId = "QON_next"
+        manager.userDidChange()
+        facade.onRestore = nil
+        _ = try await manager.restore()
+        await prompt.open()
+        _ = try await previous.value
+
+        XCTAssertEqual(facade.facadeRestoreCallsCount, 2)
+        XCTAssertEqual(service.sentTransactions.map(\.userId), ["QON_next"])
+    }
+
+    func testStoreRestoreWithoutAReplacementStillReportsUnderThePostPromptIdentity() async throws {
+        facade.restoreResult = [makeTransaction(id: "paid")]
+        facade.onRestore = { [weak self] in
+            self?.config.userId = "QON_next"
+            self?.manager.userDidChange()
+        }
+
+        _ = try await manager.restore()
+
+        XCTAssertEqual(service.sentTransactions.map(\.userId), ["QON_next"])
     }
 
     func testRestoreAfterSwitchDoesNotJoinTheOldReportOrLoseItsNewSlot() async throws {
@@ -998,6 +1029,74 @@ final class PurchasesManagerTests: XCTestCase {
                         apiType: "request")
     }
 
+    func testLateTerminalRefusalBlocksOfflineAccessForTheOriginalBuyer() async throws {
+        manager = makeManager(launchMode: .subscriptionManagement)
+        let transaction = makeTransaction(id: "paid")
+        facade.purchaseResult = transaction
+        service.error = unacceptablePurchaseError()
+        service.onSend = { [weak self] in
+            guard let self else { return }
+            self.config.userId = "QON_next"
+            self.manager.userDidChange()
+            try? self.localStorage.set(["other"], forKey: "qonversion.keys.rejectedTransactions")
+        }
+
+        do {
+            _ = try await manager.purchase(makeProduct())
+            XCTFail("the buyer must receive the refusal")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .purchaseReportingFailed)
+            XCTAssertEqual(error.apiCode, "purchase_fraud")
+        }
+        XCTAssertEqual(service.sentTransactions.map(\.userId), [uid])
+        XCTAssertEqual(facade.finishedTransactions.map(\.id), ["paid"])
+        let current = try localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self)
+        XCTAssertEqual(current, ["other"], "do not blacklist the buyer's transaction for the next user")
+
+        config.userId = uid
+        manager.userDidChange()
+        let journal = TransactionAccess(localStorage: localStorage).snapshot()
+        XCTAssertTrue(journal.denials.contains("paid"))
+        XCTAssertFalse(journal.allows(transaction, userId: uid))
+    }
+
+    func testLateTerminalRefusalCannotUndoANewerOwnershipTransfer() async {
+        let access = TransactionAccess(localStorage: localStorage)
+        let transaction = makeTransaction(id: "paid")
+        facade.purchaseResult = transaction
+        service.error = unacceptablePurchaseError()
+        service.onSend = { [weak self] in
+            self?.config.userId = "QON_next"
+            self?.manager.userDidChange()
+            access.confirm("paid", ownerId: "QON_next")
+        }
+
+        _ = try? await manager.purchase(makeProduct())
+
+        XCTAssertEqual(access.owner(of: "paid"), "QON_next")
+        XCTAssertTrue(access.snapshot().allows(transaction, userId: "QON_next"))
+    }
+
+    func testLateTerminalRefusalDoesNotFinishWhenTheVerdictCannotBeSaved() async throws {
+        manager = makeManager(launchMode: .subscriptionManagement)
+        facade.purchaseResult = makeTransaction(id: "paid")
+        service.error = unacceptablePurchaseError()
+        service.onSend = { [weak self] in
+            self?.config.userId = "QON_next"
+            self?.manager.userDidChange()
+            self?.localStorage.setError = MockError.stubbed
+        }
+
+        do {
+            _ = try await manager.purchase(makeProduct())
+            XCTFail("the original refusal must remain visible")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .purchaseReportingFailed)
+            XCTAssertEqual(error.apiCode, "purchase_fraud")
+        }
+        XCTAssertTrue(facade.finishedTransactions.isEmpty)
+    }
+
     func testAPurchaseTheGatewayRefusedOverTheBodyStaysReportable() async {
         // 400 invalid_data says the SDK sent a field the gateway would not
         // take, not that the purchase is bad. Finishing it would destroy the
@@ -1039,13 +1138,21 @@ final class PurchasesManagerTests: XCTestCase {
     }
 
     func testTheSweepReReportsATransactionRestoreLostOverTheBody() async throws {
-        // Restore refuses to fail over one transaction, but a 400 over the
-        // body is not a verdict on it: banning it here would make the sweep
-        // finish it unreported on the next delivery.
+        // A malformed report fails restore without banning the transaction.
+        // A corrected client must still be able to deliver it later.
         manager = makeManager(launchMode: .subscriptionManagement)
         facade.restoreResult = [makeTransaction(id: "t1")]
         service.error = malformedBodyError()
-        _ = try await manager.restore()
+        entitlementsManager.entitlementsResult = ["unrelated": entitlement(id: "unrelated")]
+        do {
+            _ = try await manager.restore()
+            XCTFail("unrelated entitlements must not hide an unsent restore report")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .restoreFailed)
+            XCTAssertEqual(error.apiCode, "invalid_data")
+        }
+        XCTAssertTrue(facade.finishedTransactions.isEmpty)
+        XCTAssertTrue(entitlementsManager.calls.isEmpty)
 
         let rejected: [String]? = try? localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self)
         XCTAssertNil(rejected, "a body the SDK got wrong must not ban the purchase forever")
@@ -1123,15 +1230,27 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(service.sentTransactions.count, 2, "an offline failure must stay retriable, unlike a terminal rejection")
     }
 
+    func testRestoreDoesNotTreatAnUnclassified422AsAPermanentRefusal() async throws {
+        facade.restoreResult = [makeTransaction(id: "unclassified")]
+        service.error = rejectedError(statusCode: 422)
+
+        do {
+            _ = try await manager.restore()
+            XCTFail("a status without a purchase verdict cannot silently skip a report")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .restoreFailed)
+        }
+        XCTAssertFalse(TransactionAccess(localStorage: localStorage).snapshot().denials.contains("unclassified"))
+    }
+
     func testRestoreReportsTheRemainingTransactionsAfterARejectedOne() async throws {
-        // A product deleted from the dashboard makes the backend refuse one of
-        // the restored transactions for good. That verdict is about that one
-        // transaction — the others still have to reach the backend, and the
+        // A fraud verdict applies only to the refused transaction.
+        // The others still have to reach the backend, and the
         // host still has to get its entitlements instead of an exception.
         facade.restoreResult = [makeTransaction(id: "rejected-1", productId: "com.app.gone"),
                                 makeTransaction(id: "kept-1", productId: "com.app.pro")]
         entitlementsManager.entitlementsResult = ["premium": entitlement(id: "premium")]
-        service.error = rejectedError(statusCode: 422)
+        service.error = unacceptablePurchaseError()
         service.onSend = { [weak self] in
             guard let self, self.service.sentTransactions.count > 1 else { return }
             self.service.error = nil
@@ -1139,6 +1258,7 @@ final class PurchasesManagerTests: XCTestCase {
 
         let entitlements: [String: Qonversion.Entitlement] = try await manager.restore()
 
+        try await requireRecordedRejection("rejected-1")
         XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["rejected-1", "kept-1"],
                        "one refused transaction must not cancel the reports that follow it")
         XCTAssertEqual(entitlements.keys.sorted(), ["premium"])
@@ -1148,8 +1268,9 @@ final class PurchasesManagerTests: XCTestCase {
         // An explicit restore is the only recovery the host can offer, and the
         // refusal may have come from an outage the backend has since fixed.
         facade.restoreResult = [makeTransaction(id: "rejected-1")]
-        service.error = rejectedError(statusCode: 422)
+        service.error = unacceptablePurchaseError()
         _ = try await manager.restore()
+        try await requireRecordedRejection("rejected-1")
 
         service.error = nil
         facade.restoreResult = [makeTransaction(id: "rejected-1")]
@@ -1157,6 +1278,7 @@ final class PurchasesManagerTests: XCTestCase {
         _ = try await relaunched.restore()
 
         XCTAssertEqual(service.sentTransactions.count, 2, "a restore the host asked for must report a refused transaction again")
+        XCTAssertFalse(TransactionAccess(localStorage: localStorage).snapshot().denials.contains("rejected-1"))
     }
 
     func testTheSweepFinishesATransactionRestoreGotRefusedForGood() async throws {
@@ -2255,6 +2377,7 @@ final class PurchasesManagerTests: XCTestCase {
     // MARK: - handlePurchases (analytics ingestion)
 
     func testSwitchDuringHandoffKeepsTheRestOfTheBatchUnderItsOriginalUser() async {
+        service.reportedOwnerUserId = "QON_owner"
         service.onSend = { [weak self] in
             self?.config.userId = "QON_new"
             self?.manager.userDidChange()
@@ -2263,6 +2386,8 @@ final class PurchasesManagerTests: XCTestCase {
 
         XCTAssertFalse(confirmed)
         XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["first"])
+        XCTAssertEqual(TransactionAccess(localStorage: localStorage).owner(of: "first"), "QON_owner")
+        XCTAssertEqual(config.userId, "QON_new")
         XCTAssertEqual(service.pendingPurchases.map(\.transaction.id), ["second"])
         XCTAssertEqual(service.pendingPurchases.map(\.userId), [uid])
     }
@@ -2316,18 +2441,48 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertTrue(facade.finishedTransactions.isEmpty)
     }
 
-    func testConcurrentHandoffDoesNotConfirmAnUnacknowledgedPayment() async {
+    func testObservedPurchaseAcknowledgedAfterSwitchKeepsItsOwnerWithoutFinishingForTheNextAccount() async {
+        manager = makeManager(launchMode: .subscriptionManagement)
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "paid")]
+        service.reportedOwnerUserId = "QON_owner"
+        service.onSend = { [weak self] in
+            self?.config.userId = "QON_new"
+            self?.manager.userDidChange()
+        }
+
+        await manager.processUnfinishedTransactions()
+
+        XCTAssertEqual(TransactionAccess(localStorage: localStorage).owner(of: "paid"), "QON_owner")
+        XCTAssertEqual(config.userId, "QON_new")
+        XCTAssertTrue(facade.finishedTransactions.isEmpty)
+        XCTAssertTrue(manager.deferredPurchasesMulticast.clearBacklog().isEmpty)
+    }
+
+    func testConcurrentHandoffDoesNotConfirmAnUnacknowledgedPayment() async throws {
         let payment = makeTransaction(id: "handoff")
-        let blocked = PurchasesAsyncGate()
+        let blocked = TestGate()
         service.onSend = { await blocked.wait() }
         service.error = malformedBodyError()
         let first = Task { await self.manager.handle(transactions: [payment]) }
-        await waitUntil { self.service.sentTransactions.count == 1 }
-        let second = await manager.handle(transactions: [payment])
+        do {
+            try await requireCheckpoint(blocked.entered)
+        } catch {
+            await blocked.open()
+            throw error
+        }
+        let returned = XCTestExpectation(description: "duplicate handoff returned while the first report was in flight")
+        let second = Task {
+            defer { returned.fulfill() }
+            return await self.manager.handle(transactions: [payment])
+        }
+        let result = await XCTWaiter.fulfillment(of: [returned], timeout: 3)
         await blocked.open()
         let initial = await first.value
+        let duplicate = await second.value
+        XCTAssertEqual(result, .completed)
+        XCTAssertEqual(service.sentTransactions.count, 1)
         XCTAssertFalse(initial)
-        XCTAssertFalse(second, "A competing call returned success before an HTTP acknowledgement; pending report then failed.")
+        XCTAssertFalse(duplicate, "A competing call returned success before an HTTP acknowledgement; pending report then failed.")
     }
 
     func testDelayedRefusalDoesNotBanTheNewUsersSweep() async {
@@ -2420,7 +2575,10 @@ final class PurchasesManagerTests: XCTestCase {
     func testRestoreKeepsOwnerGrantsWhenTheOwnerFetchIsCancelledAfterCommit() async throws {
         facade.restoreResult = [makeTransaction(id: "owned")]
         service.reportedOwnerUserId = "QON_owner"
-        userManager.switchAfterCommitError = CancellationError()
+        userManager.switchAfterCommitError = OwnerSwitchCommittedError(
+            session: userManager.identitySnapshot.followingOwner("QON_owner"),
+            underlying: CancellationError()
+        )
         entitlementsManager.entitlementsSource = .localCalculation
         entitlementsManager.storeEntitlementsResult = ["owned": entitlement(id: "owned")]
 
@@ -2450,6 +2608,72 @@ final class PurchasesManagerTests: XCTestCase {
         _ = try await manager.restore()
 
         XCTAssertTrue(userManager.switchedToUserIds.isEmpty)
+    }
+
+    func testRestoreCannotClaimTheNextUsersGateAfterItsIdentityCheck() async throws {
+        let gate = TransactionReportsGate()
+        manager = makeManager(reportsGate: gate)
+        let transaction = makeTransaction(id: "paid")
+        facade.restoreResult = [transaction]
+        // Initial identity, then the pre-report check.
+        switchAfterIdentityRead(2)
+
+        _ = try await manager.restore()
+
+        await verifyNewUserReports(transaction, gate: gate)
+    }
+
+    func testHistoricalSyncCannotClaimTheNextUsersGateAfterItsIdentityCheck() async {
+        let gate = TransactionReportsGate()
+        manager = makeManager(reportsGate: gate)
+        let transaction = makeTransaction(id: "paid")
+        facade.historicalDataResult = [transaction]
+        // Initial identity, post-history check, then the pre-report check.
+        switchAfterIdentityRead(3)
+
+        let synced = await manager.syncHistoricalData()
+
+        XCTAssertFalse(synced)
+        await verifyNewUserReports(transaction, gate: gate)
+    }
+
+    private func switchAfterIdentityRead(_ target: Int) {
+        // Return the snapshot that was valid when the read began. Account
+        // teardown finishes before the suspended caller resumes with it.
+        var reads = 0
+        userManager.identityUserId = { [weak self] in
+            guard let self else { return "" }
+            let previous = self.config.userId
+            reads += 1
+            if reads == target {
+                self.config.userId = "QON_next"
+                self.manager.userDidChange()
+            }
+            return previous
+        }
+    }
+
+    private func verifyNewUserReports(_ transaction: Qonversion.Transaction, gate: TransactionReportsGate) async {
+        XCTAssertEqual(config.userId, "QON_next")
+        XCTAssertFalse(gate.wasReported("paid"))
+        XCTAssertTrue(service.sentTransactions.isEmpty)
+        facade.unfinishedTransactionsResult = [transaction]
+        await manager.processUnfinishedTransactions()
+        XCTAssertEqual(service.sentTransactions.map(\.userId), ["QON_next"])
+        XCTAssertEqual(service.sentTriggers, [.initialization])
+    }
+
+    func testRestoreReleasesItsClaimIfTheIdentityChangedBeforeGateTeardown() async throws {
+        let gate = TransactionReportsGate()
+        manager = makeManager(reportsGate: gate)
+        facade.restoreResult = [makeTransaction(id: "paid")]
+        service.onSend = { [weak config] in config?.userId = "QON_next" }
+
+        _ = try await manager.restore()
+
+        XCTAssertEqual(service.sentTransactions.map(\.userId), [uid])
+        XCTAssertFalse(gate.wasReported("paid"))
+        XCTAssertNotNil(gate.tryTake("paid"), "the old holder must release its claim")
     }
 
     func testRestoreDoesNotSwitchWhenTheHostMovedTheUserWhileReportsWereInFlight() async throws {
@@ -2792,6 +3016,44 @@ final class PurchasesManagerTests: XCTestCase {
         let newResult = await manager.syncHistoricalData()
         XCTAssertTrue(newResult)
         XCTAssertEqual(service.sentTransactions.map(\.userId), ["new"])
+    }
+
+    func testIndependentIdentifySelectingTheSameOwnerDoesNotCompleteHistoricalSync() async {
+        facade.historicalDataResult = [makeTransaction(id: "paid")]
+        service.reportedOwnerUserId = "QON_owner"
+        let initial = userManager.identitySnapshot
+        // Model the competing identify selecting the same UID and revision
+        // while the requested owner switch itself is cancelled.
+        userManager.switchAfterCommitError = CancellationError()
+
+        let result = await manager.syncHistoricalData()
+
+        XCTAssertEqual(userManager.identitySnapshot, initial.followingOwner("QON_owner"))
+        XCTAssertFalse(result)
+        XCTAssertFalse(localStorage.bool(forKey: "qonversion.keys.historicalDataSynced"))
+    }
+
+    func testHistoricalSyncIsJoinableDuringItsOwnOwnerSwitch() async throws {
+        facade.historicalDataResult = [makeTransaction(id: "paid")]
+        service.reportedOwnerUserId = "QON_owner"
+        var second: Task<Bool, Never>?
+        userManager.onSwitchToUser = { [weak self] owner in
+            guard let self else { return }
+            self.config.userId = owner
+            let current = self.manager.historicalSyncOperation()
+            self.manager.userDidChange()
+            let joining = self.manager.historicalSyncOperation()
+            XCTAssertEqual(joining.task, current.task)
+            second = joining.task
+        }
+
+        let firstResult = await manager.syncHistoricalData()
+        let joining = try XCTUnwrap(second)
+        let joinedResult = await joining.value
+        XCTAssertTrue(firstResult)
+        XCTAssertTrue(joinedResult)
+        XCTAssertEqual(facade.historicalDataCallsCount, 1)
+        XCTAssertEqual(service.sentTransactions.map(\.userId), [uid])
     }
 
     func testConcurrentHistoricalSyncCallsShareOneStoreHistoryRead() async throws {
