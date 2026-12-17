@@ -15,6 +15,7 @@ upgrade. See [Offline purchase queue](#offline-purchase-queue-of-the-objective-c
 ## Requirements
 
 - iOS 15.0+ / macOS 12.0+ / tvOS 15.0+ / watchOS 8.0+ / visionOS 1.0+ (previously iOS 9)
+- The public API is Swift. Objective-C apps can call it through an app-owned Swift adapter, or stay on 6.x.
 - Swift Package Manager only — CocoaPods and Carthage are not supported anymore
 - Purchases run natively on StoreKit 2; StoreKit 1 is not used
 - App Store promoted purchases surface via `promoPurchaseIntents` on iOS 16.4+ and macOS 14.4+ (a known gap on iOS 15.0–16.3). StoreKit declares `PurchaseIntent` unavailable on watchOS, tvOS and visionOS, so there the stream exists but finishes immediately — a `for await` over it is safe and returns at once
@@ -30,18 +31,18 @@ Every completion-handler API became `async`. Errors are thrown instead of passed
 | `identify(userID)` / `identify(userID, completion)` | `try await identify(userID)` |
 | `logout()` | `await logout()` — await it before the next `identify` |
 | `userInfo(completion)` | `try await userInfo()` |
-| `products(completion)` | `try await products()` |
+| `products(completion)` | `try await products()` returns an array. Match `product.qonversionId` to look up a dashboard product. |
 | `purchaseWithResult(product, options, completion)` | `try await purchase(product, options: options)` |
 | `restore(completion)` | `try await restore()` |
 | `checkEntitlements(completion)` | `try await checkEntitlements()` |
-| `checkTrialIntroEligibility(productIds, completion)` | `try await checkTrialIntroEligibility(productIds)` |
+| `checkTrialIntroEligibility(productIds, completion)` | `try await checkTrialIntroEligibility(productIds)` returns a status per product ID, without the 6.x eligibility wrapper. |
 | `getPromotionalOfferForProduct(product, discount, completion)` | `try await getPromotionalOffer(for: product, discountId: discountId)` |
 | `syncHistoricalData()` | `syncHistoricalData()` — unchanged, still once per install |
 | `setDeferredPurchasesListener(listener)` | `for await purchase in Qonversion.shared.deferredPurchases { ... }` |
 | `setEntitlementsUpdateListener(listener)` *(deprecated)* | `entitlementsUpdates` — the entitlements-only projection of the same stream |
 | `setPromoPurchasesDelegate(delegate)` | `for await intent in Qonversion.shared.promoPurchaseIntents { try await intent.purchase() }` |
 | `handlePurchases([QONStoreKit2PurchaseModel], completion)` | `await handlePurchases([VerificationResult<Transaction>]) -> Bool` — pass StoreKit 2 results directly; the returned flag replaces the completion |
-| `setUserProperty:value:` / `setCustomUserProperty:value:` | `setUserProperty(key:value:)` / `setCustomUserProperty(key:value:)` — same key-first order as Objective-C, plus the new `.tenjinAnalyticsInstallationId` key |
+| `setUserProperty:value:` / `setCustomUserProperty:value:` | `setUserProperty(key:value:)` / `setCustomUserProperty(key:value:)` — the key-first order and `.tenjinAnalyticsInstallationId` are preserved |
 | `userProperties(completion)` | `try await userProperties()` |
 | `forceSendProperties(completion)` | `await forceSendProperties()` |
 | `collectAppleSearchAdsAttribution()` / `collectAdvertisingId()` | unchanged |
@@ -52,17 +53,30 @@ Every completion-handler API became `async`. Errors are thrown instead of passed
 | `isFallbackFileAccessible()` | unchanged |
 | `QONEnvironment` on the configuration | Removed — see [The environment flag is gone](#the-environment-flag-is-gone). |
 
-### `identify` accepts a restricted character set
+### User, product and storage names
 
-The external id must match `^[a-zA-Z0-9._-]+$` — the backend validates it as a
-path id. Anything outside that set (an `@` in an email, for example) is
-percent-encoded by the SDK and then rejected by the backend, so map such ids to
-a stable opaque value (a hash or your own internal id) before calling
-`identify`.
+- Read `user.id` for the former `user.qonversionId`, and `product.storeId` for `product.storeID`.
+- Use `product.displayPrice` for localized display and `product.subscription?.subscriptionPeriod` for the billing interval. A free trial is an introductory offer whose `paymentMode` is `.freeTrial`. Its `period` and `periodCount` describe the duration. StoreKit metadata can be absent while the store is unavailable.
+- If you set a custom suite in 6.x, pass the same `UserDefaults(suiteName:)` to `Configuration(userDefaults:)` on upgrade.
+
+### External identities
+
+Keep the existing external ID on upgrade. The SDK percent-encodes it when building the request path. The v4 SDK contract accepts email addresses, including `+`. It requires an ID of 1–255 UTF-8 bytes and excludes slash and the standalone path segments `.` and `..`. The stage contract suite includes an email identify round trip.
+
+### Apps that make their own purchases in Analytics mode
+
+Before adopting 7.0, move the host purchase path from `SKPaymentQueue` to StoreKit 2.
+Pass the verified StoreKit 2 result to `handlePurchases(_:)`, then finish it in the
+host after the call confirms delivery. Apps that still make and finish SK1 payments
+can keep the 6.x SDK for automatic tracking.
+
+In an app-hosted test on iOS 27.2, a same-launch SK1 purchase produced no automatic
+SDK report. Once the host finished a consumable, neither the unfinished sweep nor a
+history sync recovered it with the default StoreKit history configuration.
 
 ### Listeners became streams
 
-Delegate/listener protocols are gone. Both streams follow the style of StoreKit's `Transaction.updates`: every access returns an independent stream, subscribe from as many places as you need, and promo purchase intents arriving before your first subscription are buffered.
+Delegate/listener protocols are gone. Both streams follow the style of StoreKit's `Transaction.updates`: every access returns an independent stream, subscribe from as many places as you need, and promo purchase intents arriving before your first subscription are buffered. To accept an App Store promoted purchase, subscribe to `promoPurchaseIntents` and call `purchase()` on the intent. In 6.x the SDK accepted the store payment by default when the app had no delegate.
 
 ```swift
 // before: conforming to QONDeferredPurchasesListener
@@ -107,7 +121,10 @@ surface), so handling more specific than `type` stays possible.
 `type` is derived from the HTTP status and then refined by the backend code.
 The refinement never overrides the two classifications the SDK acts on itself:
 401/402/403 stay `.critical` (they latch the revoked-key stop) and 5xx stays
-`.internal` (it drives the offline entitlements fallback).
+`.internal` (it drives the offline entitlements fallback). In code migrating
+from `QONErrors.isAuthorizationError`, inspect `QonversionError.type` for
+`.critical`, including the underlying `QonversionError` when an operation
+wraps the network failure.
 
 These are the backend codes that map to a type of their own; anything else
 keeps the status-derived type and reaches you as `apiCode`:
@@ -157,7 +174,7 @@ be classified.
 `RemoteConfig.source` is now `Source?`. The backend reports no source for an
 unassigned config, and treating that as a malformed payload used to fail the
 whole decode — one sourceless config took the entire list down with it. Unwrap
-it (`config.source?.contextKey`) where you read it.
+it (`config.source?.contextKey`) where you read it. For an assigned source, the default context now has a nil `contextKey`; update comparisons that previously checked for an empty string.
 
 ### visionOS purchases
 
@@ -246,9 +263,10 @@ billing history records behind the entitlement (`QONTransaction` in the
 Objective-C SDK). The StoreKit wrapper returned by purchases keeps its own
 name, `Qonversion.Transaction`.
 
-Every one of these fields is optional on the wire: an older backend that does
-not send them yet yields the defaults (`grantType == .purchase`,
-`renewsCount == 0`, nil dates, an empty `transactions` list).
+The eight additional fields depend on the backend response. If the gateway
+omits them, the SDK exposes `.purchase`, zero, nil dates or codes, and an empty
+transaction list. A fresh server response replaces cached history. In particular,
+an empty list alone cannot establish that the customer never transacted.
 
 ### `renewState` and non-renewable products
 
