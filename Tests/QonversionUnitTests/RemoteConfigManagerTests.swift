@@ -156,21 +156,23 @@ final class RemoteConfigManagerTests: XCTestCase {
     }
 
     func testInFlightPreAttachResponseCannotRepopulateTheInvalidatedCache() async throws {
+        remoteConfigService.remoteConfigResponses = [
+            .success(makeRemoteConfig(contextKey: "main", identifier: "pre-attach")),
+            .success(makeRemoteConfig(contextKey: "main", identifier: "post-attach")),
+        ]
         let gate = ManagerAsyncGate()
-        remoteConfigService.onLoadRemoteConfig = { await gate.wait() }
-        remoteConfigService.remoteConfigResult = makeRemoteConfig(contextKey: "main", identifier: "pre-attach")
+        holdLoadCall(1, on: gate)
 
         async let staleLoad = manager.loadRemoteConfig(contextKey: "main")
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        await waitForLoadCalls(1)
         try await manager.attachUserToRemoteConfig(id: "rc-1")
         await gate.open()
         _ = try await staleLoad
 
-        remoteConfigService.onLoadRemoteConfig = nil
-        remoteConfigService.remoteConfigResult = makeRemoteConfig(contextKey: "main", identifier: "post-attach")
         let config = try await manager.loadRemoteConfig(contextKey: "main")
 
         XCTAssertEqual(config.source?.identifier, "post-attach", "the pre-attach response must not survive the invalidation")
+        XCTAssertEqual(remoteConfigService.loadRemoteConfigContextKeys.count, 2, "only the re-issued evaluation is cached")
     }
 
     func testLoadWaitsForUserStability() async throws {
@@ -690,30 +692,29 @@ final class RemoteConfigManagerTests: XCTestCase {
                        "an attach landing mid-identify would bind the pre-identify user")
     }
 
-    func testACallerArrivingAfterAttachDoesNotJoinThePreAttachRequest() async throws {
-        remoteConfigService.remoteConfigResult = makeRemoteConfig(contextKey: "main", identifier: "pre-attach")
+    func testACallerArrivingAfterAttachIsAnsweredByTheReissueNotThePreAttachRequest() async throws {
+        remoteConfigService.remoteConfigResponses = [
+            .success(makeRemoteConfig(contextKey: "main", identifier: "pre-attach")),
+            .success(makeRemoteConfig(contextKey: "main", identifier: "post-attach")),
+        ]
         let gate = ManagerAsyncGate()
-        remoteConfigService.onLoadRemoteConfig = { await gate.wait() }
+        holdLoadCall(1, on: gate)
 
         async let staleLoad: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        await waitForLoadCalls(1)
         try await manager.attachUserToRemoteConfig(id: "rc-1")
 
         // The host redraws right after the successful attach, while the
-        // pre-attach request is still in flight — the only moment it can be
-        // joined.
-        remoteConfigService.onLoadRemoteConfig = nil
-        remoteConfigService.remoteConfigResult = makeRemoteConfig(contextKey: "main", identifier: "post-attach")
+        // pre-attach request is still in flight.
         async let freshLoad: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
         try? await Task.sleep(nanoseconds: 50_000_000)
         await gate.open()
 
-        let fresh: Qonversion.RemoteConfig = try await freshLoad
-        _ = try? await staleLoad
+        let results: [Qonversion.RemoteConfig] = try await [staleLoad, freshLoad]
 
-        XCTAssertEqual(fresh.source?.identifier, "post-attach",
+        XCTAssertEqual(results.map { $0.source?.identifier }, ["post-attach", "post-attach"],
                        "the post-attach caller must not be answered by the pre-attach request")
-        XCTAssertEqual(remoteConfigService.loadRemoteConfigContextKeys.count, 2)
+        XCTAssertEqual(remoteConfigService.loadRemoteConfigContextKeys.count, 2, "the joiner shares the single re-issue")
     }
 
     // MARK: - invalidateRemoteConfigsCache (6.x parity, DEV-1236 / DEV-2301)
@@ -1024,23 +1025,254 @@ final class RemoteConfigManagerTests: XCTestCase {
         XCTAssertEqual(config.source?.identifier, "network", "no invalidation is needed to recover from the fallback")
     }
 
-    func testAttachMidFlightKeepsItsOwnSemanticsAndDoesNotReissue() async throws {
-        // The Swift SDK's attach/detach contract predates the public
-        // invalidation: the starter keeps its answer, new callers start fresh.
+    // MARK: - attach / detach invalidation (6.18 parity)
+
+    func testEveryAttachAndDetachMidFlightReissuesTheLoadOnce() async throws {
+        let operations: [(String, () async throws -> Void)] = [
+            ("attachUserToRemoteConfig", { try await self.manager.attachUserToRemoteConfig(id: "rc") }),
+            ("detachUserFromRemoteConfig", { try await self.manager.detachUserFromRemoteConfig(id: "rc") }),
+            ("attachUserToExperiment", { try await self.manager.attachUserToExperiment(id: "exp", groupId: "group") }),
+            ("detachUserFromExperiment", { try await self.manager.detachUserFromExperiment(id: "exp") }),
+        ]
+
+        for (index, (name, operation)) in operations.enumerated() {
+            let key = "key-\(index)"
+            let callsBefore: Int = remoteConfigService.loadRemoteConfigContextKeys.count
+            remoteConfigService.remoteConfigResponses = [
+                .success(makeRemoteConfig(contextKey: key, identifier: "pre-change")),
+                .success(makeRemoteConfig(contextKey: key, identifier: "post-change")),
+            ]
+            let gate = ManagerAsyncGate()
+            remoteConfigService.onLoadRemoteConfig = { [weak service = remoteConfigService] in
+                if service?.loadRemoteConfigContextKeys.count == callsBefore + 1 { await gate.wait() }
+            }
+
+            async let load: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: key)
+            await waitForLoadCalls(callsBefore + 1)
+            try await operation()
+            await gate.open()
+
+            let config: Qonversion.RemoteConfig = try await load
+            XCTAssertEqual(config.source?.identifier, "post-change", "\(name): the in-flight load re-issues after the change")
+            XCTAssertEqual(remoteConfigService.loadRemoteConfigContextKeys.count, callsBefore + 2, "\(name): exactly one re-issue")
+        }
+    }
+
+    func testAFailedAttachLeavesTheCacheAlone() async throws {
+        remoteConfigService.remoteConfigResult = makeRemoteConfig(contextKey: "main", identifier: "cached")
+        _ = try await manager.loadRemoteConfig(contextKey: "main")
+        remoteConfigService.error = MockError.stubbed
+
+        _ = try? await manager.attachUserToRemoteConfig(id: "rc-1")
+
+        remoteConfigService.error = nil
+        let config: Qonversion.RemoteConfig = try await manager.loadRemoteConfig(contextKey: "main")
+        XCTAssertEqual(config.source?.identifier, "cached", "the assignment did not change, so neither did the evaluation")
+        XCTAssertEqual(remoteConfigService.loadRemoteConfigContextKeys.count, 1)
+    }
+
+    func testAnAttachMidFlightDeliversTheInFlightListUncached() async throws {
+        remoteConfigService.remoteConfigListResult = Qonversion.RemoteConfigList(remoteConfigs: [
+            makeRemoteConfig(contextKey: "main", identifier: "pre-attach-list"),
+        ])
+        let gate = ManagerAsyncGate()
+        remoteConfigService.onLoadRemoteConfigList = { await gate.wait() }
+
+        async let list: Qonversion.RemoteConfigList = manager.loadRemoteConfigList(contextKeys: ["main"], includeEmptyContextKey: false)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        try await manager.attachUserToRemoteConfig(id: "rc-1")
+        await gate.open()
+
+        let delivered: Qonversion.RemoteConfigList = try await list
+        XCTAssertEqual(delivered.remoteConfigs.map { $0.source?.identifier }, ["pre-attach-list"],
+                       "an attach is not a user switch: the in-flight list is delivered")
+
+        remoteConfigService.remoteConfigResult = makeRemoteConfig(contextKey: "main", identifier: "post-attach")
+        let config: Qonversion.RemoteConfig = try await manager.loadRemoteConfig(contextKey: "main")
+        XCTAssertEqual(config.source?.identifier, "post-attach", "the pre-attach list must not have repopulated the cache")
+    }
+
+    // MARK: - user isolation of deregistered and failing loads
+
+    /// Drives one load through an invalidation (re-issue starts) and a second
+    /// invalidation that deregisters the re-issue while its request is on the
+    /// wire, then switches the user. `reissue` answers the re-issued request.
+    private func loadDeregisteredByTwoInvalidationsThenSwitchUser(reissue: Result<Qonversion.RemoteConfig, Error>, reissueWasCancelled: CancellationProbe) async -> Result<Qonversion.RemoteConfig, Error> {
         remoteConfigService.remoteConfigResponses = [
-            .success(makeRemoteConfig(contextKey: "main", identifier: "pre-attach")),
+            .success(makeRemoteConfig(contextKey: "main", identifier: "superseded")),
+            reissue,
+        ]
+        let firstGate = ManagerAsyncGate()
+        let secondGate = ManagerAsyncGate()
+        remoteConfigService.onLoadRemoteConfig = { [weak service = remoteConfigService] in
+            switch service?.loadRemoteConfigContextKeys.count {
+            case 1:
+                await firstGate.wait()
+            case 2:
+                await secondGate.wait()
+                await reissueWasCancelled.record(Task.isCancelled)
+            default:
+                break
+            }
+        }
+
+        let load = Task { try await self.manager.loadRemoteConfig(contextKey: "main") }
+        await waitForLoadCalls(1)
+        manager.invalidateRemoteConfigsCache()
+        await firstGate.open()
+        await waitForLoadCalls(2)
+        manager.invalidateRemoteConfigsCache()
+        manager.userDidChange()
+        await secondGate.open()
+
+        return await load.result
+    }
+
+    private func assertAbandoned(_ result: Result<Qonversion.RemoteConfig, Error>, _ message: String, file: StaticString = #filePath, line: UInt = #line) {
+        switch result {
+        case .success(let config):
+            XCTFail("\(message), got \(String(describing: config.source?.identifier))", file: file, line: line)
+        case .failure(let error as QonversionError):
+            XCTAssertEqual(error.type, .cancelled, message, file: file, line: line)
+        case .failure(let error):
+            XCTFail("A raw \(type(of: error)) must never reach the host", file: file, line: line)
+        }
+    }
+
+    func testAUserSwitchCancelsAReissueThatTwoInvalidationsDeregistered() async throws {
+        let probe = CancellationProbe()
+
+        let result = await loadDeregisteredByTwoInvalidationsThenSwitchUser(
+            reissue: .success(makeRemoteConfig(contextKey: "main", identifier: "reissued-for-previous-user")),
+            reissueWasCancelled: probe
+        )
+
+        assertAbandoned(result, "a deregistered load must still not deliver the previous user's evaluation")
+        let wasCancelled: Bool? = await probe.value
+        XCTAssertEqual(wasCancelled, true, "the user switch must cancel the deregistered load too")
+        XCTAssertEqual(remoteConfigService.loadRemoteConfigContextKeys.count, 2)
+    }
+
+    func testAFailedDeregisteredReissueAfterAUserSwitchServesNeitherBaselineNorFallback() async throws {
+        stubFallbackConfigs()
+
+        let result = await loadDeregisteredByTwoInvalidationsThenSwitchUser(
+            reissue: .failure(retriableError()),
+            reissueWasCancelled: CancellationProbe()
+        )
+
+        assertAbandoned(result, "neither the previous user's baseline nor the bundled fallback may answer")
+    }
+
+    func testALoadFailingAfterAUserSwitchIsNotAnsweredFromTheBundledFallback() async throws {
+        // The mock ignores cancellation, like a request that fails on its own
+        // before URLSession sees the cancel.
+        stubFallbackConfigs()
+        remoteConfigService.remoteConfigResponses = [.failure(retriableError())]
+        let gate = ManagerAsyncGate()
+        holdLoadCall(1, on: gate)
+
+        let load = Task { try await self.manager.loadRemoteConfig(contextKey: "main") }
+        await waitForLoadCalls(1)
+        manager.userDidChange()
+        await gate.open()
+
+        assertAbandoned(await load.result, "a failure that outlived its user must not be answered by the fallback")
+    }
+
+    func testAListFailingAfterAUserSwitchIsNotAnsweredFromTheBundledFallback() async throws {
+        stubFallbackConfigs()
+        remoteConfigService.error = retriableError()
+        let gate = ManagerAsyncGate()
+        remoteConfigService.onLoadRemoteConfigList = { await gate.wait() }
+
+        let allList = Task { try await self.manager.loadRemoteConfigList() }
+        let keyedList = Task { try await self.manager.loadRemoteConfigList(contextKeys: ["main"], includeEmptyContextKey: false) }
+        let deadline = Date().addingTimeInterval(3.0)
+        while remoteConfigService.loadListCallsCount + remoteConfigService.loadListContextKeysArgs.count < 2 && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        manager.userDidChange()
+        await gate.open()
+
+        for result in [await allList.result, await keyedList.result] {
+            switch result {
+            case .success:
+                XCTFail("a list failure that outlived its user must not be answered by the fallback")
+            case .failure(let error as QonversionError):
+                XCTAssertEqual(error.type, .cancelled)
+            case .failure(let error):
+                XCTFail("A raw \(type(of: error)) must never reach the host")
+            }
+        }
+    }
+
+    // MARK: - local rate limiter and the bundled fallback (6.18 parity)
+
+    private func localRateLimitError() -> QonversionError {
+        // Exactly what RateLimiter throws: no status code, no API code.
+        QonversionError(type: .rateLimitExceeded, message: "Rate limit exceeded for the current request", error: nil, additionalInfo: nil)
+    }
+
+    private func serverRateLimitError() -> QonversionError {
+        QonversionError(type: .rateLimitExceeded, message: "slow down", error: nil,
+                        additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 429],
+                        apiCode: "too_many_requests", apiType: "request")
+    }
+
+    func testALocallyRateLimitedLoadFallsBackToTheBundledConfig() async throws {
+        stubFallbackConfigs()
+        remoteConfigService.error = localRateLimitError()
+
+        let config: Qonversion.RemoteConfig = try await manager.loadRemoteConfig(contextKey: "main")
+        let list: Qonversion.RemoteConfigList = try await manager.loadRemoteConfigList()
+        let keyedList: Qonversion.RemoteConfigList = try await manager.loadRemoteConfigList(contextKeys: ["main"], includeEmptyContextKey: false)
+
+        XCTAssertEqual(config.source?.identifier, "fallback-main")
+        XCTAssertEqual(list.remoteConfigs.map { $0.source?.identifier }, ["fallback-main", "fallback-empty"])
+        XCTAssertEqual(keyedList.remoteConfigs.map { $0.source?.identifier }, ["fallback-main"])
+    }
+
+    func testAWrappedLocalRateLimitStillFallsBack() async throws {
+        stubFallbackConfigs()
+        remoteConfigService.error = QonversionError(type: .loadingRemoteConfigFailed, message: nil, error: localRateLimitError())
+
+        let config: Qonversion.RemoteConfig = try await manager.loadRemoteConfig(contextKey: "main")
+
+        XCTAssertEqual(config.source?.identifier, "fallback-main")
+    }
+
+    func testAServerRateLimitIsNotAnsweredFromTheBundledFallback() async {
+        stubFallbackConfigs()
+        remoteConfigService.error = serverRateLimitError()
+
+        do {
+            _ = try await manager.loadRemoteConfig(contextKey: "main")
+            XCTFail("Expected the server 429 to surface")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .rateLimitExceeded)
+            XCTAssertEqual(error.apiCode, "too_many_requests")
+        } catch {
+            XCTFail("Expected QonversionError, got \(error)")
+        }
+    }
+
+    func testALocallyRateLimitedReissuePrefersTheSupersededEvaluationOverTheFallback() async throws {
+        stubFallbackConfigs()
+        remoteConfigService.remoteConfigResponses = [
+            .success(makeRemoteConfig(contextKey: "main", identifier: "superseded")),
+            .failure(localRateLimitError()),
         ]
         let gate = ManagerAsyncGate()
         holdLoadCall(1, on: gate)
 
         async let load: Qonversion.RemoteConfig = manager.loadRemoteConfig(contextKey: "main")
         await waitForLoadCalls(1)
-        try await manager.attachUserToRemoteConfig(id: "rc-1")
+        manager.invalidateRemoteConfigsCache()
         await gate.open()
 
         let config: Qonversion.RemoteConfig = try await load
-        XCTAssertEqual(config.source?.identifier, "pre-attach")
-        XCTAssertEqual(remoteConfigService.loadRemoteConfigContextKeys.count, 1)
+        XCTAssertEqual(config.source?.identifier, "superseded")
     }
 
     // MARK: - same-uid identity change
@@ -1163,4 +1395,10 @@ private final class ManagerAsyncGate: @unchecked Sendable {
 private actor OrderRecorder {
     var events: [String] = []
     func record(_ event: String) { events.append(event) }
+}
+
+/// Records whether the task running a service hook was cancelled.
+private actor CancellationProbe {
+    var value: Bool?
+    func record(_ isCancelled: Bool) { value = isCancelled }
 }
