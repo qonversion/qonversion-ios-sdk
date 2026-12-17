@@ -318,8 +318,10 @@ public final class Qonversion: @unchecked Sendable {
     /// that only refresh their access state. It also carries the changes no
     /// purchase describes — a refund or a family-sharing revocation — so it is
     /// the one stream to follow to keep access in sync. Each value is the
-    /// complete access state and stays readable by later subscribers on the
-    /// same account. Queued snapshots from previous accounts are skipped.
+    /// complete access state. A new subscription on the same account receives
+    /// the latest snapshot if it is less than five minutes old. Use
+    /// ``checkEntitlements()`` to request the current state at any time.
+    /// Queued snapshots from previous accounts are skipped.
     /// After switching accounts, check entitlements again before
     /// applying a snapshot your loop already received.
     ///

@@ -104,6 +104,8 @@ final class ContractWorld {
             proxyURL: environment.baseURL,
             userDefaults: suite
         )
+        // A fresh contract install must never adopt data from a developer's 6.x suite.
+        suite.set(true, forKey: LegacyDefaults.migrationCompleteKey)
         assembly = QonversionAssembly(
             apiKey: configuration.apiKey,
             userDefaults: suite,
