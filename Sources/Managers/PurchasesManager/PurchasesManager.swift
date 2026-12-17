@@ -14,11 +14,16 @@ fileprivate enum Constants: String {
     // A revocation carries the id of the purchase it undoes, which that set
     // already holds; this prefix gives it a namespace of its own.
     case revokedTransactionPrefix = "revoked:"
+    // The transactions the backend refused for good, persisted: the store
+    // re-delivers them forever, and every re-report gets the same refusal.
+    case rejectedTransactionsKey = "qonversion.keys.rejectedTransactions"
 }
 
-fileprivate enum IntConstants: Int {
+fileprivate enum IntConstants {
     /// Bounds the surfaced-transactions set; the oldest ids are dropped first.
-    case maxSurfacedTransactions = 200
+    static let maxSurfacedTransactions = 200
+    /// Bounds the rejected-transactions set; the oldest ids are dropped first.
+    static let maxRejectedTransactions = 200
 }
 
 // @unchecked: mutable state lives in the actor gate and lock-guarded storages.
@@ -36,7 +41,18 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
 
     // Joined by concurrent restore() calls; guarded by restoreTaskLock.
     private let restoreTaskLock = NSLock()
+    private var restoreGeneration = 0
     private var restoreTask: Task<[String: Qonversion.Entitlement], Error>?
+
+    // Concurrent syncHistoricalData() calls must join one store read and one
+    // set of backend reports.
+    private let historicalSyncTaskLock = NSLock()
+    private var historicalSyncTask: Task<Bool, Never>?
+    private var historicalSyncGeneration = 0
+    // UserManager notifies synchronous observers in the task committing the
+    // owner switch. An independent identify/logout runs outside this scope.
+    private enum OwnerSwitchSource: Sendable { case restore, history }
+    @TaskLocal private static var ownerSwitch: (source: OwnerSwitchSource, manager: ObjectIdentifier, generation: Int, owner: String?)?
 
     // Products with a payment sheet in flight; a second purchase of the same
     // product must not present a second sheet. Helpers stay sync: NSLock must
@@ -100,7 +116,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     /// forgetting one repeats that purchase to the host on every launch from
     /// then on. Caller holds `surfacedLock`.
     private func withinBound(_ surfaced: [String]) -> [String] {
-        var excess: Int = surfaced.count - IntConstants.maxSurfacedTransactions.rawValue
+        var excess: Int = surfaced.count - IntConstants.maxSurfacedTransactions
         guard excess > 0 else { return surfaced }
 
         var result: [String] = []
@@ -150,22 +166,126 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         return (try? localStorage.object(forKey: Constants.surfacedTransactionsKey.rawValue, dataType: [String].self)) ?? []
     }
 
+    /// Ids the SDK itself finished in this launch. The store re-delivers
+    /// neither through the sweep nor through the updates listener, so nothing
+    /// can produce their deliveries a second time.
+    private var sdkFinishedTransactions: Set<String> = []
+
+    private func recordSDKFinished(_ transactionId: String) {
+        surfacedLock.lock()
+        defer { surfacedLock.unlock() }
+
+        sdkFinishedTransactions.insert(transactionId)
+    }
+
+    private func isFinishedBySDK(_ transactionId: String) -> Bool {
+        surfacedLock.lock()
+        defer { surfacedLock.unlock() }
+
+        return sdkFinishedTransactions.contains(transactionId)
+    }
+
+    // Guards the rejected bookkeeping below.
+    private let rejectedLock = NSLock()
+
+    /// True when the backend refused this transaction in a way no repetition
+    /// can change — a 4xx that is neither throttling nor a timeout.
+    private func isRejectedTransaction(_ transactionId: String) -> Bool {
+        rejectedLock.lock()
+        defer { rejectedLock.unlock() }
+
+        return storedRejectedTransactions().contains(transactionId)
+    }
+
+    private var transactionAccess: TransactionAccess {
+        TransactionAccess(localStorage: localStorage)
+    }
+
+    @discardableResult
+    private func recordTransactionOwner(_ transactionId: String, ownerId: String, reportedBy userId: String, in session: Int) -> Bool {
+        rejectedLock.lock()
+        defer { rejectedLock.unlock() }
+        guard userId == userIdProvider.getUserId(), session == reportsGate.currentSession else { return false }
+
+        transactionAccess.confirm(transactionId, ownerId: ownerId.isEmpty ? userId : ownerId)
+        let rejected = storedRejectedTransactions()
+        if rejected.contains(transactionId) {
+            try? localStorage.set(rejected.filter { $0 != transactionId }, forKey: Constants.rejectedTransactionsKey.rawValue)
+        }
+        return true
+    }
+
+    @discardableResult
+    private func recordRejectedTransaction(_ transactionId: String, userId: String, in session: Int) -> Bool {
+        rejectedLock.lock()
+        defer { rejectedLock.unlock() }
+
+        guard userId == userIdProvider.getUserId(), session == reportsGate.currentSession else { return false }
+        transactionAccess.reject(transactionId)
+        var rejected: [String] = storedRejectedTransactions()
+        guard !rejected.contains(transactionId) else { return true }
+
+        rejected.append(transactionId)
+        let excess: Int = rejected.count - IntConstants.maxRejectedTransactions
+        if excess > 0 {
+            rejected.removeFirst(excess)
+        }
+        try? localStorage.set(rejected, forKey: Constants.rejectedTransactionsKey.rawValue)
+        return true
+    }
+
+    /// The refusal list belongs to one session. The offline journal follows
+    /// the original purchase across sessions, unless ownership has moved.
+    private func recordReportRefusal(_ id: String, userId: String, session: Int?) {
+        if let session, recordRejectedTransaction(id, userId: userId, in: session) { return }
+        transactionAccess.reject(id, reportedBy: userId)
+    }
+
+    private func clearRejectedTransactions() {
+        rejectedLock.lock()
+        defer { rejectedLock.unlock() }
+
+        localStorage.removeObject(forKey: Constants.rejectedTransactionsKey.rawValue)
+    }
+
+    private func storedRejectedTransactions() -> [String] {
+        return (try? localStorage.object(forKey: Constants.rejectedTransactionsKey.rawValue, dataType: [String].self)) ?? []
+    }
+
+    struct SessionValue<Value: Sendable>: Sendable {
+        let session: Int
+        let value: Value
+    }
+
     // An approval processed before the host subscribes waits with no deadline
     // and is handed to the first subscription only. Internal for the test that
     // asserts the deadline it must NOT have.
-    let deferredPurchasesMulticast = AsyncMulticast<Qonversion.DeferredPurchase>(backlog: .deliveredOnce, backlogLifetime: .infinity)
+    let deferredPurchasesMulticast = AsyncMulticast<SessionValue<Qonversion.DeferredPurchase>>(
+        backlog: .deliveredOnce, backlogLifetime: .infinity, backlogLimit: nil
+    )
 
     // Buffered until the first subscriber — an intent arriving at app start
     // must not be lost, and acting on the same one twice would purchase twice.
-    private let promoIntentsMulticast = AsyncMulticast<Qonversion.PromoPurchaseIntent>(backlog: .deliveredOnce)
+    // Internal for the test that asserts the deadline it must NOT have.
+    let promoIntentsMulticast = AsyncMulticast<Qonversion.PromoPurchaseIntent>(
+        backlog: .deliveredOnce, backlogLifetime: .infinity, backlogLimit: nil
+    )
 
     // Snapshots, not events: a host that re-subscribes may read the latest
     // access state again. The single access-state channel — a revocation
     // carries no DeferredPurchase and reaches the host through this one.
-    private let entitlementsMulticast = AsyncMulticast<[String: Qonversion.Entitlement]>(backlog: .replayed)
+    private let entitlementsMulticast = AsyncMulticast<SessionValue<[String: Qonversion.Entitlement]>>(backlog: .replayed)
 
     func deferredPurchases() -> AsyncStream<Qonversion.DeferredPurchase> {
-        return deferredPurchasesMulticast.stream()
+        // Reserve the entire launch sweep immediately. Only acknowledge each
+        // purchase when the reader can receive it with current access.
+        deferredPurchasesMulticast.stream(bufferingPolicy: .unbounded) { [weak self] event in
+            guard let self else { return nil }
+            if event.session == self.reportsGate.currentSession { return event.value }
+            // The subscription already owns the event. Refresh only its
+            // access state, without broadcasting the purchase a second time.
+            return await self.currentDeferredPurchase(event.value.transaction)?.value
+        }
     }
 
     /// The entitlements-only projection of the deferred purchases, plus the
@@ -173,7 +293,15 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     /// than derived from a subscription, so reading it never takes a purchase
     /// away from ``deferredPurchases()``.
     func entitlementsUpdates() -> AsyncStream<[String: Qonversion.Entitlement]> {
-        return entitlementsMulticast.stream()
+        let source = entitlementsMulticast.stream()
+        return AsyncStream(unfolding: { [weak self] in
+            var iterator = source.makeAsyncIterator()
+            while let snapshot = await iterator.next() {
+                guard let self else { return nil }
+                if snapshot.session == self.reportsGate.currentSession { return snapshot.value }
+            }
+            return nil
+        })
     }
 
     func promoPurchaseIntents() -> AsyncStream<Qonversion.PromoPurchaseIntent> {
@@ -182,7 +310,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         // rather than hang `for await` forever.
         return AsyncStream { $0.finish() }
         #else
-        return promoIntentsMulticast.stream()
+        return promoIntentsMulticast.stream(bufferingPolicy: .unbounded)
         #endif
     }
 
@@ -208,6 +336,22 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         self.localStorage = localStorage
         self.reportsGate = reportsGate
         self.logger = logger
+        reportsGate.observeReplay { [weak self] id, userId, result, session in
+            self?.recordReplayDecision(id, userId: userId, result: result, session: session)
+        }
+    }
+
+    // RequestProcessor already saved the durable verdict before dropping the
+    // queued request. Do not replay old session effects after logout, even
+    // when the next user has the same UID. Both writes use rejectedLock,
+    // which also protects clearing the previous session's rejection list.
+    func recordReplayDecision(_ id: String, userId: String, result: TransactionReportsGate.ReplayResult, session: Int) {
+        switch result {
+        case .accepted(let ownerId):
+            recordTransactionOwner(id, ownerId: ownerId ?? userId, reportedBy: userId, in: session)
+        case .rejected:
+            recordRejectedTransaction(id, userId: userId, in: session)
+        }
     }
 
     @discardableResult
@@ -224,7 +368,9 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         // The uid is captured HERE: a logout during the payment sheet must not
         // reroute the report to the next anonymous user.
         _ = try await userManager.obtainUser()
-        let userId: String = userIdProvider.getUserId()
+        let buyerSession = reportsGate.currentSession
+        let buyer = await userManager.identitySnapshot
+        let userId = buyer.userId
 
         // Persisted for the whole lifecycle: a report happening after a
         // relaunch must still carry the paywall context of THIS call.
@@ -250,26 +396,51 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         // The id is claimed BEFORE the report goes out: a concurrent restore
         // or sweep must not report the same transaction. A failed report
         // releases the id for retries.
-        let gateTaken: Bool
+        let claim: TransactionReportsGate.Claim?
         if let id: String = transaction.id {
-            gateTaken = reportsGate.tryTake(id)
-            // Another flow owns the report and will finish the transaction;
-            // this call still answers with entitlements.
-            guard gateTaken else {
+            // The store re-delivered a transaction the backend refused for
+            // good: the report cannot succeed, so it is not repeated — but a
+            // result here would be indistinguishable from a granted purchase.
+            guard !isRejectedTransaction(id) || buyerSession != reportsGate.currentSession else {
+                logger.error("Qonversion refused this transaction for good, it is not reported again.")
+
+                throw QonversionError(type: .purchaseReportingFailed)
+            }
+            // The buyer is known even if the purchase sheet outlives logout.
+            // A re-delivered transaction must keep its prior attribution.
+            transactionAccess.bindIfUnknown(id, to: userId, directPurchase: true)
+            claim = reportsGate.tryTake(id, in: buyerSession)
+            // A changed session cannot claim on behalf of the original buyer.
+            // Only a competing report in the same session owns the lifecycle.
+            guard claim != nil || buyerSession != reportsGate.currentSession else {
                 let result: Qonversion.PurchaseResult = await purchaseResult(for: transaction)
 
                 return heard(result)
             }
         } else {
-            gateTaken = false
+            claim = nil
         }
 
         do {
-            try await purchasesService.send(transaction, userId: userId, options: options, trigger: .purchase)
+            let owner = try await purchasesService.send(transaction, userId: userId, options: options, trigger: .purchase)
+            if let id = transaction.id {
+                let sameBuyer = await userManager.identitySnapshot == buyer && buyerSession == reportsGate.currentSession
+                if !sameBuyer || !recordTransactionOwner(id, ownerId: owner ?? userId, reportedBy: userId, in: buyerSession) {
+                    // The payment outlived its account. Persist the verdict
+                    // before finish, without replacing a newer transfer or
+                    // touching the current user's rejected transactions.
+                    try transactionAccess.recordReplay(id, reportedBy: userId, result: .accepted(ownerId: owner))
+                }
+            }
+            // The id stays taken — this call finishes and surfaces the
+            // transaction itself — so the gate only records the delivery.
+            if let claim {
+                reportsGate.markDelivered(claim)
+            }
             purchaseAssociationsStorage.remove(for: product.storeId)
         } catch {
-            if gateTaken, let id: String = transaction.id {
-                reportsGate.release(id)
+            if let claim {
+                reportsGate.release(claim)
             }
             // Deliberate: an unreachable backend still yields a successful
             // purchase, and the transaction stays unfinished for a re-report.
@@ -278,6 +449,27 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                 let result = Qonversion.PurchaseResult(transaction: transaction, entitlements: entitlements, entitlementsSource: .localCalculation)
 
                 return heard(result)
+            }
+            // Refused for good: record it so no later call posts it again, and
+            // finish it — an unfinished transaction is re-delivered forever,
+            // and the report cannot succeed. A refusal of the body the SDK
+            // built is not that: it clears with the next client version, so
+            // the purchase must survive it.
+            if error.isUnacceptablePurchase, let id: String = transaction.id {
+                let sameBuyer = await userManager.identitySnapshot == buyer && buyerSession == reportsGate.currentSession
+                if !sameBuyer || !recordRejectedTransaction(id, userId: userId, in: buyerSession) {
+                    // A finished purchase can remain in StoreKit's entitlement
+                    // history. Its original buyer must not regain it offline.
+                    do {
+                        try transactionAccess.recordReplay(id, reportedBy: userId, result: .rejected)
+                    } catch let storageError {
+                        logger.error("Could not save the purchase refusal: " + storageError.message)
+                        throw QonversionError(type: .purchaseReportingFailed, error: error)
+                    }
+                }
+                if launchModeProvider.launchMode == .subscriptionManagement {
+                    await storeKitFacade.finish(transaction)
+                }
             }
             // Nothing is recorded as heard: the caller gets an exception, not a
             // result, so it never learned about this purchase.
@@ -341,26 +533,29 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
 
         // The run releases the slot itself, or a joining call would get a
         // finished run's entitlements without the store sync restore() promises.
-        // No identity check: nothing empties this slot out of band — add one
-        // the moment anything else starts writing to `restoreTask`.
+        // A switch can replace this task while it is still reporting.
+        restoreGeneration += 1
+        let generation = restoreGeneration
         let task = Task { [weak self] () throws -> [String: Qonversion.Entitlement] in
             guard let self else { return [:] }
-            defer { self.clearRestoreTask() }
+            defer { self.clearRestoreTask(generation: generation) }
 
-            return try await self.performRestore()
+            return try await self.performRestore(generation: generation)
         }
         restoreTask = task
 
         return task
     }
 
-    private func clearRestoreTask() {
+    private func clearRestoreTask(generation: Int? = nil) {
         restoreTaskLock.lock()
         defer { restoreTaskLock.unlock() }
+        guard generation == nil || generation == restoreGeneration else { return }
+        if generation == nil, isFollowingOwner(.restore, generation: restoreGeneration) { return }
         restoreTask = nil
     }
 
-    private func performRestore() async throws -> [String: Qonversion.Entitlement] {
+    private func performRestore(generation: Int) async throws -> [String: Qonversion.Entitlement] {
         _ = try await userManager.obtainUser()
 
         let restored: [Qonversion.Transaction]
@@ -378,53 +573,98 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             throw StoreKitPurchaseOutcome.storeError(error, fallbackType: .restoreFailed)
         }
 
+        // With no StoreKit transactions there is nothing to report or
+        // invalidate. The regular resolver can serve a fresh empty answer or
+        // offline grants, and propagates the original error if access is unknown.
+        guard !restored.isEmpty else {
+            return try await entitlementsManager.entitlements()
+        }
+
         // Read the uid AFTER the store call (ObjC parity): the auth sheet
         // AppStore.sync() opens is a window in which a concurrent logout/identify
         // may move the uid — reporting under the pre-sync snapshot would echo a
         // uid the SDK has already left and resurrect that session.
-        let userId: String = userIdProvider.getUserId()
+        let gateSession = reportsGate.currentSession
+        let reportSession = await userManager.identitySnapshot
+        let userId = reportSession.userId
+
+        // A switch during the prompt can detach this task. If the new
+        // account already started its own restore, only that run reports.
+        guard restoreTaskLock.withLock({ generation == restoreGeneration }) else {
+            return try await entitlementsManager.entitlements()
+        }
 
         // Production rule: only the latest transaction per product participates.
-        let latest = EntitlementsCalculator.latestTransactionsPerProduct(restored)
+        // The revocations stay in: the offline calculation below must see the
+        // refund instead of the paid transaction it replaced.
+        let latest: [Qonversion.Transaction] = EntitlementsCalculator.latestTransactionsPerProduct(restored)
+        // A revocation is not a purchase — the App Store server tells the
+        // backend about it — and it must not take its product's slot away from
+        // the transaction that paid for it.
+        let reportable: [Qonversion.Transaction] = EntitlementsCalculator.latestTransactionsPerProduct(restored.filter { $0.revocationDate == nil })
 
         var resolvedOwnerUserId: String?
-        do {
-            for transaction in latest {
-                let ownerUserId: String? = try await reportHostInitiated(transaction, userId: userId, trigger: .restore)
-                // An echo of the reporting uid is not an owner resolution and
-                // must not clobber a foreign owner resolved by an earlier report.
-                if let ownerUserId, ownerUserId != userId {
-                    resolvedOwnerUserId = ownerUserId
+        var ownerByTransaction: [String: String] = [:]
+        var reportFailure: Error?
+        for transaction in reportable {
+            guard await userManager.identitySnapshot == reportSession, gateSession == reportsGate.currentSession else {
+                return try await entitlementsManager.entitlements()
+            }
+            do {
+                let owner = try await reportHostInitiated(transaction, session: reportSession, gateSession: gateSession, trigger: .restore)
+                if let owner, !owner.isEmpty, owner != userId {
+                    resolvedOwnerUserId = owner
+                    if let id = transaction.id { ownerByTransaction[id] = owner }
                 }
+            } catch {
+                // Only a definitive purchase verdict permits skipping it.
+                // A rejected request body means restore failed to report it.
+                if error.isUnacceptablePurchase {
+                    logger.error("Qonversion refused a restored transaction, it is skipped: " + error.message)
+                    continue
+                }
+                reportFailure = error
+                break
             }
-        } catch {
-            // The local catalog is only intact before the switch — a user change
-            // wipes it, so compute the fallback while the products still exist.
-            let fallback: [String: Qonversion.Entitlement]? = error.allowsLocalEntitlementsFallback ? await entitlementsManager.localFallbackEntitlements(for: latest) : nil
-            // A later report failing cannot discard an owner an earlier report
-            // already resolved — the switch happens before the error becomes a
-            // result (ObjC follows the owner the moment the backend names it).
-            await switchToOwnerIfNeeded(resolvedOwnerUserId, reportedUnder: userId)
-            if let fallback {
-                return fallback
-            }
-            throw QonversionError(type: .restoreFailed, message: nil, error: error)
         }
 
-        // Capture the local fallback before the switch wipes the catalog; only a
-        // resolved owner switches, so without one this stays nil and costs nothing.
-        let preSwitchFallback: [String: Qonversion.Entitlement]? = resolvedOwnerUserId == nil ? nil : await entitlementsManager.localFallbackEntitlements(for: latest)
-        await switchToOwnerIfNeeded(resolvedOwnerUserId, reportedUnder: userId)
-
-        // The store sync reached the backend: the answer restore() returns
-        // must not come from the window opened before it.
-        entitlementsManager.invalidateFreshBackendCache()
-
-        if let fetched: [String: Qonversion.Entitlement] = try? await entitlementsManager.entitlements() {
-            return fetched
+        // A user switch clears the catalog. Only transactions the backend
+        // assigned to this owner can carry grants across it. Cached grants
+        // (including manual and Stripe access) belong to the outgoing uid.
+        var ownerFallback: [String: Qonversion.Entitlement]?
+        if let resolvedOwnerUserId, reportFailure?.allowsLocalEntitlementsFallback != false {
+            let access = transactionAccess.snapshot()
+            let owned = latest.filter { transaction in
+                guard let id = transaction.id else { return false }
+                return ownerByTransaction[id] == resolvedOwnerUserId && access.allows(transaction, userId: resolvedOwnerUserId)
+            }
+            ownerFallback = await entitlementsManager.storeEntitlements(for: owned)
         }
-        if let preSwitchFallback {
-            return preSwitchFallback
+        let transition = (source: OwnerSwitchSource.restore, manager: ObjectIdentifier(self), generation: generation, owner: resolvedOwnerUserId)
+        let switched = await Self.$ownerSwitch.withValue(transition) {
+            await switchToOwnerIfNeeded(resolvedOwnerUserId, reportedUnder: reportSession)
+        }
+        let expected = reportSession.followingOwner(resolvedOwnerUserId)
+
+        if let reportFailure, !reportFailure.allowsLocalEntitlementsFallback {
+            throw QonversionError(type: .restoreFailed, message: nil, error: reportFailure)
+        }
+        if reportFailure == nil {
+            entitlementsManager.invalidateFreshBackendCache()
+            if let fetched = try? await entitlementsManager.resolvedEntitlements(),
+               fetched.source == .backend || ownerFallback == nil {
+                return fetched.entitlements
+            }
+        }
+        // An identify during the reports or owner switch may have selected a
+        // third user. Only that user's own entitlements may reach the caller.
+        guard switched, await userManager.identitySnapshot == expected else {
+            return try await entitlementsManager.entitlements()
+        }
+        if let ownerFallback {
+            // The owner switch and the following request can outlive a trial.
+            let now = Date()
+            return ownerFallback.filter { $0.value.expirationDate.map { $0 > now } ?? true }
         }
         return await entitlementsManager.localFallbackEntitlements(for: latest)
     }
@@ -434,19 +674,40 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     /// already holds does NOT skip the report: the automatic paths keep their
     /// ids for the whole session, and the backend answer to this report is the
     /// only thing that names the owner of the purchase.
-    private func reportHostInitiated(_ transaction: Qonversion.Transaction, userId: String, trigger: RequestTrigger) async throws -> String? {
-        var gateTaken = false
-        if let id: String = transaction.id {
-            gateTaken = reportsGate.tryTake(id)
-        }
+    private func reportHostInitiated(
+        _ transaction: Qonversion.Transaction,
+        session: UserIdentitySnapshot,
+        gateSession: Int,
+        trigger: RequestTrigger
+    ) async throws -> String? {
+        let userId = session.userId
+        // Reset can race the caller's identity check. Only contention in
+        // this same session permits a host report without its own claim.
+        let claim = transaction.id.flatMap { reportsGate.tryTake($0, in: gateSession) }
+        guard gateSession == reportsGate.currentSession else { return nil }
 
         do {
-            return try await purchasesService.send(transaction, userId: userId, trigger: trigger)
+            let ownerUserId = try await purchasesService.send(transaction, userId: userId, trigger: trigger)
+            guard await userManager.identitySnapshot == session, gateSession == reportsGate.currentSession else {
+                if let claim { reportsGate.release(claim) }
+                return nil
+            }
+            if let id = transaction.id {
+                recordTransactionOwner(id, ownerId: ownerUserId ?? userId, reportedBy: userId, in: gateSession)
+            }
+            if let claim {
+                reportsGate.markReported(claim)
+            }
+            return ownerUserId
         } catch {
+            if error.isUnacceptablePurchase, let id = transaction.id {
+                let current = await userManager.identitySnapshot == session
+                recordReportRefusal(id, userId: userId, session: current ? gateSession : nil)
+            }
             // Only an id this call took may be released — the other holder
             // still owes the rest of that transaction's outcome.
-            if gateTaken, let id: String = transaction.id {
-                reportsGate.release(id)
+            if let claim {
+                reportsGate.release(claim)
             }
             throw error
         }
@@ -456,29 +717,44 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     /// backend resolves the owner and the SDK follows it (production parity).
     /// Host-initiated paths only: an automatic report never moves the uid, no
     /// matter who the backend resolved the purchase to.
-    private func switchToOwnerIfNeeded(_ ownerUserId: String?, reportedUnder reportUserId: String) async {
-        // An empty owner id would wipe the session (ObjC guards result.uid.length).
-        guard let ownerUserId, !ownerUserId.isEmpty else { return }
-
-        let currentUserId: String = userIdProvider.getUserId()
-        guard ownerUserId != currentUserId else { return }
-        // The host moved the user while the reports were in flight; identify()
-        // does not bump the session generation, so nothing else would stop this
-        // switch from overriding a decision the host made later.
-        guard currentUserId == reportUserId else { return }
+    @discardableResult
+    private func switchToOwnerIfNeeded(_ ownerUserId: String?, reportedUnder session: UserIdentitySnapshot) async -> Bool {
+        guard let ownerUserId, !ownerUserId.isEmpty, ownerUserId != session.userId else { return true }
 
         do {
-            try await userManager.switchToUser(with: ownerUserId)
+            try await userManager.switchToUser(with: ownerUserId, from: session)
+            return true
+        } catch let failure as OwnerSwitchCommittedError {
+            // An independent identify can land on the same UID and revision.
+            // Only UserManager knows whether this switch actually committed.
+            guard failure.session == session.followingOwner(ownerUserId) else { return false }
+            if !failure.underlying.isCancellation {
+                logger.error("Failed to load the transactions owner: " + failure.underlying.message)
+            }
+            return await userManager.identitySnapshot == failure.session
         } catch {
-            logger.error("Failed to switch to the transactions owner: " + error.message)
+            if !error.isCancellation {
+                logger.error("Failed to switch to the transactions owner: " + error.message)
+            }
+            return false
         }
     }
 
-    func promotionalOffer(for product: Qonversion.Product, discountId: String) async throws -> Qonversion.PromotionalOffer {
-        _ = try await userManager.obtainUser()
+    func promotionalOffer(for product: Qonversion.Product, discountId: String, appAccountToken: UUID?) async throws -> Qonversion.PromotionalOffer {
+        // Eligibility is the backend's answer, decided on the purchase history
+        // it already holds: it replies not_eligible when that history is not
+        // enough. Uploading the store history first would neither be needed for
+        // that answer nor be able to gate it — one permanently rejected report
+        // would deny every signature from then on, and the paywall would wait
+        // out a sequential network pass over the whole history.
+        do {
+            _ = try await userManager.obtainUser()
+        } catch {
+            throw QonversionError(type: .promoOfferSigningFailed, message: nil, error: error)
+        }
         let userId: String = userIdProvider.getUserId()
 
-        return try await purchasesService.promotionalOffer(userId: userId, offerId: discountId, productStoreId: product.storeId)
+        return try await purchasesService.promotionalOffer(userId: userId, offerId: discountId, productStoreId: product.storeId, appAccountToken: appAccountToken)
     }
 
     /// Associations of the original SDK-initiated purchase of this product,
@@ -526,85 +802,257 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     func handle(transactions: [Qonversion.Transaction]) async -> Bool {
         guard !transactions.isEmpty else { return true }
 
-        let userId: String
+        // The user service has already reserved a local UID. Pin it before
+        // awaiting user creation: an identify can complete during the wait.
+        let userId = userIdProvider.getUserId()
         do {
-            _ = try await userManager.obtainUser()
-            userId = userIdProvider.getUserId()
+            try await requireReportingUser(userId)
         } catch {
-            logger.error("Skipping handed transactions: no backend user: " + error.message)
+            for transaction in transactions {
+                queueBeforeUserCreation(transaction, userId: userId, trigger: .handleStoreKit2Transactions)
+            }
+            logger.error("Deferring handed transactions: no backend user: " + error.message)
             return false
         }
 
         // The host app made these purchases and owns their lifecycle — the
-        // SDK only tracks them, so no transaction is ever finished here. The
-        // owner the backend resolves is deliberately dropped: an automatic
-        // report must never move the uid behind the host's back.
+        // SDK records ownership for local access without switching users or
+        // finishing transactions on the app's behalf.
+        let session = reportsGate.currentSession
         var allReported = true
         for transaction in transactions {
+            guard session == reportsGate.currentSession, userId == userIdProvider.getUserId() else {
+                // A switch during a batch must not lose the remaining reports
+                // or redirect them to the new user.
+                queueBeforeUserCreation(transaction, userId: userId, trigger: .handleStoreKit2Transactions)
+                allReported = false
+                continue
+            }
+            let claim: TransactionReportsGate.Claim?
             if let id: String = transaction.id {
-                guard reportsGate.tryTake(id) else { continue }
+                guard let taken = reportsGate.tryTake(id, in: session) else {
+                    // A concurrent sender has not necessarily succeeded yet.
+                    if !reportsGate.wasReported(id) && !isRejectedTransaction(id) { allReported = false }
+                    continue
+                }
+                if taken.wasReported || isRejectedTransaction(id) {
+                    reportsGate.release(taken)
+                    continue
+                }
+                // A stored report belongs to its original SDK user. A host
+                // handoff is not an explicit restore or ownership transfer.
+                if let owner = transactionAccess.owner(of: id), owner != userId {
+                    reportsGate.release(taken)
+                    allReported = false
+                    continue
+                }
+                claim = taken
+            } else {
+                claim = nil
             }
             do {
-                try await purchasesService.send(transaction, userId: userId, trigger: .handleStoreKit2Transactions)
-            } catch {
-                if let id: String = transaction.id {
-                    reportsGate.release(id)
+                let ownerId = try await purchasesService.send(transaction, userId: userId, trigger: .handleStoreKit2Transactions)
+                guard try recordAutomaticReport(transaction, ownerId: ownerId, reportedBy: userId, session: session) else {
+                    allReported = false
+                    continue
                 }
-                allReported = false
+                // Reported, but the host owns the lifecycle here: the id goes
+                // back for the path that finishes and surfaces it.
+                if let claim {
+                    reportsGate.markReported(claim)
+                }
+            } catch {
+                if error.isUnacceptablePurchase, let id = transaction.id {
+                    recordReportRefusal(id, userId: userId, session: session)
+                }
+                guard session == reportsGate.currentSession else {
+                    allReported = false
+                    continue
+                }
+                // Only a report that may yet succeed is a failure the host can
+                // act on: a purchase the backend refused is refused again on
+                // every launch, while a body the SDK built wrong is not — that
+                // one stays reportable, so the host may retry it.
+                if !error.isUnacceptablePurchase || transaction.id == nil {
+                    allReported = false
+                }
+                if let claim {
+                    reportsGate.release(claim)
+                }
                 logger.error("Failed to report a handed transaction: " + error.message)
             }
         }
-        return allReported
+        return allReported && session == reportsGate.currentSession
     }
 
-    func syncHistoricalData() async {
+    @discardableResult
+    func syncHistoricalData() async -> Bool {
         // Once per install, like the production SDK; a failed attempt stays
         // retriable on the next call.
-        guard !localStorage.bool(forKey: Constants.historicalDataSyncedKey.rawValue) else { return }
+        guard !localStorage.bool(forKey: Constants.historicalDataSyncedKey.rawValue) else { return true }
+
+        let operation = historicalSyncOperation()
+        let result = await operation.task.value
+        clearHistoricalSyncOperation(generation: operation.generation)
+        return result
+    }
+
+    func historicalSyncOperation() -> (task: Task<Bool, Never>, generation: Int) {
+        historicalSyncTaskLock.lock()
+        defer { historicalSyncTaskLock.unlock() }
+
+        if let historicalSyncTask {
+            return (historicalSyncTask, historicalSyncGeneration)
+        }
+
+        historicalSyncGeneration += 1
+        let generation = historicalSyncGeneration
+        let task = Task { [weak self] in
+            guard let self else { return false }
+            return await self.performHistoricalDataSync(generation: generation)
+        }
+        historicalSyncTask = task
+        return (task, generation)
+    }
+
+    private func clearHistoricalSyncOperation(generation: Int) {
+        historicalSyncTaskLock.lock()
+        defer { historicalSyncTaskLock.unlock() }
+
+        guard historicalSyncGeneration == generation else { return }
+        historicalSyncTask = nil
+    }
+
+    /// The run in the slot was computed for the previous user: a call made
+    /// after the switch must start its own instead of joining that one.
+    private func invalidateHistoricalSyncOperation() {
+        historicalSyncTaskLock.lock()
+        defer { historicalSyncTaskLock.unlock() }
+
+        if isFollowingOwner(.history, generation: historicalSyncGeneration) { return }
+        historicalSyncGeneration += 1
+        historicalSyncTask?.cancel()
+        historicalSyncTask = nil
+    }
+
+    private func isFollowingOwner(_ source: OwnerSwitchSource, generation: Int) -> Bool {
+        guard let transition = Self.ownerSwitch else { return false }
+        return transition.source == source && transition.manager == ObjectIdentifier(self)
+            && transition.generation == generation && transition.owner == userIdProvider.getUserId()
+    }
+
+    private func performHistoricalDataSync(generation: Int) async -> Bool {
+        // A caller could have completed the once-per-install work immediately
+        // before this operation acquired the single-flight slot.
+        guard !localStorage.bool(forKey: Constants.historicalDataSyncedKey.rawValue) else { return true }
 
         do {
             _ = try await userManager.obtainUser()
         } catch {
             logger.error("Skipping historical data sync: no backend user: " + error.message)
-            return
+            return false
         }
+
+        let gateSession = reportsGate.currentSession
+        let reportSession = await userManager.identitySnapshot
+        let userId = reportSession.userId
 
         // Transaction.all, deliberately WITHOUT AppStore.sync(): a background
         // sync must never trigger the App Store sign-in prompt.
-        let history: [Qonversion.Transaction]
+        let history: StoreTransactionBatch
         do {
             history = try await storeKitFacade.historicalData()
         } catch {
             logger.error("Failed to fetch historical transactions: " + error.message)
-            return
+            return false
         }
 
-        // Read the uid AFTER fetching history, matching performRestore/ObjC.
-        let userId: String = userIdProvider.getUserId()
+        guard !Task.isCancelled, await userManager.identitySnapshot == reportSession else { return false }
 
-        let latest: [Qonversion.Transaction] = EntitlementsCalculator.latestTransactionsPerProduct(history)
+        // A revocation is not a purchase, and it must not take its product's
+        // slot away from the transaction that paid for it.
+        let purchased: [Qonversion.Transaction] = history.verified.filter { $0.revocationDate == nil }
+        let latest: [Qonversion.Transaction] = EntitlementsCalculator.latestTransactionsPerProduct(purchased)
 
-        var hadFailures = false
+        // The local verification drops transactions for honest, temporary
+        // reasons too (a rolled clock, a certificate rotation), so a fetch that
+        // lost some of them has not synced the history.
+        var hadFailures: Bool = history.hadUnverifiedTransactions
+        var reportedAny = false
         var resolvedOwnerUserId: String?
         for transaction in latest {
+            guard await userManager.identitySnapshot == reportSession, gateSession == reportsGate.currentSession else { return false }
+            if let id = transaction.id, isRejectedTransaction(id) { continue }
             do {
-                let ownerUserId: String? = try await reportHostInitiated(transaction, userId: userId, trigger: .syncHistoricalData)
-                // An echo of the reporting uid is not an owner resolution and
-                // must not clobber a foreign owner resolved by an earlier report.
-                if let ownerUserId, ownerUserId != userId {
+                let ownerUserId = try await reportHostInitiated(transaction, session: reportSession, gateSession: gateSession, trigger: .syncHistoricalData)
+                reportedAny = true
+                if let ownerUserId, !ownerUserId.isEmpty, ownerUserId != userId {
                     resolvedOwnerUserId = ownerUserId
                 }
             } catch {
-                hadFailures = true
+                // Only a report that may yet succeed keeps the sync from
+                // completing: a rejected one is rejected again on every launch,
+                // and waiting for it would re-post the whole history forever.
+                if !error.isUnacceptablePurchase {
+                    hadFailures = true
+                }
                 logger.error("Failed to report a historical transaction: " + error.message)
             }
         }
 
-        await switchToOwnerIfNeeded(resolvedOwnerUserId, reportedUnder: userId)
+        // The uid moved while the reports were in flight — the owner switch and
+        // the install-global flag belong to the session that started this run.
+        guard await userManager.identitySnapshot == reportSession else { return false }
+
+        // The owner change is part of this run. Keep callers joined until
+        // the install-wide result is known, including while owner data loads.
+        let transition = (source: OwnerSwitchSource.history, manager: ObjectIdentifier(self), generation: generation, owner: resolvedOwnerUserId)
+        let switched = await Self.$ownerSwitch.withValue(transition) {
+            await switchToOwnerIfNeeded(resolvedOwnerUserId, reportedUnder: reportSession)
+        }
+        guard switched, await userManager.identitySnapshot == reportSession.followingOwner(resolvedOwnerUserId) else { return false }
+
+        // The store sync reached the backend: the next answer must not come
+        // from the window opened before it.
+        if reportedAny {
+            entitlementsManager.invalidateFreshBackendCache()
+        }
 
         if !hadFailures {
             localStorage.set(bool: true, forKey: Constants.historicalDataSyncedKey.rawValue)
         }
+
+        return !hadFailures
+    }
+
+    /// Persist the verdict even after a switch, without allowing the old
+    /// caller to finish, publish or mark delivery in the replacement session.
+    private func recordAutomaticReport(
+        _ transaction: Qonversion.Transaction, ownerId: String?, reportedBy userId: String, session: Int
+    ) throws -> Bool {
+        guard let id = transaction.id else { return session == reportsGate.currentSession }
+        guard session == reportsGate.currentSession,
+              recordTransactionOwner(id, ownerId: ownerId ?? userId, reportedBy: userId, in: session) else {
+            try transactionAccess.recordReplay(id, reportedBy: userId, result: .accepted(ownerId: ownerId))
+            return false
+        }
+        return session == reportsGate.currentSession
+    }
+
+    private func requireReportingUser(_ userId: String) async throws {
+        _ = try await userManager.obtainUser()
+        guard userId == userIdProvider.getUserId() else { throw CancellationError() }
+    }
+
+    /// Only stable transaction IDs can safely be recovered by a later replay.
+    /// The signed transaction and attribution travel together with the UID.
+    private func queueBeforeUserCreation(_ transaction: Qonversion.Transaction, userId: String, trigger: RequestTrigger) {
+        guard !userId.isEmpty, let id = transaction.id, !id.isEmpty,
+              !isRejectedTransaction(id), transaction.revocationDate == nil else { return }
+        if let owner = transactionAccess.owner(of: id), owner != userId { return }
+
+        let options = trigger == .handleStoreKit2Transactions ? nil : reportOptions(for: transaction)
+        purchasesService.enqueueForUserCreation(transaction, userId: userId, options: options, trigger: trigger)
     }
 
     func processUnfinishedTransactions() async {
@@ -614,12 +1062,14 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         protectUnfinished(transactions.compactMap(\.id))
         guard !transactions.isEmpty else { return }
 
-        let userId: String
+        let userId = userIdProvider.getUserId()
         do {
-            _ = try await userManager.obtainUser()
-            userId = userIdProvider.getUserId()
+            try await requireReportingUser(userId)
         } catch {
-            logger.error("Skipping unfinished transactions: no backend user: " + error.message)
+            for transaction in transactions where !isPurchasing(transaction.productId) {
+                queueBeforeUserCreation(transaction, userId: userId, trigger: .initialization)
+            }
+            logger.error("Deferring unfinished transactions: no backend user: " + error.message)
             return
         }
 
@@ -633,7 +1083,11 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     /// whichever claims one produces the WHOLE outcome — report, finish per
     /// launch mode, one deferred purchase. A nil `userId` makes the funnel pass
     /// the user gate itself, and only once it owns the transaction.
-    private func processObservedTransaction(_ transaction: Qonversion.Transaction, userId: String?, trigger: RequestTrigger) async {
+    private func processObservedTransaction(
+        _ transaction: Qonversion.Transaction, userId: String?, trigger: RequestTrigger, replaySession: Int? = nil
+    ) async {
+        let session = replaySession ?? reportsGate.currentSession
+        guard session == reportsGate.currentSession, userId == nil || userId == userIdProvider.getUserId() else { return }
         // Checked before every dedup gate below: a revocation arrives as the
         // very transaction the purchase already reported and surfaced, so both
         // gates hold its id and both would swallow it.
@@ -647,22 +1101,43 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         // the store re-delivers it.
         guard !isPurchasing(transaction.productId) else { return }
 
-        // Transactions without a store id (degraded SK1 mapping) cannot be
-        // deduplicated and are reported unconditionally.
+        // Transactions without a store id cannot be deduplicated.
+        let claim: TransactionReportsGate.Claim?
         if let id: String = transaction.id {
-            guard reportsGate.tryTake(id) else { return }
+            if let replaySession {
+                claim = reportsGate.takeReservedObservation(id, in: replaySession)
+            } else {
+                claim = reportsGate.tryTakeForObservation(id, in: session) { [weak self] in
+                    await self?.processObservedTransaction(transaction, userId: userId, trigger: trigger, replaySession: session)
+                }
+            }
+            guard claim != nil else { return }
+            // Read the decision after taking the claim. A replay may have
+            // rejected this transaction immediately before handing it back.
+            guard !isRejectedTransaction(id) else {
+                if launchModeProvider.launchMode == .subscriptionManagement {
+                    await storeKitFacade.finish(transaction)
+                }
+
+                return
+            }
+        } else {
+            claim = nil
         }
 
         let reportUserId: String
         if let userId {
             reportUserId = userId
         } else {
+            reportUserId = userIdProvider.getUserId()
             do {
-                _ = try await userManager.obtainUser()
-                reportUserId = userIdProvider.getUserId()
+                try await requireReportingUser(reportUserId)
             } catch {
-                if let id: String = transaction.id {
-                    reportsGate.release(id)
+                if claim?.wasReported != true {
+                    queueBeforeUserCreation(transaction, userId: reportUserId, trigger: trigger)
+                }
+                if let claim {
+                    reportsGate.release(claim)
                 }
                 logger.error("Skipping an observed transaction: no backend user: " + error.message)
                 return
@@ -672,31 +1147,54 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         // The offline replay may have delivered this report already. It cannot
         // finish or surface a transaction, so the rest of the outcome is still
         // owed — only the POST must not happen twice.
-        var alreadyReported = false
-        if let id: String = transaction.id {
-            alreadyReported = reportsGate.wasReported(id)
+        let alreadyReported = claim?.wasReported ?? false
+        guard session == reportsGate.currentSession else { return }
+        if let claim, !alreadyReported, let id = transaction.id,
+           let owner = transactionAccess.owner(of: id), owner != reportUserId {
+            // Do not race a queued purchase by reposting it for a new user.
+            reportsGate.release(claim)
+            return
         }
 
         var reportFailed = false
         do {
             if !alreadyReported {
-                // The resolved owner is dropped on purpose: this funnel runs
-                // without the host asking, and only a host-initiated restore
-                // may follow the purchase to another user.
-                try await purchasesService.send(transaction, userId: reportUserId, options: reportOptions(for: transaction), trigger: trigger)
+                let ownerId = try await purchasesService.send(transaction, userId: reportUserId, options: reportOptions(for: transaction), trigger: trigger)
+                guard try recordAutomaticReport(transaction, ownerId: ownerId, reportedBy: reportUserId, session: session) else { return }
+                // The id stays taken, so a later path only learns from the gate
+                // that this report was delivered, not that it was skipped.
+                if let claim {
+                    reportsGate.markDelivered(claim)
+                }
             }
             purchaseAssociationsStorage.remove(for: transaction.productId)
             // The deferred purchase this delivery emits must carry the
             // entitlements the report produced, not the ones cached before it.
             entitlementsManager.invalidateFreshBackendCache()
         } catch {
-            if let id: String = transaction.id {
-                reportsGate.release(id)
+            if error.isUnacceptablePurchase, let id = transaction.id {
+                recordReportRefusal(id, userId: reportUserId, session: session)
+            }
+            guard session == reportsGate.currentSession else { return }
+            if let claim, !error.isUnacceptablePurchase {
+                reportsGate.release(claim)
             }
             logger.error("Failed to report an observed transaction: " + error.message)
             // An unreachable backend must not swallow the update; a rejected
             // report stays silent.
-            guard error.allowsLocalEntitlementsFallback else { return }
+            guard error.allowsLocalEntitlementsFallback else {
+                // Refused for good: record it so no later launch posts it
+                // again, and finish it — an unfinished transaction is
+                // re-delivered forever, and the report cannot succeed. A
+                // refusal of the body the SDK built is not that: it clears
+                // with the next client version, so the purchase must survive.
+                if error.isUnacceptablePurchase, transaction.id != nil,
+                   launchModeProvider.launchMode == .subscriptionManagement {
+                    await storeKitFacade.finish(transaction)
+                }
+
+                return
+            }
 
             reportFailed = true
         }
@@ -705,6 +1203,9 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         // owns the lifecycle — in Analytics mode the host app does.
         if !reportFailed && launchModeProvider.launchMode == .subscriptionManagement {
             await storeKitFacade.finish(transaction)
+            if let id: String = transaction.id {
+                recordSDKFinished(id)
+            }
         }
 
         // Gates what the host sees, not the report: a relaunch re-delivers
@@ -713,14 +1214,22 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         if let transactionId, !claimForHost(transactionId) { return }
 
         let deferredPurchase: Qonversion.DeferredPurchase = await self.deferredPurchase(for: transaction, reportFailed: reportFailed)
+        guard session == reportsGate.currentSession else {
+            if let transactionId, isFinishedBySDK(transactionId) {
+                await rebuildFinishedDeferredPurchase(transaction, publishEntitlements: true)
+            } else if let transactionId {
+                unclaim([transactionId])
+            }
+            return
+        }
         // Marked heard only once it reaches a subscriber: an approval nobody
         // received must come back after the next launch.
-        deferredPurchasesMulticast.yield(deferredPurchase) { [weak self] in
+        deferredPurchasesMulticast.yield(.init(session: session, value: deferredPurchase)) { [weak self] in
             guard let transactionId else { return }
 
             self?.markHeardByHost(transactionId)
         }
-        entitlementsMulticast.yield(deferredPurchase.entitlements)
+        entitlementsMulticast.yield(.init(session: session, value: deferredPurchase.entitlements))
     }
 
     /// A refund or a family-sharing revocation. It is not a purchase: nothing
@@ -745,6 +1254,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             markHeardByHost(revocationKey)
         }
 
+        let session = reportsGate.currentSession
         // Whatever the fresh window holds was answered before the revocation.
         entitlementsManager.invalidateFreshBackendCache()
 
@@ -755,7 +1265,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             entitlements = await entitlementsManager.localFallbackEntitlements(for: [transaction])
         }
 
-        entitlementsMulticast.yield(entitlements)
+        entitlementsMulticast.yield(.init(session: session, value: entitlements))
     }
 }
 
@@ -769,7 +1279,78 @@ extension PurchasesManager: UserChangedObserver {
         // The reported-ids gate belongs to the previous user. Synchronous, so
         // it is ordered before any call following the user switch.
         reportsGate.reset()
+        // Keep only the run committing this owner. An independent switch detaches both slots.
+        clearRestoreTask()
+        invalidateHistoricalSyncOperation()
+
+        // Whatever waits for a future subscriber describes the previous user:
+        // an access snapshot is invalid the moment the uid moves.
         entitlementsMulticast.clearBacklog()
+
+        // A deferred purchase nobody heard is not simply dropped — unclaiming
+        // its transaction lets the funnel emit it again, with the entitlements
+        // recalculated for the new user. One the SDK already finished has no
+        // such second delivery, so it keeps waiting for a subscriber: the
+        // purchase happened on this device whoever the user is now. Its
+        // entitlements are rebuilt rather than replayed — the buffered snapshot
+        // describes the previous user's access.
+        let undelivered = deferredPurchasesMulticast.clearBacklog().map(\.value)
+        // The owner transition also expires the old fresh window for clients
+        // that resolve entitlements during teardown.
+        entitlementsManager.invalidateFreshBackendCache()
+        var redeliverable: [String] = []
+        for purchase in undelivered {
+            guard let transactionId: String = purchase.transaction.id else { continue }
+
+            guard isFinishedBySDK(transactionId) else {
+                redeliverable.append(transactionId)
+                continue
+            }
+
+            // Deliberately detached: the observer chain must not be blocked.
+            let transaction: Qonversion.Transaction = purchase.transaction
+            Task { [weak self] in
+                await self?.rebuildFinishedDeferredPurchase(transaction)
+            }
+        }
+        unclaim(redeliverable)
+
+        // The refusals were answered for the previous user; the new one gets
+        // its own attempt.
+        clearRejectedTransactions()
+    }
+
+    private func rebuildFinishedDeferredPurchase(_ transaction: Qonversion.Transaction, publishEntitlements: Bool = false) async {
+        guard let id = transaction.id, let rebuilt = await currentDeferredPurchase(transaction) else { return }
+        deferredPurchasesMulticast.yield(rebuilt) { [weak self] in
+            self?.markHeardByHost(id)
+        }
+        // Only an interrupted resolution owes both emissions. Rebuilding an
+        // unclaimed purchase must not repeat a snapshot already delivered.
+        if publishEntitlements {
+            entitlementsMulticast.yield(.init(session: rebuilt.session, value: rebuilt.value.entitlements))
+        }
+    }
+
+    private func currentDeferredPurchase(_ transaction: Qonversion.Transaction) async -> SessionValue<Qonversion.DeferredPurchase>? {
+        // UserManager sends userDidChange synchronously on its actor. Reading
+        // its snapshot waits for every cache observer to finish teardown.
+        while !Task.isCancelled {
+            let generation = reportsGate.currentSession
+            let session = await userManager.identitySnapshot
+            let rebuilt = await deferredPurchase(for: transaction, reportFailed: false)
+            guard await userManager.identitySnapshot == session, reportsGate.currentSession == generation else { continue }
+            return .init(session: generation, value: rebuilt)
+        }
+        return nil
+    }
+
+    private func unclaim(_ transactionIds: [String]) {
+        guard !transactionIds.isEmpty else { return }
+
+        surfacedLock.lock()
+        defer { surfacedLock.unlock() }
+        transactionIds.forEach { claimedTransactions.remove($0) }
     }
 }
 

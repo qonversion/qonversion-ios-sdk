@@ -27,9 +27,8 @@ import Foundation
 ///     the legacy cache only ever held backend answers.
 ///
 /// Nothing is overwritten: a value this SDK has already written always wins.
-/// The legacy keys are consumed either way — partially decodable data must not
-/// be retried on every launch forever, and the first successful backend answer
-/// replaces all of it anyway.
+/// Consume undecodable archives, but keep usable mappings and entitlements
+/// independently until their replacements can be read back.
 struct LegacyEntitlementsMigration {
 
     /// What the run actually managed to carry over. Returned (and logged) so
@@ -43,7 +42,6 @@ struct LegacyEntitlementsMigration {
     }
 
     private enum LegacyKeys: String {
-        case suiteName = "qonversion.localstorage.main"
         case entitlements = "com.qonversion.keys.entitlements"
         case entitlementsTimestamp = "com.qonversion.keys.permissions.timestamp"
         case productsPermissionsRelation = "com.qonversion.keys.products.permissions.relation"
@@ -68,7 +66,7 @@ struct LegacyEntitlementsMigration {
     init(
         localStorage: LocalStorageInterface,
         logger: LoggerWrapper,
-        legacyDefaults: UserDefaults? = UserDefaults(suiteName: LegacyEntitlementsMigration.legacySuiteName),
+        legacyDefaults: UserDefaults? = UserDefaults(suiteName: LegacyDefaults.suiteName),
         hostDefaults: UserDefaults? = nil
     ) {
         self.localStorage = localStorage
@@ -77,27 +75,28 @@ struct LegacyEntitlementsMigration {
         self.hostDefaults = hostDefaults
     }
 
-    static var legacySuiteName: String { LegacyKeys.suiteName.rawValue }
-
-    /// The host-provided defaults first, mirroring `QNUserDefaultsStorage`,
-    /// which wrote every blob to both and read the custom one first.
-    private var sources: [UserDefaults] {
-        return [hostDefaults, legacyDefaults].compactMap { $0 }
-    }
-
     @discardableResult
-    func run() -> Outcome {
-        let legacySources: [UserDefaults] = sources
-        guard !legacySources.isEmpty else { return Outcome() }
-
+    func run(apiKey: String? = nil) -> Outcome {
+        let migration = LegacyDefaults.CacheMigration(host: hostDefaults, suite: legacyDefaults, apiKey: apiKey)
         var outcome = Outcome()
-        migrateProductPermissions(from: legacySources, into: &outcome)
-        migrateEntitlements(from: legacySources, into: &outcome)
+        do {
+            try migration.consume(LegacyKeys.productsPermissionsRelation.rawValue) { sources in
+                try migrateProductPermissions(from: sources, into: &outcome)
+                return !outcome.relationDecodeFailed
+            }
+        } catch {
+            logger.warning("Failed to store the migrated product mappings: " + error.message)
+        }
 
-        LegacyDefaults.remove(LegacyKeys.productsPermissionsRelation.rawValue, from: legacySources)
-        LegacyDefaults.remove(LegacyKeys.entitlements.rawValue, from: legacySources)
-        LegacyDefaults.remove(LegacyKeys.entitlementsTimestamp.rawValue, from: legacySources)
-        LegacyDefaults.remove(LegacyKeys.entitlementsTransferred.rawValue, from: legacySources)
+        do {
+            let metadata = [LegacyKeys.entitlementsTimestamp.rawValue, LegacyKeys.entitlementsTransferred.rawValue]
+            try migration.consume(LegacyKeys.entitlements.rawValue, metadata: metadata) { sources in
+                try migrateEntitlements(from: sources, into: &outcome)
+                return !outcome.entitlementsDecodeFailed
+            }
+        } catch {
+            logger.warning("Failed to store the migrated entitlements: " + error.message)
+        }
 
         if outcome != Outcome() {
             logger.info("Migrated the previous SDK generation's cache: \(outcome.migratedRelations) product mappings, \(outcome.migratedEntitlements) entitlements.")
@@ -108,43 +107,40 @@ struct LegacyEntitlementsMigration {
 
     // MARK: - Private
 
-    private func migrateProductPermissions(from sources: [UserDefaults], into outcome: inout Outcome) {
-        guard let data: Data = LegacyDefaults.data(forKey: LegacyKeys.productsPermissionsRelation.rawValue, in: sources) else { return }
+    private func migrateProductPermissions(from sources: [UserDefaults], into outcome: inout Outcome) throws {
+        let legacyKey = LegacyKeys.productsPermissionsRelation.rawValue
         // Never over an answer this SDK already has.
-        let existing: [String: [String]]? = try? localStorage.object(forKey: TargetKeys.productPermissions.rawValue, dataType: [String: [String]].self)
+        let key = TargetKeys.productPermissions.rawValue
+        let existing = try localStorage.object(forKey: key, dataType: [String: [String]].self)
         guard existing == nil else { return }
 
-        guard let root = Self.unarchivedRoot(from: data, classMappings: [:]) else {
-            outcome.relationDecodeFailed = true
-            return
-        }
-        guard let relations = root as? [String: [String]], !relations.isEmpty else {
+        guard let (relations, _) = LegacyDefaults.archive(
+            forKey: legacyKey, in: sources, as: [String: [String]].self, accepting: { !$0.isEmpty }
+        ) else {
             outcome.relationDecodeFailed = true
             return
         }
 
-        do {
-            try localStorage.set(relations, forKey: TargetKeys.productPermissions.rawValue)
-            outcome.migratedRelations = relations.count
-        } catch {
-            logger.warning("Failed to store the migrated product mappings: " + error.message)
+        try localStorage.set(relations, forKey: key)
+        guard try localStorage.object(forKey: key, dataType: [String: [String]].self) == relations else {
+            throw LegacyDefaults.UnverifiedWrite(key: key)
         }
+        outcome.migratedRelations = relations.count
     }
 
-    private func migrateEntitlements(from sources: [UserDefaults], into outcome: inout Outcome) {
-        guard let data: Data = LegacyDefaults.data(forKey: LegacyKeys.entitlements.rawValue, in: sources) else { return }
-        let existing: [String: Qonversion.Entitlement]? = try? localStorage.object(forKey: TargetKeys.entitlements.rawValue, dataType: [String: Qonversion.Entitlement].self)
+    private func migrateEntitlements(from sources: [UserDefaults], into outcome: inout Outcome) throws {
+        let legacyKey = LegacyKeys.entitlements.rawValue
+        let key = TargetKeys.entitlements.rawValue
+        let existing = try localStorage.object(forKey: key, dataType: [String: Qonversion.Entitlement].self)
         guard existing == nil else { return }
 
         let mappings: [String: AnyClass] = [
             "QONEntitlement": LegacyArchivedEntitlement.self,
             "QONTransaction": LegacyArchivedTransaction.self
         ]
-        guard let root = Self.unarchivedRoot(from: data, classMappings: mappings) else {
-            outcome.entitlementsDecodeFailed = true
-            return
-        }
-        guard let archived = root as? [String: LegacyArchivedEntitlement] else {
+        guard let (archived, source) = LegacyDefaults.archive(
+            forKey: legacyKey, in: sources, as: [String: LegacyArchivedEntitlement].self, classMappings: mappings
+        ) else {
             outcome.entitlementsDecodeFailed = true
             return
         }
@@ -160,41 +156,36 @@ struct LegacyEntitlementsMigration {
         }
         guard !migrated.isEmpty else { return }
 
+        // Publish the cache last. A retry can then always leave an existing
+        // cache alone, even if it has identical grants and no backend clock.
+        let timestampSources = [source] + sources.filter { $0 !== source }
+        let legacyTimestamp = LegacyDefaults.double(forKey: LegacyKeys.entitlementsTimestamp.rawValue, in: timestampSources)
+        let timestamp = legacyTimestamp > 0 ? legacyTimestamp : Date().timeIntervalSince1970
+        let clocks = [TargetKeys.entitlementsTimestamp.rawValue, TargetKeys.entitlementsBackendTimestamp.rawValue]
+        let previous = clocks.map { localStorage.double(forKey: $0) }
         do {
-            try localStorage.set(migrated, forKey: TargetKeys.entitlements.rawValue)
-            // The legacy cache only ever held backend answers, so its
-            // timestamp seeds both clocks this SDK keeps. A missing or
-            // nonsensical timestamp falls back to "now": the data is real, and
-            // the alternative is discarding it.
-            let legacyTimestamp: Double = LegacyDefaults.double(forKey: LegacyKeys.entitlementsTimestamp.rawValue, in: sources)
-            let timestamp: Double = legacyTimestamp > 0 ? legacyTimestamp : Date().timeIntervalSince1970
-            localStorage.set(double: timestamp, forKey: TargetKeys.entitlementsTimestamp.rawValue)
-            localStorage.set(double: timestamp, forKey: TargetKeys.entitlementsBackendTimestamp.rawValue)
-            outcome.migratedEntitlements = migrated.count
+            for clock in clocks {
+                localStorage.set(double: timestamp, forKey: clock)
+                guard localStorage.double(forKey: clock) == timestamp else {
+                    throw LegacyDefaults.UnverifiedWrite(key: clock)
+                }
+            }
+            try LegacyDefaults.storeVerified(migrated, forKey: key, in: localStorage)
         } catch {
-            logger.warning("Failed to store the migrated entitlements: " + error.message)
+            // Don't leave a backend clock for a later local-only cache. If
+            // only read-back failed, the published cache still needs its clocks.
+            if localStorage.data(forKey: key) == nil {
+                for (clock, oldValue) in zip(clocks, previous) where localStorage.double(forKey: clock) == timestamp {
+                    if oldValue == 0 {
+                        localStorage.removeObject(forKey: clock)
+                    } else {
+                        localStorage.set(double: oldValue, forKey: clock)
+                    }
+                }
+            }
+            throw error
         }
-    }
-
-    /// `NSKeyedArchiver.archivedDataWithRootObject:` (which is what wrote these
-    /// payloads) is the non-secure form, so secure coding has to be off and the
-    /// root read by key.
-    private static func unarchivedRoot(from data: Data, classMappings: [String: AnyClass]) -> Any? {
-        guard let unarchiver = try? NSKeyedUnarchiver(forReadingFrom: data) else { return nil }
-
-        unarchiver.requiresSecureCoding = false
-        for mapping in classMappings {
-            // Bound explicitly: destructuring the pair infers AnyClass, which
-            // the compiler warns about (and the house style asks for the
-            // annotation anyway).
-            let shimClass: AnyClass = mapping.value
-            unarchiver.setClass(shimClass, forClassName: mapping.key)
-        }
-
-        let root: Any? = unarchiver.decodeObject(forKey: NSKeyedArchiveRootObjectKey)
-        unarchiver.finishDecoding()
-
-        return root
+        outcome.migratedEntitlements = migrated.count
     }
 }
 
@@ -318,7 +309,7 @@ final class LegacyArchivedEntitlement: NSObject, NSCoding {
     }
 
     /// QONEntitlementSource: unknown -1, appStore 1, playStore 2, stripe 3,
-    /// manual 4 (there is no 0).
+    /// manual 4, Paddle 5 (there is no 0).
     static func source(from raw: Int) -> Qonversion.Entitlement.Source {
         switch raw {
         case 1:
@@ -329,6 +320,8 @@ final class LegacyArchivedEntitlement: NSObject, NSCoding {
             return .stripe
         case 4:
             return .manual
+        case 5:
+            return .paddle
         default:
             return .unknown
         }

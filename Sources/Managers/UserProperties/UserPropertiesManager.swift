@@ -23,6 +23,16 @@ fileprivate enum Constants: Int {
     // A forced send drains what was pending when it was called; the cap is what
     // bounds it when the storage keeps handing the same property back.
     case forceSendMaxRounds = 3
+    // The production limits, in bytes: a property over them is refused by the
+    // backend, and the refusal costs extra requests to isolate it.
+    case maxPropertyKeyBytes = 80
+    case maxPropertyValueBytes = 120
+    // Mirrors the gateway's v4MaxPropertiesCount: a request carrying more is
+    // refused as invalid_data, and a refusal is terminal.
+    case maxPropertiesPerBatch = 100
+    // One bad property in 100 costs at most 14 extra requests. Bound the
+    // scheduled work per chunk and leave unresolved properties for retry.
+    case maxRejectionSplitRequests = 32
 }
 
 // @unchecked: mutable state is guarded by stateLock; deps are thread-safe.
@@ -39,23 +49,45 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
 
     private let backgroundNotificationName: Notification.Name
 
-    /// Reads the AdServices attribution token. Throwing means "not right now"
-    /// — the caller retries; nil means this platform has no token to give.
+    /// Nil means this platform has no attribution token.
     typealias AttributionTokenReader = @Sendable () throws -> String?
+    typealias HandoffScheduler = @Sendable (@escaping @Sendable () async -> Void) -> Void
+    typealias PropertyScheduler = @Sendable (TimeInterval, @escaping @Sendable () async -> Void) -> Task<Void, Error>
+    typealias AttributionScheduler = @Sendable (TimeInterval, @escaping @Sendable () async -> Void) -> Void
 
-    /// When and how often the attribution token is read. ObjC parity: the read
-    /// happens off the caller's thread, a moment after launch, and a transient
-    /// AdServices failure costs a retry rather than the token.
-    struct AppleSearchAdsSchedule: Sendable {
-        let initialDelay: TimeInterval
-        let retryDelay: TimeInterval
-        let maxAttempts: Int
+    private static let attributionAttemptDelays: [TimeInterval] = [5, 30, 120, 600]
+    private static let unconditionalAttributionDelay: TimeInterval = 360
 
-        static let production = AppleSearchAdsSchedule(initialDelay: 5, retryDelay: 5, maxAttempts: 3)
-    }
+    /// The characters the production value contract refuses.
+    private static let forbiddenValueCharacters = CharacterSet(charactersIn: "\n\r\"'")
 
     private let attributionTokenReader: AttributionTokenReader
-    private let appleSearchAdsSchedule: AppleSearchAdsSchedule
+    private let scheduleAttribution: AttributionScheduler
+    private let onForceSendJoined: (@Sendable () -> Void)?
+    private let scheduleHandoff: HandoffScheduler
+    private let scheduleProperties: PropertyScheduler
+    private let now: @Sendable () -> Date
+    private var unconditionalAttributionScheduled = false
+
+    /// Bumped by every user switch and teardown. A scheduled pass owns the
+    /// storage only while the generation it started in is still current: a
+    /// bisection spans many round trips, and a switch landing between them
+    /// hands the storage to the incoming user.
+    private var identityGeneration: Int = 0
+
+    // A prepared transition can still be rejected by the user gate. Only a
+    // committed switch removes these values from normal retryable storage.
+    private struct PreparedHandoff {
+        let userId: String
+        // The UID is published before didChange clears the outgoing storage.
+        let incoming = UserPropertiesStorage()
+    }
+    private var preparedHandoff: PreparedHandoff?
+    private struct Handoff {
+        let properties: [Qonversion.UserProperty]
+        let inFlight: Task<Bool, Never>?
+    }
+    private var committedHandoffs: [String: [Handoff]] = [:]
 
     /// Kept so the observer can be removed: a token-less registration lives
     /// as long as the process does, even after the manager is gone.
@@ -82,10 +114,20 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
         notificationCenter: NotificationCenter = .default,
         backgroundNotificationName: Notification.Name = UserPropertiesManager.backgroundNotificationName,
         attributionTokenReader: @escaping AttributionTokenReader = UserPropertiesManager.adServicesAttributionToken,
-        appleSearchAdsSchedule: AppleSearchAdsSchedule = .production
+        scheduleAttribution: @escaping AttributionScheduler = UserPropertiesManager.scheduleAttributionAfterDelay,
+        scheduleHandoff: @escaping HandoffScheduler = { action in Task { await action() } },
+        onForceSendJoined: (@Sendable () -> Void)? = nil,
+        scheduleProperties: @escaping PropertyScheduler = { delay, action in
+            Task<Void, Error>.delayed(byTimeInterval: delay, operation: action)
+        },
+        now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.attributionTokenReader = attributionTokenReader
-        self.appleSearchAdsSchedule = appleSearchAdsSchedule
+        self.scheduleAttribution = scheduleAttribution
+        self.now = now
+        self.onForceSendJoined = onForceSendJoined
+        self.scheduleHandoff = scheduleHandoff
+        self.scheduleProperties = scheduleProperties
         self.requestProcessor = requestProcessor
         self.propertiesStorage = propertiesStorage
         self.delayCalculator = delayCalculator
@@ -194,17 +236,35 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
     }
 
     func collectAppleSearchAdsAttribution() {
-        let read: AttributionTokenReader = attributionTokenReader
-        let schedule: AppleSearchAdsSchedule = appleSearchAdsSchedule
+        scheduleAttributionAttempt(index: 0)
 
-        // The SDK documents this call for didFinishLaunchingWithOptions, so it
-        // returns at once: the AdServices read is blocking, goes to the
-        // network, and would otherwise stall the launch on the caller's thread.
-        Task { [weak self] in
-            await self?.collectAppleSearchAdsToken(reading: read, on: schedule)
+        stateLock.lock()
+        let needsUnconditionalAttempt = !unconditionalAttributionScheduled
+        unconditionalAttributionScheduled = true
+        stateLock.unlock()
+
+        if needsUnconditionalAttempt {
+            scheduleAttribution(Self.unconditionalAttributionDelay) { [weak self] in
+                _ = await self?.attributionAttemptNeedsRetry()
+            }
         }
     }
-    
+
+    @Sendable
+    private static func scheduleAttributionAfterDelay(_ delay: TimeInterval, action: @escaping @Sendable () async -> Void) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
+            Task { await action() }
+        }
+    }
+
+    private func scheduleAttributionAttempt(index: Int) {
+        guard Self.attributionAttemptDelays.indices.contains(index) else { return }
+        scheduleAttribution(Self.attributionAttemptDelays[index]) { [weak self] in
+            guard let self, await self.attributionAttemptNeedsRetry() else { return }
+            self.scheduleAttributionAttempt(index: index + 1)
+        }
+    }
+
     func userProperties() async throws -> Qonversion.UserProperties {
         try await userManager.obtainUser()
 
@@ -232,17 +292,30 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
             logger.warning("Invalid user property key \"" + key + "\" — the property is ignored.")
             return
         }
+        guard key.utf8.count <= Constants.maxPropertyKeyBytes.rawValue else {
+            logger.warning("User property key \"" + key + "\" is longer than \(Constants.maxPropertyKeyBytes.rawValue) bytes — the property is ignored.")
+            return
+        }
+        guard value.utf8.count <= Constants.maxPropertyValueBytes.rawValue else {
+            logger.warning("The value of the user property \"" + key + "\" is longer than \(Constants.maxPropertyValueBytes.rawValue) bytes — the property is ignored.")
+            return
+        }
+        guard value.rangeOfCharacter(from: Self.forbiddenValueCharacters) == nil else {
+            logger.warning("The value of the user property \"" + key + "\" contains a line break or a quote — the property is ignored.")
+            return
+        }
 
         let userProperty = Qonversion.UserProperty(key: key, value: value)
-        propertiesStorage.save(userProperty)
-
-        stateLock.lock()
-        let alreadyScheduled: Bool = sendingTask != nil
-        let delay: Int = sendPropertiesRetryDelay
-        stateLock.unlock()
-        guard !alreadyScheduled else { return }
-
-        scheduleSendingProperties(withDelay: delay)
+        stateLock.withLock {
+            if let preparedHandoff, preparedHandoff.userId != userIdProvider.getUserId() {
+                preparedHandoff.incoming.save(userProperty)
+                return
+            }
+            propertiesStorage.save(userProperty)
+            if sendingTask == nil {
+                scheduleSendingPropertiesLocked(withDelay: sendPropertiesRetryDelay)
+            }
+        }
     }
 
     func sendProperties(force: Bool) async throws {
@@ -263,6 +336,7 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
         var round: Int = 0
         while round < Constants.forceSendMaxRounds.rawValue {
             if let inFlight: Task<Bool, Never> = currentSendingTask() {
+                onForceSendJoined?()
                 _ = await inFlight.value
             }
 
@@ -281,82 +355,149 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
         }
     }
 
-    /// Which sender a post belongs to. The scheduled sender still owns its
-    /// batch in the storage and owns the retry ladder; the user-switch handoff
-    /// owns neither — it took its copy out before the switch and everything
-    /// left behind belongs to the incoming user.
-    private enum BatchOwner {
-        case scheduledSender
-        case userSwitchHandoff
-    }
-
-    /// One batch round trip. Returns false when the batch did not reach the
-    /// backend — the properties stay in the storage and a retry is scheduled.
-    private func performSend() async -> Bool {
-        let properties: [Qonversion.UserProperty] = propertiesStorage.all()
-        let userId: String = userIdProvider.getUserId()
-
+    private func performSend(generation: Int) async -> Bool {
+        let batch = stateLock.withLock { () -> (String, [Qonversion.UserProperty])? in
+            let userId = userIdProvider.getUserId()
+            guard generation == identityGeneration,
+                  preparedHandoff == nil || preparedHandoff?.userId == userId else { return nil }
+            return (userId, propertiesStorage.all())
+        }
+        guard let (userId, properties) = batch else { return false }
         guard !properties.isEmpty else { return true }
 
-        // The backend user must exist before any data is sent.
         do {
             try await userManager.obtainUser()
         } catch {
             logger.warning("Failed to obtain user before sending properties: " + error.message)
-            retrySendingProperties()
+            retrySendingProperties(generation: generation)
             return false
         }
 
-        // The uid only moves through a switch, and a switch claims the pending
-        // batch in userWillChange first: a moved uid means the batch is theirs.
-        guard userIdProvider.getUserId() == userId else { return true }
-
-        return await postBatch(properties, userId: userId, owner: .scheduledSender)
+        guard userIdProvider.getUserId() == userId else { return false }
+        return await postBatch(properties, userId: userId, generation: generation)
     }
 
-    /// The uid is a parameter, not a read of the provider: the user-switch
-    /// flush may outlive the switch and must post under the queuing user.
-    private func postBatch(_ properties: [Qonversion.UserProperty], userId: String, owner: BatchOwner) async -> Bool {
-        let items: RequestBodyArray = properties.map { ["key": $0.key, "value": $0.value] as RequestBodyDict }
-        let body: RequestBodyDict = ["properties": items]
-        let request = Request.sendProperties(userId: userId, body: body)
-        do {
-            let result: SendUserPropertiesResult? = try await requestProcessor.process(request: request, responseType: SendUserPropertiesResult.self)
-            result?.propertyErrors.forEach({ propertyError in
-                logger.error("Failed to save property " + propertyError.key + ": " + propertyError.error)
-            })
+    // V4 also returns invalid_data for a bad user_id, before inspecting
+    // properties. ApiError discards details[].field, so require independent
+    // evidence in the submitted chunk before splitting or dropping a singleton.
+    private func isPropertyRejection(_ error: Error, chunk: ArraySlice<Qonversion.UserProperty>, userId: String) -> Bool {
+        guard let error = error as? QonversionError,
+              error.type == .invalidRequest, error.backendStatusCode == 400,
+              error.apiType == "request", error.apiCode == "invalid_data",
+              (1...256).contains(userId.utf8.count),
+              !userId.utf8.contains(where: { $0 < 32 || $0 == 127 }) else { return false }
 
-            guard owner == .scheduledSender else { return true }
+        // Legacy stored values can predate the setter's key and value checks.
+        // Recheck each half, since a valid sibling can fail for a different reason.
+        return chunk.contains { property in
+            property.key.utf8.count > Constants.maxPropertyKeyBytes.rawValue ||
+            property.value.utf8.count > Constants.maxPropertyValueBytes.rawValue ||
+            property.key.range(of: "(?=.*[a-zA-Z])^[-a-zA-Z0-9_.:]+$", options: .regularExpression) == nil ||
+            property.value.rangeOfCharacter(from: Self.forbiddenValueCharacters) != nil
+        }
+    }
 
-            resetRetryState()
+    /// A nil generation denotes the outgoing user's detached snapshot. Only
+    /// the scheduled sender may clear storage or schedule a retry.
+    private func postBatch(_ properties: [Qonversion.UserProperty], userId: String, generation: Int?) async -> Bool {
+        let size = Constants.maxPropertiesPerBatch.rawValue
+        var needsRetry = false
+        var delivered = true
 
-            propertiesStorage.clear(properties: properties)
+        for start in stride(from: 0, to: properties.count, by: size) {
+            let end = min(start + size, properties.count)
+            var pending = [properties[start..<end]]
+            var attemptsLeft = 1 + Constants.maxRejectionSplitRequests.rawValue
 
-            // Properties set while the batch was in flight.
-            if !propertiesStorage.all().isEmpty {
-                scheduleSendingProperties(withDelay: Constants.sendPropertiesMinDelaySec.rawValue)
+            while let chunk = pending.popLast() {
+                if let generation {
+                    guard stateLock.withLock({ generation == identityGeneration }) else { return false }
+                    if attemptsLeft == 0 {
+                        needsRetry = true
+                        break
+                    }
+                    attemptsLeft -= 1
+                }
+
+                do {
+                    try await postChunk(chunk, userId: userId)
+                } catch {
+                    guard isPropertyRejection(error, chunk: chunk, userId: userId) else {
+                        if let generation {
+                            retrySendingProperties(generation: generation)
+                            return false
+                        }
+                        // A handoff has no retry. Still try every remaining
+                        // half and chunk unless the processor latched auth.
+                        logger.error("Failed to send previous user's properties: " + chunk.map(\.key).joined(separator: ", "))
+                        if (error as? QonversionError)?.type == .critical { return false }
+                        delivered = false
+                        continue
+                    }
+
+                    // Depth-first splitting makes progress even within the
+                    // retry budget. A handoff can visit at most 2n-1 nodes.
+                    if chunk.count > 1 {
+                        let middle = chunk.startIndex + chunk.count / 2
+                        pending.append(chunk[middle...])
+                        pending.append(chunk[..<middle])
+                        continue
+                    }
+                    delivered = false
+                    logger.error("Qonversion rejected user property " + chunk[chunk.startIndex].key + ", it is dropped.")
+                }
+
+                // A switch can land during any post. Check and clear in one
+                // critical section so an identical incoming value survives.
+                if let generation {
+                    stateLock.withLock {
+                        if generation == identityGeneration {
+                            propertiesStorage.clear(properties: Array(chunk))
+                        }
+                    }
+                }
             }
+        }
 
-            return true
-        } catch {
-            if owner == .scheduledSender {
-                retrySendingProperties()
-            }
+        guard let generation else { return delivered }
+        if needsRetry {
+            retrySendingProperties(generation: generation)
             return false
+        }
+
+        return stateLock.withLock {
+            guard generation == identityGeneration else { return false }
+            sendPropertiesRetryCount = 0
+            sendPropertiesRetryDelay = Constants.sendPropertiesMinDelaySec.rawValue
+            if !propertiesStorage.all().isEmpty {
+                scheduleSendingPropertiesLocked(withDelay: sendPropertiesRetryDelay)
+            }
+            return delivered
+        }
+    }
+
+    private func postChunk(_ chunk: ArraySlice<Qonversion.UserProperty>, userId: String) async throws {
+        let items: RequestBodyArray = chunk.map { ["key": $0.key, "value": $0.value] as RequestBodyDict }
+        let request = Request.sendProperties(userId: userId, body: ["properties": items])
+        let result = try await requestProcessor.process(request: request, responseType: SendUserPropertiesResult.self)
+        for propertyError in result.propertyErrors {
+            logger.error("Failed to save property " + propertyError.key + ": " + propertyError.error)
         }
     }
 
     func clearDelayedProperties() {
-        stateLock.lock()
-        // Nothing pending is owed to anybody any more: stop the delay timer and
-        // the round trip that would post the dropped batch.
+        stateLock.withLock { clearDelayedPropertiesLocked() }
+    }
+
+    private func clearDelayedPropertiesLocked() {
+        preparedHandoff = nil
+        // Invalidate even a post that completes despite cancellation.
+        identityGeneration += 1
         sendingTask?.cancel()
         sendingTask = nil
         sendingInFlight?.cancel()
         sendPropertiesRetryCount = 0
         sendPropertiesRetryDelay = Constants.sendPropertiesMinDelaySec.rawValue
-        stateLock.unlock()
-
         propertiesStorage.clear()
     }
 
@@ -366,36 +507,53 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
 
 extension UserPropertiesManager: UserChangedObserver {
 
-    /// Synchronous handoff, not a flush: the snapshot below owns its uid and
-    /// its batch, so a post arriving arbitrarily late cannot misattribute them.
     func userWillChange() async {
-        let outgoingUserId: String = userIdProvider.getUserId()
-        let outgoingBatch: [Qonversion.UserProperty] = propertiesStorage.all()
-        guard !outgoingBatch.isEmpty else { return }
-
-        // The new user starts clean; the scheduled sender reads the storage,
-        // never this snapshot, so it cannot post the batch a second time.
-        propertiesStorage.clear(properties: outgoingBatch)
-
-        // Retains self on purpose: this task is the only thing left that can
-        // deliver the batch.
-        Task {
-            // Trade-off: waiting keeps the posts from interleaving, at the cost
-            // of re-sending the overlap — idempotent, same keys and same uid.
-            if let inFlight: Task<Bool, Never> = self.currentSendingTask() {
-                _ = await inFlight.value
+        let generation = stateLock.withLock { identityGeneration }
+        let outgoingUserId = userIdProvider.getUserId()
+        stateLock.withLock {
+            guard generation == identityGeneration, outgoingUserId == userIdProvider.getUserId() else { return }
+            if preparedHandoff?.userId != outgoingUserId {
+                preparedHandoff = PreparedHandoff(userId: outgoingUserId)
             }
-
-            // No user gate on purpose: both call sites run after user creation.
-            // One attempt on purpose: a retry ladder would outlive its relevance.
-            _ = await self.postBatch(outgoingBatch, userId: outgoingUserId, owner: .userSwitchHandoff)
         }
     }
 
-    /// Anything queued after the handoff and before the switch completed is
-    /// dropped: it may not be posted under the uid the SDK just switched to.
     func userDidChange() {
-        clearDelayedProperties()
+        let userToDrain = stateLock.withLock { () -> String? in
+            let prepared = preparedHandoff
+            let batch = propertiesStorage.all()
+            clearDelayedPropertiesLocked()
+            guard let prepared else { return nil }
+            let incoming = prepared.incoming.all()
+            if !incoming.isEmpty {
+                incoming.forEach(propertiesStorage.save)
+                scheduleSendingPropertiesLocked(withDelay: sendPropertiesRetryDelay)
+            }
+            // Any outgoing writes after preparation are still in the live batch.
+            // Values acknowledged before the switch have already been removed.
+            guard !batch.isEmpty else { return nil }
+            let startDrain = committedHandoffs[prepared.userId] == nil
+            committedHandoffs[prepared.userId, default: []].append(Handoff(properties: batch, inFlight: sendingInFlight))
+            return startDrain ? prepared.userId : nil
+        }
+        if let userToDrain {
+            scheduleHandoff { await self.drainHandoffs(for: userToDrain) }
+        }
+    }
+
+    private func drainHandoffs(for userId: String) async {
+        // Keep the entry while posting, even when the queue is empty: another
+        // handoff for this UID must join this drain, never start a second one.
+        while let batch = stateLock.withLock({ () -> Handoff? in
+            guard committedHandoffs[userId]?.isEmpty == false else {
+                committedHandoffs.removeValue(forKey: userId)
+                return nil
+            }
+            return committedHandoffs[userId]?.removeFirst()
+        }) {
+            _ = await batch.inFlight?.value
+            _ = await postBatch(batch.properties, userId: userId, generation: nil)
+        }
     }
 }
 
@@ -403,27 +561,39 @@ extension UserPropertiesManager: UserChangedObserver {
 
 extension UserPropertiesManager {
 
-    /// Waits out the schedule's delay, then reads the token, retrying a
-    /// transient AdServices failure up to the attempt budget. ObjC parity:
-    /// the token is not available the instant the app launches.
-    func collectAppleSearchAdsToken(reading read: @escaping AttributionTokenReader, on schedule: AppleSearchAdsSchedule) async {
-        var delay: TimeInterval = schedule.initialDelay
-        for _ in 0..<max(schedule.maxAttempts, 1) {
-            if delay > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+    private func attributionAttemptNeedsRetry() async -> Bool {
+        let token: String
+        let requestedAt: TimeInterval
+        do {
+            guard let value = try await readAttributionToken(attributionTokenReader) else {
+                logger.warning(LoggerInfoMessages.unableToCollectAppleSearchAdsAttribution.rawValue)
+                return false
             }
-            guard !Task.isCancelled else { return }
+            guard !value.isEmpty else { return true }
+            token = value
+            // Exclude the time spent waiting for AdServices to return a token.
+            requestedAt = now().timeIntervalSince1970
+        } catch {
+            logger.error("\(LoggerInfoMessages.failedToCollectAppleSearchAdsAttribution.rawValue) \(error)")
+            // AAAttribution's networkError and internalError are transient.
+            let code = (error as NSError).code
+            return code == 1 || code == 2
+        }
 
-            let requestedAt: TimeInterval = Date().timeIntervalSince1970
-            do {
-                guard let token: String = try await readAttributionToken(read), !token.isEmpty else {
-                    return logger.warning(LoggerInfoMessages.unableToCollectAppleSearchAdsAttribution.rawValue)
-                }
-
-                return processRequest(with: token, requestedAt: requestedAt)
-            } catch {
-                logger.error("\(LoggerInfoMessages.failedToCollectAppleSearchAdsAttribution.rawValue) \(error)")
-                delay = schedule.retryDelay
+        do {
+            try await sendAppleSearchAdsToken(token, requestedAt: requestedAt)
+            logger.info(LoggerInfoMessages.appleSearchAdsAttributionRequestSucceeded.rawValue)
+            return false
+        } catch {
+            logger.error("\(LoggerInfoMessages.appleSearchAdsAttributionRequestFailed.rawValue) \(error)")
+            guard let requestError = error as? QonversionError,
+                  requestError.type == .networkConnectionFailed,
+                  let transportError = requestError.error as? URLError else { return false }
+            switch transportError.code {
+            case .notConnectedToInternet, .callIsActive, .networkConnectionLost, .dataNotAllowed, .timedOut:
+                return true
+            default:
+                return false
             }
         }
     }
@@ -442,18 +612,6 @@ extension UserPropertiesManager {
         }
     }
 
-    func processRequest(with token: String, requestedAt: TimeInterval = Date().timeIntervalSince1970) {
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                try await self.sendAppleSearchAdsToken(token, requestedAt: requestedAt)
-                self.logger.info(LoggerInfoMessages.appleSearchAdsAttributionRequestSucceeded.rawValue)
-            } catch {
-                self.logger.error("\(LoggerInfoMessages.appleSearchAdsAttributionRequestFailed.rawValue) \(error)")
-            }
-        }
-    }
-
     /// `requested_at` must be the moment the token was obtained: the backend
     /// matches it against the attribution window.
     func sendAppleSearchAdsToken(_ token: String, requestedAt: TimeInterval = Date().timeIntervalSince1970) async throws {
@@ -466,11 +624,8 @@ extension UserPropertiesManager {
         do {
             try await userManager.obtainUser()
         } catch {
-            // The request is sent anyway. An offline launch is exactly the
-            // attribution window ASA exists for, the token is minted once per
-            // install and is never re-readable, and the only durable place it
-            // can wait is the offline replay queue — which RequestProcessor
-            // fills from requests it could not deliver.
+            // The attribution request can still be submitted for the persisted
+            // uid and queued for replay if the transport remains unavailable.
             logger.warning("Failed to obtain user before sending the Apple Search Ads token: " + error.message)
         }
 
@@ -478,14 +633,11 @@ extension UserPropertiesManager {
         let _: EmptyApiResponse = try await requestProcessor.process(request: request, responseType: EmptyApiResponse.self)
     }
     
-    private func scheduleSendingProperties(withDelay delaySec: Int) {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-
+    private func scheduleSendingPropertiesLocked(withDelay delaySec: Int) {
         // A retry supersedes a schedule left over from setProperty.
         sendingTask?.cancel()
 
-        sendingTask = Task<Void, Error>.delayed(byTimeInterval: TimeInterval(delaySec)) {
+        sendingTask = scheduleProperties(TimeInterval(delaySec)) {
             self.clearScheduledTask()
             do {
                 try await self.sendProperties()
@@ -513,13 +665,14 @@ extension UserPropertiesManager {
         sendingTask?.cancel()
         sendingTask = nil
 
+        let generation = identityGeneration
         let task = Task<Bool, Never> { [weak self] () -> Bool in
             guard let self else { return false }
             // Cleared before the value reaches the awaiters, so a forced send
             // resuming right after can start the next round.
-            defer { self.clearSendingInFlight() }
+            defer { self.clearSendingInFlight(generation: generation) }
 
-            return await self.performSend()
+            return await self.performSend(generation: generation)
         }
         sendingInFlight = task
 
@@ -532,21 +685,24 @@ extension UserPropertiesManager {
         return sendingInFlight
     }
 
-    private func clearSendingInFlight() {
+    private func clearSendingInFlight(generation: Int) {
         stateLock.lock()
         defer { stateLock.unlock() }
         sendingInFlight = nil
+
+        // The incoming user's timer may have fired while this cancelled post
+        // still held the slot. Same-user posts own their own retry budget.
+        if generation != identityGeneration, sendingTask == nil, !propertiesStorage.all().isEmpty {
+            scheduleSendingPropertiesLocked(withDelay: sendPropertiesRetryDelay)
+        }
     }
 
-    private func resetRetryState() {
+    private func retrySendingProperties(generation: Int) {
         stateLock.lock()
-        defer { stateLock.unlock() }
-        sendPropertiesRetryCount = 0
-        sendPropertiesRetryDelay = Constants.sendPropertiesMinDelaySec.rawValue
-    }
-
-    private func retrySendingProperties() {
-        stateLock.lock()
+        guard generation == identityGeneration else {
+            stateLock.unlock()
+            return
+        }
         sendPropertiesRetryCount += 1
         guard sendPropertiesRetryCount <= Constants.sendPropertiesMaxRetries.rawValue else {
             sendPropertiesRetryCount = 0
@@ -556,8 +712,7 @@ extension UserPropertiesManager {
             return
         }
         sendPropertiesRetryDelay = delayCalculator.countDelay(minDelay: Constants.sendPropertiesMinDelaySec.rawValue, retriesCount: sendPropertiesRetryCount)
-        let delay: Int = sendPropertiesRetryDelay
+        scheduleSendingPropertiesLocked(withDelay: sendPropertiesRetryDelay)
         stateLock.unlock()
-        scheduleSendingProperties(withDelay: delay)
     }
 }

@@ -10,7 +10,8 @@ import Foundation
 // @unchecked: lock-guarded over thread-safe UserDefaults.
 class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
 
-    /// Bounds UserDefaults growth; the oldest requests are dropped first.
+    /// Applies to auxiliary traffic only. A paid consumable may have no
+    /// second source once the host has finished the StoreKit transaction.
     static let maxStoredRequests = 50
 
     let userDefaults: UserDefaults
@@ -18,7 +19,10 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
 
     // append (live failures) and remove (replay) run concurrently; the
     // fetch-mutate-persist sequence must be atomic to avoid lost updates.
-    private let lock = NSLock()
+    // Migration can overlap a queue writer from another SDK instance.
+    // UserDefaults protects individual operations, not read-modify-write.
+    static let persistenceLock = NSLock()
+    private var lock: NSLock { Self.persistenceLock }
 
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -40,10 +44,20 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        guard _cleanGeneration == generation else { return }
+        guard request.isPurchaseReport || _cleanGeneration == generation else { return }
 
         var requests: [StoredRequest] = fetchStoredRequests()
-        if let dedupKey = request.dedupKey, let index = requests.firstIndex(where: { $0.dedupKey == dedupKey }) {
+        if let dedupKey = request.dedupKey, let index = requests.firstIndex(where: {
+            $0.dedupKey == dedupKey && (!request.isPurchaseReport || $0.purchaseUserId == request.purchaseUserId)
+        }) {
+            if request.isPurchaseReport {
+                if let updated = requests[index].addingPrerequisites(from: request) {
+                    requests[index] = updated
+                    persist(requests)
+                }
+                return
+            }
+
             // Device and attribution keys identify the RESOURCE, not the
             // payload, so a second append under the same key is usually a
             // fresher state (an IDFA collected after the first failure) that
@@ -59,8 +73,11 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
         }
 
         requests.append(request)
-        if requests.count > Self.maxStoredRequests {
-            requests.removeFirst(requests.count - Self.maxStoredRequests)
+        if !request.isPurchaseReport && requests.count > Self.maxStoredRequests {
+            let auxiliary = requests.indices.filter { !requests[$0].isPurchaseReport }
+            for index in auxiliary.dropLast(Self.maxStoredRequests).reversed() {
+                requests.remove(at: index)
+            }
         }
 
         persist(requests)
@@ -81,12 +98,12 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        guard _cleanGeneration == generation else { return }
+        guard request.isPurchaseReport || _cleanGeneration == generation else { return }
 
         var requests: [StoredRequest] = fetchStoredRequests()
-        guard let index = requests.firstIndex(of: request) else { return }
+        guard let index = requests.firstIndex(where: { $0.matchesReplay(request) }) else { return }
 
-        requests[index] = replacement
+        requests[index] = replacement.addingPrerequisites(from: requests[index]) ?? replacement
         persist(requests)
     }
 
@@ -95,7 +112,7 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
         defer { lock.unlock() }
 
         var requests: [StoredRequest] = fetchStoredRequests()
-        guard let index = requests.firstIndex(of: request) else { return }
+        guard let index = requests.firstIndex(where: { $0.matchesReplay(request) }) else { return }
 
         requests.remove(at: index)
         persist(requests)
@@ -118,7 +135,12 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
         defer { lock.unlock() }
 
         _cleanGeneration += 1
-        userDefaults.removeObject(forKey: storeKey)
+        let purchases = fetchStoredRequests().filter(\.isPurchaseReport)
+        if purchases.isEmpty {
+            userDefaults.removeObject(forKey: storeKey)
+        } else {
+            persist(purchases)
+        }
     }
 
     private func fetchStoredRequests() -> [StoredRequest] {
@@ -128,5 +150,22 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
         }
 
         return requests
+    }
+}
+
+extension StoredRequest {
+    /// Only a new user-creation prerequisite can change the stored copy
+    /// while this send is in flight. Never match a different payload, UID,
+    /// trigger or a later attempt, even under the same transaction key.
+    fileprivate func matchesReplay(_ sent: StoredRequest) -> Bool {
+        self == sent || (sent.isPurchaseReport && sent.addingPrerequisites(from: self) == self)
+    }
+
+    /// A duplicate may establish a missing user dependency, but cannot
+    /// replace the original proof, attribution or delivery attempt.
+    func addingPrerequisites(from duplicate: StoredRequest) -> StoredRequest? {
+        guard duplicate.requiresUserCreation, !requiresUserCreation else { return nil }
+        return StoredRequest(url: url, method: method, body: body, dedupKey: dedupKey, trigger: trigger,
+                             attempt: attempt, transactionId: transactionId, requiresUserCreation: true)
     }
 }

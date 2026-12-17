@@ -17,6 +17,7 @@ fileprivate enum Constants: String {
 final class EntitlementsManager: EntitlementsManagerInterface, @unchecked Sendable {
 
     private let lock = NSLock()
+    private var transactionAccess: TransactionAccess { TransactionAccess(localStorage: localStorage) }
 
     /// Bumped on every user switch: a fetch that started for the previous user
     /// must not persist its (stale) entitlements for the new one.
@@ -67,7 +68,12 @@ final class EntitlementsManager: EntitlementsManagerInterface, @unchecked Sendab
         let generation: Int = currentGeneration()
         let context: LocalCalculationContext = await localCalculationContext(for: transactions)
 
-        return localFallbackEntitlements(for: transactions, context: context, generation: generation) ?? [:]
+        return localFallbackEntitlements(for: transactions, context: context, generation: generation)?.grants ?? [:]
+    }
+
+    func storeEntitlements(for transactions: [Qonversion.Transaction]) async -> [String: Qonversion.Entitlement] {
+        let context = await localCalculationContext(for: transactions, includeCachedRevocations: false)
+        return storeEntitlements(for: transactions, products: productsDataSource.cachedProducts(), context: context)
     }
 
     func entitlements() async throws -> [String: Qonversion.Entitlement] {
@@ -101,6 +107,11 @@ final class EntitlementsManager: EntitlementsManagerInterface, @unchecked Sendab
 
         return try await task.value
     }
+}
+
+private struct LocalGrantSource {
+    let id: String
+    let originalId: String?
 }
 
 // MARK: - Private resolution
@@ -166,12 +177,13 @@ private extension EntitlementsManager {
             // plus local calculation; the error surfaces only with nothing to serve.
             let transactions: [Qonversion.Transaction] = await storeKitFacade.currentEntitlements()
             let context: LocalCalculationContext = await localCalculationContext(for: transactions)
-            // A rejected persist means the user changed mid-run: the merge
-            // describes the previous user, so the original failure surfaces instead.
-            guard let fallback: [String: Qonversion.Entitlement] = localFallbackEntitlements(for: transactions, context: context, generation: generation) else { throw error }
-            guard !fallback.isEmpty else { throw error }
+            // A local result can be served only for a stable user and purchase owner.
+            guard let fallback = localFallbackEntitlements(for: transactions, context: context, generation: generation) else { throw error }
+            // A refusal only settles that transaction. A different purchase
+            // may still be unresolved because its mapping is unavailable.
+            guard !fallback.grants.isEmpty || fallback.allExcluded else { throw error }
 
-            return ResolvedEntitlements(entitlements: fallback, source: .localCalculation)
+            return ResolvedEntitlements(entitlements: fallback.grants, source: .localCalculation)
         }
     }
 
@@ -183,14 +195,17 @@ private extension EntitlementsManager {
         return try await resolve(attemptsLeft: attemptsLeft - 1)
     }
 
-    /// The cached BACKEND answer while it is still fresh, unfiltered. nil when
+    /// The cached backend answer, excluding contradicted grants. nil when
     /// there is none, when it is stale, or when it holds an entitlement active
     /// past its own expiration (ObjC parity: QNProductCenterManager.m:597-605).
     func freshBackendEntitlements() -> [String: Qonversion.Entitlement]? {
+        lock.lock()
+        defer { lock.unlock() }
+
         let backendTimestamp: TimeInterval = normalizedTimestamp(forKey: Constants.backendTimestampKey.rawValue)
         guard backendTimestamp > 0, Date().timeIntervalSince1970 - backendTimestamp <= Self.freshCacheLifetime else { return nil }
 
-        guard let stored: [String: Qonversion.Entitlement] = storedEntitlements() else { return nil }
+        guard let (stored, sources) = storedEntitlements() else { return nil }
 
         let now = Date()
         let holdsAnExpiredGrant: Bool = stored.values.contains { entitlement in
@@ -200,7 +215,9 @@ private extension EntitlementsManager {
         }
         guard !holdsAnExpiredGrant else { return nil }
 
-        return stored
+        let access = transactionAccess.snapshot()
+        let userId = userIdProvider.getUserId()
+        return stored.filter { access.allows($0.value, localSources: sources, userId: userId) }
     }
 }
 
@@ -215,11 +232,13 @@ extension EntitlementsManager: UserChangedObserver {
         defer { lock.unlock() }
 
         cacheGeneration += 1
+        transactionAccess.userDidChange()
         // The resolution in flight belongs to the previous user: the next
         // caller must start its own. The ticket is deliberately left alone —
         // only the next caller taking the slot over revokes the run's claim.
         _resolutionTask = nil
         localStorage.removeObject(forKey: Constants.entitlementsKey.rawValue)
+        localStorage.removeObject(forKey: TransactionAccess.localGrantsKey)
         localStorage.removeObject(forKey: Constants.entitlementsTimestampKey.rawValue)
         localStorage.removeObject(forKey: Constants.backendTimestampKey.rawValue)
     }
@@ -245,7 +264,7 @@ private extension EntitlementsManager {
         let revokedTransactions: [Qonversion.Transaction]
     }
 
-    func localCalculationContext(for transactions: [Qonversion.Transaction]) async -> LocalCalculationContext {
+    func localCalculationContext(for transactions: [Qonversion.Transaction], includeCachedRevocations: Bool = true) async -> LocalCalculationContext {
         // Loaded on demand: a launch that failed to fetch the mapping (or never
         // tried, as Analytics mode used to) must not leave the offline
         // calculation dead for the rest of the session.
@@ -263,7 +282,7 @@ private extension EntitlementsManager {
 
         // A refund can only contradict an entitlement that was persisted before
         // it; with an empty cache there is nothing to correct.
-        let hasCachedEntitlements: Bool = storedEntitlements()?.isEmpty == false
+        let hasCachedEntitlements: Bool = includeCachedRevocations && storedEntitlements()?.grants.isEmpty == false
         let revokedTransactions: [Qonversion.Transaction] = hasCachedEntitlements ? await storeKitFacade.revokedTransactions() : []
 
         return LocalCalculationContext(
@@ -273,20 +292,53 @@ private extension EntitlementsManager {
         )
     }
 
-    /// nil means the persist was rejected by a user change — the result
-    /// describes somebody else and must not be served.
-    func localFallbackEntitlements(
+    func storeEntitlements(
         for transactions: [Qonversion.Transaction],
-        context: LocalCalculationContext,
-        generation: Int
-    ) -> [String: Qonversion.Entitlement]? {
-        let products: [Qonversion.Product] = productsDataSource.cachedProducts()
-        let calculated = EntitlementsCalculator.calculate(
+        products: [Qonversion.Product],
+        context: LocalCalculationContext
+    ) -> [String: Qonversion.Entitlement] {
+        return EntitlementsCalculator.calculate(
             transactions: transactions,
             products: products,
             mapping: context.mapping,
             gracePeriodExpirations: context.gracePeriodExpirations
         )
+    }
+
+    /// Returns nil if the session changed or ongoing ownership updates
+    /// prevent committing a consistent result.
+    func localFallbackEntitlements(
+        for transactions: [Qonversion.Transaction],
+        context: LocalCalculationContext,
+        generation: Int,
+        retryOnAccessChange: Bool = true
+    ) -> (grants: [String: Qonversion.Entitlement], allExcluded: Bool)? {
+        let products = productsDataSource.cachedProducts()
+        let access = transactionAccess.snapshot()
+        let userId = userIdProvider.getUserId()
+        var allowed: [Qonversion.Transaction] = []
+        var allExcluded = !transactions.isEmpty
+        for transaction in transactions {
+            let decision = access.decision(for: transaction, userId: userId)
+            if decision == .allowed { allowed.append(transaction) }
+            if decision != .excluded { allExcluded = false }
+        }
+        // The calculator returns the winning transaction ID per permission.
+        // Keep its subscription chain so a later transfer of the original
+        // purchase also governs cached renewals, even without StoreKit data.
+        var originals: [String: String] = [:]
+        for transaction in transactions {
+            if let id = transaction.id, let original = transaction.originalId, id != original {
+                originals[id] = original
+            }
+        }
+        var calculatedSources: [String: LocalGrantSource] = [:]
+        let calculated = EntitlementsCalculator.calculate(
+            transactions: allowed, products: products, mapping: context.mapping,
+            gracePeriodExpirations: context.gracePeriodExpirations
+        ) { permission, transactionId in
+            calculatedSources[permission] = transactionId.map { LocalGrantSource(id: $0, originalId: originals[$0]) }
+        }
         // The local calculation cannot express a refund — it just stops
         // producing the entitlement — so a copy persisted before the refund
         // would survive the merge and keep a refunded user premium offline.
@@ -295,22 +347,87 @@ private extension EntitlementsManager {
             products: products,
             mapping: context.mapping
         )
-        let uncontradicted = (storedEntitlements() ?? [:]).filter { !revokedIds.contains($0.key) }
+        // Old cached StoreKit grants may lack transaction IDs. Match those
+        // through their product, leaving independent sources and purchases alone.
+        let excluded = transactions.filter { access.excludes($0.id, userId: userId) }
+        let excludedStoreIds = Set(excluded.map(\.productId))
+        let excludedProducts = Set(products.filter { excludedStoreIds.contains($0.storeId) }.map(\.qonversionId))
+        let excludedPermissions = Set(excludedProducts.flatMap { context.mapping[$0] ?? [] })
+        let (cached, storedSources) = storedEntitlements() ?? ([:], nil)
+        // Older caches only carry the renewal ID. Recover the chain when
+        // verified StoreKit history is available, before filtering the grant.
+        let cachedSources = storedSources?.mapValues { source in
+            LocalGrantSource(id: source.id, originalId: source.originalId ?? originals[source.id])
+        }
+        let uncontradicted = cached.filter { id, grant in
+            guard !revokedIds.contains(id), access.allows(grant, localSources: cachedSources, userId: userId) else { return false }
+            guard grant.source == .appStore || grant.source == .unknown,
+                  cachedSources?[id] == nil, grant.transactions.isEmpty else { return true }
+            if let product = grant.productId { return !excludedProducts.contains(product) }
+            return !excludedPermissions.contains(id)
+        }
 
         // Persisted UNFILTERED: the expiry filter decides what is served, never
         // what is kept, or entitlements the SDK cannot regenerate locally
         // (stripe, manual) would be lost the first time the backend is down.
         // A re-purchase comes back through `calculated`, which merges on top.
-        let merged = EntitlementsCalculator.merge(calculated, into: uncontradicted)
-        guard persist(merged, ifGenerationIs: generation, isBackendAnswer: false) else { return nil }
+        // Preserve the transaction ID only while this particular local grant
+        // wins the merge. It must not be attributed to an independent grant.
+        var sources = (cachedSources ?? [:]).filter { uncontradicted[$0.key] != nil }
+        let merged = EntitlementsCalculator.merge(calculated, into: uncontradicted) { id in
+            sources[id] = calculatedSources[id]
+        }
+        guard persist(merged, ifGenerationIs: generation, isBackendAnswer: false, localSources: sources, expectedAccess: access) else {
+            // A refusal or transfer can arrive on the same account. Reuse the
+            // StoreKit context and recompute once, keeping independent grants.
+            guard retryOnAccessChange, currentGeneration() == generation else { return nil }
+            return localFallbackEntitlements(for: transactions, context: context, generation: generation, retryOnAccessChange: false)
+        }
 
-        return servable(merged)
+        return (servable(merged), allExcluded)
+    }
+
+    /// Keep the dictionary readable as [String: Entitlement] by migration code.
+    /// An explicit null means this grant has no local transaction. Only older
+    /// caches omit the field and need the separate Swift index, if present.
+    struct CachedGrant: Codable {
+        private enum CodingKeys: String, CodingKey {
+            case localTransactionId = "sdk_local_transaction_id"
+            case localOriginalId = "sdk_local_original_transaction_id"
+        }
+
+        let grant: Qonversion.Entitlement
+        let source: LocalGrantSource?
+        let isLegacy: Bool
+
+        init(grant: Qonversion.Entitlement, source: LocalGrantSource?) {
+            self.grant = grant
+            self.source = source
+            isLegacy = false
+        }
+
+        init(from decoder: Decoder) throws {
+            grant = try Qonversion.Entitlement(from: decoder)
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            isLegacy = !container.contains(.localTransactionId)
+            let originalId = try container.decodeIfPresent(String.self, forKey: .localOriginalId)
+            source = try container.decodeIfPresent(String.self, forKey: .localTransactionId).map {
+                LocalGrantSource(id: $0, originalId: originalId)
+            }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            try grant.encode(to: encoder)
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(source?.id, forKey: .localTransactionId)
+            try container.encodeIfPresent(source?.originalId, forKey: .localOriginalId)
+        }
     }
 
     /// The persisted entitlements, as they were written. Honors the configured
     /// cache lifetime — past it there is nothing to serve at all.
-    func storedEntitlements() -> [String: Qonversion.Entitlement]? {
-        guard let cached = try? localStorage.object(forKey: Constants.entitlementsKey.rawValue, dataType: [String: Qonversion.Entitlement].self) else {
+    func storedEntitlements() -> (grants: [String: Qonversion.Entitlement], sources: [String: LocalGrantSource]?)? {
+        guard let cached = try? localStorage.object(forKey: Constants.entitlementsKey.rawValue, dataType: [String: CachedGrant].self) else {
             return nil
         }
 
@@ -322,7 +439,15 @@ private extension EntitlementsManager {
             return nil
         }
 
-        return cached
+        let grants = cached.mapValues(\.grant)
+        if cached.values.allSatisfy(\.isLegacy) {
+            return (grants, transactionAccess.localGrantSources()?.mapValues {
+                LocalGrantSource(id: $0, originalId: nil)
+            })
+        }
+        // A mixed snapshot cannot reliably attribute App Store grants.
+        guard !cached.values.contains(where: \.isLegacy) else { return (grants, nil) }
+        return (grants, cached.compactMapValues(\.source))
     }
 
     /// A stored timestamp, with one from the FUTURE rewritten to just outside
@@ -356,17 +481,28 @@ private extension EntitlementsManager {
         }
     }
 
-    /// The generation check and the write are one step: a user switch between
-    /// them would resurrect the previous user's entitlements. false means the
-    /// write was refused — the caller must not serve the value.
+    /// Check the session and, for local grants, the ownership used in the
+    /// calculation. Neither can change between the check and the cache write.
     @discardableResult
-    func persist(_ entitlements: [String: Qonversion.Entitlement], ifGenerationIs generation: Int, isBackendAnswer: Bool) -> Bool {
+    func persist(_ entitlements: [String: Qonversion.Entitlement], ifGenerationIs generation: Int, isBackendAnswer: Bool, localSources: [String: LocalGrantSource] = [:], expectedAccess: TransactionAccess.State? = nil) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard generation == cacheGeneration else { return false }
+        if let expectedAccess {
+            return transactionAccess.withUnchangedState(expectedAccess) {
+                writeEntitlements(entitlements, isBackendAnswer: isBackendAnswer, localSources: localSources)
+            }
+        }
+        writeEntitlements(entitlements, isBackendAnswer: isBackendAnswer, localSources: localSources)
+        return true
+    }
 
+    private func writeEntitlements(_ entitlements: [String: Qonversion.Entitlement], isBackendAnswer: Bool, localSources: [String: LocalGrantSource]) {
         do {
-            try localStorage.set(entitlements, forKey: Constants.entitlementsKey.rawValue)
+            // A failed replacement must leave the previous grants and their
+            // provenance together, including the index of a pre-upgrade cache.
+            let snapshot = entitlements.mapValues { CachedGrant(grant: $0, source: localSources[$0.id]) }
+            try localStorage.set(snapshot, forKey: Constants.entitlementsKey.rawValue)
             let now: TimeInterval = Date().timeIntervalSince1970
             localStorage.set(double: now, forKey: Constants.entitlementsTimestampKey.rawValue)
             if isBackendAnswer {
@@ -375,7 +511,192 @@ private extension EntitlementsManager {
         } catch {
             logger.error("Failed to persist entitlements: " + error.message)
         }
+    }
+}
 
-        return true
+/// StoreKit lists purchases for an Apple account, which may be shared by
+/// several SDK users. Keep the last attribution across UID changes and launches.
+/// Project changes erase the journal together with the other SDK storage keys.
+struct TransactionAccess {
+    static let storageKey = "qonversion.keys.transactionAccess"
+    static let localGrantsKey = "qonversion.keys.localGrantSources"
+    private static let lock = NSLock()
+    let localStorage: LocalStorageInterface
+
+    struct State: Codable, Equatable {
+        var owners: [String: String] = [:]
+        var denials: Set<String> = []
+        var queued: Set<String> = []
+        var userChanged = false
+        var recent: [String] = []
+
+        func excludes(_ id: String?, userId: String) -> Bool {
+            guard let id else { return false }
+            return denials.contains(id) || owners[id].map { $0 != userId } == true
+        }
+
+        fileprivate enum Decision { case allowed, excluded, unresolved }
+
+        func allows(_ transaction: Qonversion.Transaction, userId: String) -> Bool {
+            decision(for: transaction, userId: userId) == .allowed
+        }
+
+        fileprivate func decision(for transaction: Qonversion.Transaction, userId: String) -> Decision {
+            decision(id: transaction.id, originalId: transaction.originalId, userId: userId)
+        }
+
+        private func decision(id: String?, originalId: String?, userId: String) -> Decision {
+            if let id, denials.contains(id) { return .excluded }
+            let pending = id.map(queued.contains) ?? false
+            if let id, let owner = owners[id] {
+                if !pending { return owner == userId ? .allowed : .excluded }
+                // A reservation routes replay but cannot settle access.
+                if owner != userId { return .unresolved }
+            }
+            if let originalId, !queued.contains(originalId), let owner = owners[originalId] {
+                if owner == userId && !denials.contains(originalId) { return .allowed }
+                return pending ? .unresolved : .excluded
+            }
+            // An unassigned StoreKit purchase is not evidence that the SDK
+            // account selected after a switch owns it.
+            return userChanged ? .unresolved : .allowed
+        }
+
+        fileprivate func allows(_ grant: Qonversion.Entitlement, localSources: [String: LocalGrantSource]?, userId: String) -> Bool {
+            guard grant.source == .appStore || grant.source == .unknown else { return true }
+            // A damaged index cannot establish which cached grants came from
+            // StoreKit. Only independent sources can be reused in that case.
+            guard let localSources else { return false }
+            if let source = localSources[grant.id] {
+                return decision(id: source.id, originalId: source.originalId, userId: userId) == .allowed
+            }
+            let ids = grant.transactions.compactMap(\.transactionId)
+            return ids.isEmpty || ids.contains { !excludes($0, userId: userId) }
+        }
+
+        mutating func remember(_ id: String) {
+            recent.removeAll { $0 == id }
+            recent.append(id)
+            // Bound storage even on devices with long consumable histories.
+            // Eviction makes unknown ownership conservative, as on a switch.
+            if recent.count > 1000 {
+                let expired = recent.removeFirst()
+                owners[expired] = nil
+                denials.remove(expired)
+                queued.remove(expired)
+                userChanged = true
+            }
+        }
+    }
+
+    /// Only a missing value represents a clean install. LocalStorage also
+    /// returns nil for old, non-Data defaults, so distinguish those explicitly.
+    private func stored<T: Decodable>(_ type: T.Type, forKey key: String) throws -> T? {
+        if let value = try localStorage.object(forKey: key, dataType: type) { return value }
+        guard localStorage.string(forKey: key) == nil,
+              localStorage.array(forKey: key) == nil,
+              localStorage.dictionary(forKey: key) == nil else {
+            throw QonversionError(type: .storageDeserializationFailed)
+        }
+        return nil
+    }
+
+    /// Empty for a missing legacy index, nil for an unreadable one.
+    func localGrantSources() -> [String: String]? {
+        do { return try stored([String: String].self, forKey: Self.localGrantsKey) ?? [:] }
+        catch { return nil }
+    }
+
+    private func read() -> State {
+        var unreadable = false
+        do {
+            if let state = try stored(State.self, forKey: Self.storageKey) { return state }
+        } catch {
+            // The journal may have held a switch, a refusal or another owner.
+            // Preserve this restriction on the next successful journal write.
+            unreadable = true
+        }
+        let previous = try? localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self)
+        return State(denials: Set(previous ?? []), userChanged: unreadable, recent: previous ?? [])
+    }
+
+    func snapshot() -> State {
+        Self.lock.withLock { read() }
+    }
+
+    func withUnchangedState(_ expected: State, perform write: () -> Void) -> Bool {
+        Self.lock.withLock {
+            guard read() == expected else { return false }
+            write()
+            return true
+        }
+    }
+
+    func owner(of transactionId: String) -> String? {
+        snapshot().owners[transactionId]
+    }
+
+    private func update(_ change: (inout State) -> Void) {
+        Self.lock.withLock {
+            var state = read()
+            change(&state)
+            try? localStorage.set(state, forKey: Self.storageKey)
+        }
+    }
+
+    /// Queued reports reserve a UID for redelivery. A queued restore alone
+    /// cannot authorize a purchase after an account switch. The payment
+    /// sheet initiated by this user is a separate source of attribution.
+    func bindIfUnknown(_ transactionId: String, to userId: String, directPurchase: Bool = false) {
+        update { state in
+            guard state.owners[transactionId] == nil else { return }
+            state.remember(transactionId)
+            state.owners[transactionId] = userId
+            if !directPurchase { state.queued.insert(transactionId) }
+        }
+    }
+
+    /// The reporting UID lives in the queued endpoint. A valid decision
+    /// outlives that UID's gate session, but cannot undo a later ownership
+    /// transfer. Persist before the caller drops the only queued copy.
+    func recordReplay(_ transactionId: String, reportedBy userId: String, result: TransactionReportsGate.ReplayResult) throws {
+        try Self.lock.withLock {
+            var state = read()
+            if let owner = state.owners[transactionId], owner != userId { return }
+            state.remember(transactionId)
+            state.queued.remove(transactionId)
+            switch result {
+            case .accepted(let ownerId):
+                state.owners[transactionId] = ownerId.flatMap { $0.isEmpty ? nil : $0 } ?? userId
+                state.denials.remove(transactionId)
+            case .rejected:
+                state.owners[transactionId] = userId
+                state.denials.insert(transactionId)
+            }
+            try localStorage.set(state, forKey: Self.storageKey)
+        }
+    }
+
+    func confirm(_ transactionId: String, ownerId: String) {
+        update { state in
+            state.remember(transactionId)
+            state.owners[transactionId] = ownerId
+            state.denials.remove(transactionId)
+            state.queued.remove(transactionId)
+        }
+    }
+
+    func reject(_ transactionId: String, reportedBy userId: String? = nil) {
+        update { state in
+            // A late refusal cannot undo a transfer. For an unassigned
+            // purchase, deny offline access without inventing an owner.
+            if let userId, let owner = state.owners[transactionId], owner != userId { return }
+            state.remember(transactionId)
+            state.denials.insert(transactionId)
+        }
+    }
+
+    func userDidChange() {
+        update { $0.userChanged = true }
     }
 }

@@ -210,7 +210,7 @@ final class QonversionFacadeTests: XCTestCase {
 
         // Move away from the original anonymous user first — a logout on the
         // original user is deliberately a no-op.
-        try? await userManager.switchToUser(with: "QON_switched_uid")
+        try? await userManager.switchToUser(with: "QON_switched_uid", from: userManager.identitySnapshot)
 
         XCTAssertTrue(productsManager.loadedProducts.isEmpty)
     }

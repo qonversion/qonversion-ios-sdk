@@ -116,9 +116,11 @@ final class StoreKitFacadeTests: XCTestCase {
     func testHistoricalDataReturnsAllWrapperTransactions() async throws {
         wrapper.fetchAllResult = [makeTransaction(id: "1"), makeTransaction(id: "2"), makeTransaction(id: "3")]
 
+        wrapper.fetchAllHadUnverifiedTransactions = true
         let history = try await facade.historicalData()
 
-        XCTAssertEqual(history.map(\.id), ["1", "2", "3"])
+        XCTAssertTrue(history.hadUnverifiedTransactions)
+        XCTAssertEqual(history.verified.map(\.id), ["1", "2", "3"])
     }
 
     func testCurrentEntitlementsPassesWrapperTransactionsThrough() async {
@@ -151,19 +153,20 @@ final class StoreKitFacadeTests: XCTestCase {
 
     // MARK: - Transaction updates listener
 
-    func testStartObservingDeliversVerifiedUpdatesToDelegate() async {
+    func testStartObservingDeliversVerifiedUpdatesToDelegate() async throws {
+        observer.receivedUpdate.expectedFulfillmentCount = 2
         facade.startObservingTransactionUpdates()
         await waitUntil { self.wrapper.transactionUpdatesCallsCount >= 1 }
 
         wrapper.emitUpdate(makeTransaction(id: "u1", jws: "jws-u1"))
         wrapper.emitUpdate(makeTransaction(id: "u2"))
 
-        await waitUntil { self.observer.updatedTransactions.count >= 2 }
+        try await requireCheckpoint(observer.receivedUpdate)
         XCTAssertEqual(observer.updatedTransactions.map(\.id), ["u1", "u2"])
         XCTAssertEqual(observer.updatedTransactions.first?.jws, "jws-u1")
     }
 
-    func testObservedUpdatesAreNeverFinishedAutomatically() async {
+    func testObservedUpdatesAreNeverFinishedAutomatically() async throws {
         // In Analytics mode the host app owns the transaction lifecycle:
         // the SDK must not finish observed transactions on its own.
         facade.startObservingTransactionUpdates()
@@ -171,7 +174,7 @@ final class StoreKitFacadeTests: XCTestCase {
 
         wrapper.emitUpdate(makeTransaction(id: "u1"))
 
-        await waitUntil { self.observer.updatedTransactions.count >= 1 }
+        try await requireCheckpoint(observer.receivedUpdate)
         XCTAssertTrue(wrapper.finishedTransactions.isEmpty, "the listener must not auto-finish transactions")
     }
 
@@ -264,13 +267,17 @@ final class StoreKitFacadeTests: XCTestCase {
 
 private final class RecordingFacadeDelegate: StoreKitFacadeDelegate {
 
-    private(set) var updatedTransactions: [Qonversion.Transaction] = []
+    private let lock = NSLock()
+    private var transactions: [Qonversion.Transaction] = []
+    var updatedTransactions: [Qonversion.Transaction] { lock.withLock { transactions } }
+    let receivedUpdate = XCTestExpectation(description: "Transaction delivered to the delegate")
 
     @available(iOS 16.4, macOS 14.4, *)
     func promoPurchaseIntent(product: Product) { }
 
     func transactionUpdated(_ transaction: Qonversion.Transaction) {
-        updatedTransactions.append(transaction)
+        lock.withLock { transactions.append(transaction) }
+        receivedUpdate.fulfill()
     }
 }
 
@@ -393,7 +400,7 @@ final class StoreKitPurchaseFailureMappingTests: XCTestCase {
     func testProductPurchaseErrorsMapToTypedFailures() {
         XCTAssertEqual(StoreKitPurchaseOutcome.failureType(for: StoreKit.Product.PurchaseError.productUnavailable), .storeProductNotAvailable)
         XCTAssertEqual(StoreKitPurchaseOutcome.failureType(for: StoreKit.Product.PurchaseError.purchaseNotAllowed), .paymentNotAllowed)
-        XCTAssertEqual(StoreKitPurchaseOutcome.failureType(for: StoreKit.Product.PurchaseError.invalidOfferIdentifier), .purchaseFailed)
+        XCTAssertEqual(StoreKitPurchaseOutcome.failureType(for: StoreKit.Product.PurchaseError.invalidOfferIdentifier), .promoOfferRejected)
     }
 
     func testAnUnknownFailureStaysPurchaseFailedAndKeepsTheUnderlyingError() throws {

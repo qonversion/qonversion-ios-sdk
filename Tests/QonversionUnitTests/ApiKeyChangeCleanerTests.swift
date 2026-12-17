@@ -64,7 +64,8 @@ final class ApiKeyChangeCleanerTests: XCTestCase {
         try storage.set(["report"], forKey: "qonversion.keys.crashReports")
         try storage.set(["id": "device_1"], forKey: deviceKey)
         try storage.set(["catalog"], forKey: "qonversion.keys.products." + apiKey)
-        try storage.set(["queued"], forKey: "io.qonversion.sdk.storage.requests." + apiKey)
+        let device = StoredRequest(url: "https://api/v4/users/buyer/device", method: "POST", body: nil, dedupKey: "createDevice-buyer")
+        try storage.set([device], forKey: SDKStorageKeys.requests(forApiKey: apiKey))
     }
 
     private func storedSdkKeys() -> [String] {
@@ -95,6 +96,60 @@ final class ApiKeyChangeCleanerTests: XCTestCase {
         XCTAssertNotNil(try storage.object(forKey: entitlementsKey, dataType: [String: Qonversion.Entitlement].self))
         XCTAssertEqual(storage.string(forKey: userIdKey), "QON_old")
         XCTAssertNotNil(storage.data(forKey: deviceKey))
+    }
+
+    func testProjectSwitchRetainsOnlyPurchasesInTheirOriginalPartition() throws {
+        let cleaner = makeCleaner()
+        cleaner.run(apiKey: "a")
+        let first = RequestsStorage(userDefaults: defaults, storeKey: SDKStorageKeys.requests(forApiKey: "a"))
+        let second = RequestsStorage(userDefaults: defaults, storeKey: SDKStorageKeys.requests(forApiKey: "b"))
+        let purchase = StoredRequest(url: "https://api/v4/users/A/purchases", method: "POST", body: Data("signed".utf8),
+                                     dedupKey: "createPurchase-A-1", transactionId: "1", requiresUserCreation: true)
+        first.append(purchase)
+        first.append(StoredRequest(url: "https://api/v4/users/A/devices", method: "POST", body: nil, dedupKey: "createDevice-A"))
+
+        cleaner.run(apiKey: "b")
+        XCTAssertTrue(second.fetchRequests().isEmpty)
+        cleaner.run(apiKey: "a")
+        XCTAssertEqual(first.fetchRequests(), [purchase])
+    }
+
+    func testSwitchPreservesMixedUnreadableQueueOutsideBothReplayPartitions() throws {
+        let cleaner = makeCleaner()
+        cleaner.run(apiKey: "a")
+        let keyA = SDKStorageKeys.requests(forApiKey: "a")
+        let keyB = SDKStorageKeys.requests(forApiKey: "b")
+        let payment = StoredRequest(url: "https://api/v4/users/A/purchases", method: "POST", body: Data("signed".utf8),
+                                    dedupKey: "createPurchase-A-1", transactionId: "1")
+        let encoded = try JSONEncoder().encode(payment)
+        let raw = Data("[".utf8) + encoded + Data(#",{"unrecognized":true}]"#.utf8)
+        defaults.set(raw, forKey: keyA)
+
+        cleaner.run(apiKey: "b")
+        XCTAssertNil(storage.data(forKey: keyA))
+        XCTAssertTrue(RequestsStorage(userDefaults: defaults, storeKey: keyB).fetchRequests().isEmpty)
+        let quarantine = try XCTUnwrap(storedSdkKeys().first { $0.hasPrefix("io.qonversion.sdk.storage.quarantinedRequests.") })
+        XCTAssertEqual(try storage.object(forKey: quarantine, dataType: Data.self), raw)
+        cleaner.run(apiKey: "a")
+        let restored = RequestsStorage(userDefaults: defaults, storeKey: keyA)
+        XCTAssertTrue(restored.fetchRequests().isEmpty)
+        restored.append(payment)
+        XCTAssertEqual(restored.fetchRequests(), [payment])
+        XCTAssertEqual(try storage.object(forKey: quarantine, dataType: Data.self), raw)
+    }
+
+    func testUnreadableQueueIsNotDeletedIfQuarantineFails() throws {
+        let local = MockLocalStorage()
+        let cleaner = ApiKeyChangeCleaner(localStorage: local, logger: LoggerWrapper())
+        cleaner.run(apiKey: "a")
+        let key = SDKStorageKeys.requests(forApiKey: "a")
+        try local.set(["unknown row"], forKey: key)
+        let raw = try XCTUnwrap(local.data(forKey: key))
+        local.setError = MockError.stubbed
+        cleaner.run(apiKey: "b")
+
+        XCTAssertEqual(local.data(forKey: key), raw)
+        XCTAssertEqual(local.string(forKey: SDKStorageKeys.apiKey), "b")
     }
 
     // MARK: - A changed key

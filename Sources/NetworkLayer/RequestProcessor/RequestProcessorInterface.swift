@@ -9,8 +9,11 @@ protocol RequestProcessorInterface {
     @discardableResult
     func process<T>(request: Request, responseType: T.Type, trigger: RequestTrigger?) async throws -> T where T : Decodable
 
+    func enqueueForUserCreation(_ request: Request, trigger: RequestTrigger)
+
     /// Resends requests that failed on transport in previous sessions.
-    func processStoredRequests()
+    @discardableResult
+    func processStoredRequests() -> Task<Void, Never>?
 }
 
 extension RequestProcessorInterface {

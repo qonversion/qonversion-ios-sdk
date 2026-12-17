@@ -17,6 +17,9 @@ extension Qonversion {
         /// Note: active == true does not mean the subscription will renew.
         public let active: Bool
 
+        @available(*, unavailable, renamed: "active")
+        public var isActive: Bool { active }
+
         /// Source of the purchase via which the entitlement was activated.
         public let source: Qonversion.Entitlement.Source
 
@@ -362,7 +365,11 @@ extension Qonversion {
             firstPurchaseDate = container.decodeTolerantDate(forKey: .firstPurchase)
             lastPurchaseDate = container.decodeTolerantDate(forKey: .lastPurchase)
             autoRenewDisableDate = container.decodeTolerantDate(forKey: .autoRenewDisable)
-            transactions = (try? container.decodeIfPresent([StoreTransaction].self, forKey: .storeTransactions)) ?? []
+            if var history = try? container.nestedUnkeyedContainer(forKey: .storeTransactions) {
+                transactions = (try? LossyArray.decode(StoreTransaction.self, from: &history)) ?? []
+            } else {
+                transactions = []
+            }
         }
 
         public func encode(to encoder: Encoder) throws {

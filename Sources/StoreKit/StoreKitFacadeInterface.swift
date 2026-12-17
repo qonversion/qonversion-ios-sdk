@@ -35,7 +35,7 @@ protocol StoreKitFacadeInterface: Sendable {
 
     func restore() async throws -> [Qonversion.Transaction]
 
-    func historicalData() async throws -> [Qonversion.Transaction]
+    func historicalData() async throws -> StoreTransactionBatch
 
     /// Transactions the store still considers unfinished (not acknowledged by
     /// the app in previous sessions).
@@ -44,6 +44,9 @@ protocol StoreKitFacadeInterface: Sendable {
     /// Maps a verified store transaction to the domain transaction carrying
     /// its jws proof; unverified results map to nil.
     func map(_ verificationResult: VerificationResult<StoreKit.Transaction>) -> Qonversion.Transaction?
+
+    /// Session-wide diagnostic count across all queries and the updates listener.
+    var unverifiedTransactionsCount: Int { get }
 
     /// Finishes the transaction with the store it came from. Never called
     /// automatically by the SDK for observed updates.

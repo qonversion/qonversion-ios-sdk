@@ -8,9 +8,6 @@ import Foundation
 /// The revoked-project-key stop switch, shared by every ``RequestProcessor``
 /// of the Qonversion target.
 ///
-/// Scope: the Qonversion target only — the NoCodes module ships its own
-/// processor and is deliberately not wired to this latch.
-///
 /// There is no reset path: a revoked key stays revoked for the process.
 // @unchecked: the latched error is lock-guarded.
 final class CriticalErrorLatch: @unchecked Sendable {

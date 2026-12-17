@@ -78,6 +78,8 @@ Qonversion.initialize(with: configuration)
 
 Initialization is synchronous and never blocks the launch. In the background it warms everything up: creates the backend user, refreshes the product → entitlements mapping, resumes purchase reports left unfinished by previous sessions, and starts observing out-of-band transactions (renewals, Ask to Buy approvals, purchases on other devices, offer code redemptions).
 
+The first call wins: a repeated `initialize(with:)` is ignored in full, and the SDK keeps running with the configuration of the first one. Switching to another project key requires restarting the process — a mismatched repeated call is logged as an error.
+
 All configuration options:
 
 ```swift
@@ -243,6 +245,16 @@ let options = Qonversion.PurchaseOptions(promoOffer: offer)
 let result = try await Qonversion.shared.purchase(product, options: options)
 ```
 
+Eligibility is Qonversion's answer, and "not eligible" is a normal one: it arrives as a `QonversionError` of type `.promoOfferNotEligible` and means the paywall shows the full price.
+
+If you map purchases to your own accounts with an `appAccountToken`, pass the same value to both calls — the App Store checks the signed offer against the token the purchase carries:
+
+```swift
+let token = UUID()
+let offer = try await Qonversion.shared.getPromotionalOffer(for: product, discountId: "promo_id", appAccountToken: token)
+let options = Qonversion.PurchaseOptions(promoOffer: offer, appAccountToken: token)
+```
+
 **If Qonversion is unreachable at purchase time**, the purchase still succeeds: entitlements are calculated on the device, the report is queued and re-sent on the next launch, and the transaction stays unfinished until the backend confirms it. You never lose a sale to a network hiccup.
 
 ### Checking access
@@ -349,8 +361,8 @@ Keep your own StoreKit 2 purchase code and feed the results to Qonversion:
 let result = try await storeProduct.purchase()
 if case .success(let verificationResult) = result {
     let reported = await Qonversion.shared.handlePurchases([verificationResult])
-    // false — a report failed or a result was unverified; failed reports
-    // are retried automatically by the offline queue
+    // If reported is false, keep the transaction unfinished and retry.
+    // Check access separately before delivering the purchase.
 }
 
 // and your transaction updates listener
@@ -359,7 +371,9 @@ for await update in StoreKit.Transaction.updates {
 }
 ```
 
-The SDK reports these purchases for analytics and never finishes the transactions — your app owns their lifecycle. Repeated reports of the same transaction are deduplicated, so passing both the purchase result and the updates stream is safe.
+Your app owns the StoreKit lifecycle in Analytics mode. The SDK deduplicates reports from the purchase result and the updates stream. If another report for the same transaction is still in flight, `handlePurchases` returns `false`. An unverified result or an unconfirmed report also returns `false`. The SDK queues transport failures for replay.
+
+A `true` result includes definitive refusals such as invalid receipts. Check entitlements or your own delivery record before granting access.
 
 ### User properties
 
@@ -388,18 +402,14 @@ Qonversion.shared.collectAdvertisingId()
 
 ### IDFA and the Kids Category
 
-**The SDK never links `AdSupport`,** the advertising *identifier* framework. Nothing in the binary references it, so adding Qonversion does not make your app look like it collects the IDFA. Apps for the Kids Category, and any app that declares no tracking, can integrate the SDK as is — there is nothing to disable and nothing to configure.
+Choose one core product when adding the package:
 
-(The SDK does link `AdServices`, which is a different framework: it is what `collectAppleSearchAdsAttribution()` uses to read the Apple Search Ads attribution token, and it carries no advertising identifier.)
+- `Qonversion` includes the advertising identifier provider. Call `collectAdvertisingId()` after the user grants tracking permission.
+- `QonversionNoIdfa` omits the provider and its AdSupport linkage. Choose this product for Kids Category apps. Your code still imports `Qonversion`.
 
-If you *do* want the advertising identifier collected, link `AdSupport` in your own app target:
+The framework target in this repository’s `Qonversion.xcodeproj` includes the IDFA provider. To omit it in Xcode, select `QonversionNoIdfa` when adding the Swift package.
 
-- **Xcode:** target → *General* → *Frameworks, Libraries, and Embedded Content* → **+** → `AdSupport.framework`.
-- **Swift Package Manager:** add `.linkedFramework("AdSupport")` to your target's `linkerSettings`.
-
-The SDK detects the framework at run time and reads the identifier through it, exactly as before. Nothing else changes: `collectAdvertisingId()` keeps the same signature, the identifier still respects App Tracking Transparency, and when the user has not granted the permission the SDK reports no identifier at all.
-
-> Migrating from the Objective-C SDK? The `Qonversion/NoIdfa` subspec is gone and no longer needed — it was the opt-*out*; not linking the framework is now the default, and linking it is the opt-*in*.
+Apple Search Ads attribution uses AdServices and works with both products.
 
 ### Remote config
 
@@ -419,94 +429,9 @@ remoteConfig.experiment?.group.type   // .control / .treatment
 
 Link purchases to the experiment that drove them by passing the same context keys to `PurchaseOptions(contextKeys:)`.
 
-### No-Codes
-
-No-Codes screens are paywalls and onboarding flows designed in the Qonversion Dashboard and delivered to the app without a release. The feature is iOS-only: the library resolves on the other platforms so a multi-platform package can depend on it unconditionally, but it exposes no entry point there.
-
-They ship as a separate `NoCodes` library in the same package — add it to your app target next to `Qonversion`:
-
-```swift
-.product(name: "NoCodes", package: "qonversion-ios-sdk")
-```
-
-Initialize it after the main SDK, with the same project key:
-
-```swift
-import NoCodes
-
-let noCodesConfiguration = NoCodesConfiguration(projectKey: "YOUR_PROJECT_KEY")
-NoCodes.initialize(with: noCodesConfiguration)
-```
-
-Screens marked **Preload** in the builder are fetched right away, so showing one is a single call. A screen is addressed by its context key — the same key you assign in the Dashboard:
-
-```swift
-NoCodes.shared.showScreen(withContextKey: "main_paywall")
-```
-
-The screen presents immediately with a loading skeleton and fills in when the content arrives. To decide before anything is presented — show your own UI when no screen is configured — load it first:
-
-```swift
-do {
-    let screen = try await NoCodes.shared.loadScreen(withContextKey: "main_paywall")
-    // the screen's default variables from the builder, readable before presenting
-    let title = screen.defaultVariable(forKey: "headline")?.value.stringValue
-    NoCodes.shared.showScreen(withContextKey: "main_paywall")  // renders from the warm cache
-} catch {
-    presentOwnPaywall()
-}
-```
-
-Everything that happens inside a screen is reported through delegates you set once:
-
-| Delegate | What it does |
-|---|---|
-| `NoCodesDelegate` | The flow lifecycle: screen shown, action started / finished / failed, custom actions, flow finished, screen failed to load. Also supplies the view controller to present from. |
-| `NoCodesScreenCustomizationDelegate` | How a screen is presented: full screen, push or popover, animated or not, plus a custom loading view. |
-| `NoCodesCustomVariablesDelegate` | Values injected into the screen's JavaScript context before it is displayed. |
-| `NoCodesPurchaseDelegate` | Optional. Takes over purchases and restores — see below. |
-
-```swift
-NoCodes.shared.set(delegate: self)
-NoCodes.shared.set(screenCustomizationDelegate: self)
-NoCodes.shared.close()   // dismiss the whole No-Codes flow
-```
-
-All four delegates are held weakly, like any UIKit delegate — keep your own strong reference to them. Every method has a default implementation, so implement only what you need; watch the signatures, since a misspelled one compiles and silently stops receiving callbacks.
-
-Localization and appearance can be pinned from code, overriding the device defaults:
-
-```swift
-NoCodes.shared.setLocale("de-DE")   // nil goes back to the system locale
-NoCodes.shared.setTheme(.dark)      // .auto follows the device appearance
-```
-
-**Purchases.** By default a purchase button on a screen runs the standard Qonversion purchase flow, and the screen uid travels with the report so the revenue is attributed to the screen. If your app already owns the purchase flow (for example in `.analytics` launch mode), provide a `NoCodesPurchaseDelegate` — it replaces the SDK flow entirely, and the screen reacts to whether your implementation returns or throws:
-
-```swift
-func purchase(product: Qonversion.Product) async throws { /* your flow */ }
-func restore() async throws { /* your flow */ }
-```
-
-**Offline behavior.** Bundle a `nocodes_fallbacks.json` file to keep screens working on a first launch without a network connection. It maps context keys to screens, and the SDK falls back to it when the API is unreachable:
-
-```json
-{
-    "screens": {
-        "main_paywall": {
-            "id": "scr_42",
-            "context_key": "main_paywall",
-            "body": "<!DOCTYPE html><html>…</html>"
-        }
-    }
-}
-```
-
-Pass `NoCodesConfiguration(projectKey:fallbackFileName:)` to use a different file name.
-
 ### Sample
 
-The `Sample` scheme in `Qonversion.xcodeproj` is a working demo of every flow above — set your project key in `AppDelegate` and run. The **No-Codes** button opens a screen that exercises the No-Codes API.
+Run the `Sample` scheme in `Qonversion.xcodeproj` to try purchases, restore, entitlements and remote configs with your project key.
 
 ## In-App Subscription Implementation & Management
 

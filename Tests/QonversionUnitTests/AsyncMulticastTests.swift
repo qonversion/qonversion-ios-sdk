@@ -13,7 +13,7 @@
 //      lifetime — idempotent snapshots;
 //    * .deliveredOnce hands a waiting value to the first subscriber that
 //      arrives, and to nobody after it — events the host acts on;
-//    * the delivery hook runs once, when a value first reaches a subscriber;
+//    * the delivery hook runs once, when a subscriber first reads a value;
 //    * the backlog is bounded by count and by age, and an infinite lifetime
 //      makes a waiting value outwait anything.
 //
@@ -35,6 +35,28 @@ final class AsyncMulticastTests: XCTestCase {
             if satisfied { return }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
+    }
+
+    func testUnboundedSubscriberReceivesTheFullDeliveredOnceBacklog() async {
+        let events = AsyncMulticast<Int>(backlog: .deliveredOnce, backlogLimit: nil)
+        let values = Array(0...AsyncMulticast<Int>.subscriberBufferSize)
+        for value in values { events.yield(value) }
+
+        let subscriber = collect(events.stream(bufferingPolicy: .unbounded))
+        await waitUntil { await subscriber.received.count == values.count }
+        let received = await subscriber.received
+        XCTAssertEqual(received, values)
+    }
+
+    func testSubscriberMayLimitItsOwnBuffer() async {
+        let events = AsyncMulticast<Int>()
+        let stream = events.stream(bufferingPolicy: .bufferingNewest(1))
+        events.yield(1)
+        events.yield(2)
+
+        var iterator = stream.makeAsyncIterator()
+        let value = await iterator.next()
+        XCTAssertEqual(value, 2)
     }
 
     // MARK: - fan-out
@@ -340,36 +362,64 @@ final class AsyncMulticastTests: XCTestCase {
 
     // MARK: - the delivery hook
 
-    func testTheDeliveryHookRunsWhenTheValueIsBroadcastLive() async {
+    func testConcurrentReadersAcknowledgeALiveValueOnce() async {
         let deliveries = MulticastDeliveryCounter()
         let multicast = AsyncMulticast<Int>(backlog: .deliveredOnce)
-        let subscriber = collect(multicast.stream())
-        await waitUntil {
-            let attached: Bool = await subscriber.attached
-            return attached
-        }
+        let streams = (0..<16).map { _ in multicast.stream() }
 
         multicast.yield(1) { deliveries.record() }
+        XCTAssertEqual(deliveries.count, 0)
 
+        await withTaskGroup(of: Int?.self) { group in
+            for stream in streams {
+                group.addTask {
+                    var iterator = stream.makeAsyncIterator()
+                    return await iterator.next()
+                }
+            }
+            for await value in group { XCTAssertEqual(value, 1) }
+        }
         XCTAssertEqual(deliveries.count, 1)
     }
 
-    func testTheDeliveryHookRunsWhenAWaitingValueIsHandedOver() async {
+    func testDroppingAnUnreadStreamUnregistersWithoutAcknowledging() {
+        let deliveries = MulticastDeliveryCounter()
+        let multicast = AsyncMulticast<Int>(backlog: .deliveredOnce)
+        do {
+            let parked = multicast.stream()
+            multicast.yield(1) { deliveries.record() }
+            withExtendedLifetime(parked) { XCTAssertEqual(multicast.subscriberCount, 1) }
+        }
+        XCTAssertEqual(multicast.subscriberCount, 0)
+        XCTAssertEqual(deliveries.count, 0)
+    }
+
+    func testBufferEvictionDoesNotAcknowledgeAnUnreadValue() async {
+        let deliveries = MulticastDeliveryCounter()
+        let multicast = AsyncMulticast<Int>(backlog: .deliveredOnce)
+        multicast.yield(1) { deliveries.record() }
+        let stream = multicast.stream(bufferingPolicy: .bufferingNewest(1))
+        multicast.yield(2) { deliveries.record() }
+        XCTAssertEqual(deliveries.count, 0)
+        var iterator = stream.makeAsyncIterator()
+        let value = await iterator.next()
+        XCTAssertEqual(value, 2)
+        XCTAssertEqual(deliveries.count, 1)
+    }
+
+    func testTheDeliveryHookRunsWhenAWaitingValueIsRead() async {
         let deliveries = MulticastDeliveryCounter()
         let multicast = AsyncMulticast<Int>(backlog: .deliveredOnce)
 
         multicast.yield(1) { deliveries.record() }
         XCTAssertEqual(deliveries.count, 0, "nobody has received it yet")
 
-        let first = collect(multicast.stream())
-        await waitUntil {
-            let count: Int = await first.received.count
-            return count == 1
-        }
-        _ = collect(multicast.stream())
-        try? await Task.sleep(nanoseconds: 100_000_000)
-
-        XCTAssertEqual(deliveries.count, 1, "the hand-over is reported exactly once")
+        var first = multicast.stream().makeAsyncIterator()
+        XCTAssertEqual(deliveries.count, 0)
+        XCTAssertEqual(multicast.backlogCount, 0, "the first stream still owns the waiting value")
+        let value = await first.next()
+        XCTAssertEqual(value, 1)
+        XCTAssertEqual(deliveries.count, 1)
     }
 
     func testTheDeliveryHookNeverRunsForAValueThatExpired() async {
@@ -507,6 +557,58 @@ final class AsyncMulticastTests: XCTestCase {
 
         let received: [Int] = await subscriber.received
         XCTAssertEqual(received, expected, "a live value must not evict the backlog the subscriber has not drained yet")
+    }
+
+    // MARK: - clearBacklog
+
+    func testClearBacklogDropsAWaitingDeliveredOnceValueAndReturnsIt() async {
+        let multicast = AsyncMulticast<Int>(backlog: .deliveredOnce, backlogLifetime: .infinity)
+        multicast.yield(1)
+
+        let dropped: [Int] = multicast.clearBacklog()
+
+        XCTAssertEqual(dropped, [1])
+        let subscriber = collect(multicast.stream())
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        let received: [Int] = await subscriber.received
+        XCTAssertEqual(received, [], "a subscriber arriving after clearBacklog must not receive the dropped value")
+    }
+
+    func testClearBacklogDropsAReplayedValueSoALaterSubscriberGetsNothing() async {
+        let multicast = AsyncMulticast<Int>(backlog: .replayed)
+        multicast.yield(1)
+
+        multicast.clearBacklog()
+
+        let subscriber = collect(multicast.stream())
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        let received: [Int] = await subscriber.received
+        XCTAssertEqual(received, [], "the cleared snapshot must not be replayed to a later subscriber")
+    }
+
+    func testClearBacklogDoesNotDisturbAValueAlreadyDeliveredToAnActiveSubscriber() async {
+        let multicast = AsyncMulticast<Int>(backlog: .replayed)
+        let subscriber = collect(multicast.stream())
+        await waitUntil {
+            let attached: Bool = await subscriber.attached
+            return attached
+        }
+        multicast.yield(1)
+        await waitUntil {
+            let count: Int = await subscriber.received.count
+            return count == 1
+        }
+
+        multicast.clearBacklog()
+
+        let received: [Int] = await subscriber.received
+        XCTAssertEqual(received, [1], "clearing the backlog must not retract a value the subscriber already has")
+    }
+
+    func testClearBacklogOnAnEmptyMulticastReturnsNothing() {
+        let multicast = AsyncMulticast<Int>(backlog: .replayed)
+
+        XCTAssertEqual(multicast.clearBacklog(), [])
     }
 }
 

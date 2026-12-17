@@ -130,6 +130,85 @@ final class RequestsStorageTests: XCTestCase {
         XCTAssertEqual(fetched.last?.url, "https://request-\(RequestsStorage.maxStoredRequests + 4)")
     }
 
+    func testPurchaseAndAuxiliaryQueuesDoNotEvictEachOther() {
+        let storage = makeStorage(TestDefaults.makeIsolated())
+        let oldGeneration = storage.cleanGeneration
+        storage.clean()
+        let purchase = StoredRequest(url: "https://api/v4/users/old%2Fuid/purchases", method: "POST", body: nil,
+                                     dedupKey: "createPurchase-old/uid-1", transactionId: "1")
+        storage.append(purchase, ifGenerationIs: oldGeneration)
+        for index in 0..<(RequestsStorage.maxStoredRequests + 5) {
+            storage.append(makeRequest(url: "https://aux-\(index)"))
+        }
+        let queued = storage.fetchRequests()
+        XCTAssertEqual(queued.first?.purchaseUserId, "old/uid")
+        XCTAssertEqual(queued.count, RequestsStorage.maxStoredRequests + 1)
+        XCTAssertEqual(queued[1].url, "https://aux-5")
+
+        storage.clean()
+        XCTAssertEqual(storage.fetchRequests(), [purchase])
+    }
+
+    private func payment(attempt: Int = 1, cold: Bool = false, proof: String = "proof") -> StoredRequest {
+        StoredRequest(url: "https://api/v4/users/buyer/purchases", method: "POST", body: Data(proof.utf8),
+                      dedupKey: "createPurchase-buyer-tx", trigger: "Purchase", attempt: attempt,
+                      transactionId: "tx", requiresUserCreation: cold)
+    }
+
+    func testAcknowledgementRemovesPaymentUpgradedToRequireUserCreationDuringReplay() {
+        let defaults = TestDefaults.makeIsolated()
+        let storage = makeStorage(defaults)
+        let sent = payment()
+        storage.append(sent)
+        storage.append(payment(cold: true, proof: "duplicate"))
+        XCTAssertEqual(storage.fetchRequests(), [payment(cold: true)])
+
+        storage.remove(sent)
+        XCTAssertTrue(makeStorage(defaults).fetchRequests().isEmpty)
+    }
+
+    func testReplayFailureUpdatesAttemptWithoutUndoingConcurrentUserCreationPrerequisite() {
+        let defaults = TestDefaults.makeIsolated()
+        let storage = makeStorage(defaults)
+        let sent = payment()
+        storage.append(sent)
+        storage.append(payment(cold: true, proof: "duplicate"))
+        storage.replace(sent, with: payment(attempt: 2), ifGenerationIs: storage.cleanGeneration)
+
+        XCTAssertEqual(makeStorage(defaults).fetchRequests(), [payment(attempt: 2, cold: true)])
+    }
+
+    func testStaleReplayDoesNotRemoveOrReplaceAnotherPayloadOrAttemptWithTheSameIdentity() {
+        for newer in [payment(cold: true, proof: "new"), payment(attempt: 2, cold: true)] {
+            let storage = makeStorage(TestDefaults.makeIsolated())
+            let sent = payment()
+            storage.append(sent)
+            storage.remove(sent)
+            storage.append(newer)
+
+            storage.replace(sent, with: payment(attempt: 3), ifGenerationIs: storage.cleanGeneration)
+            storage.remove(sent)
+            XCTAssertEqual(storage.fetchRequests(), [newer])
+        }
+    }
+
+    func testRequeuedPaymentKeepsOriginalProofAndAddsUserCreationPrerequisite() {
+        let defaults = TestDefaults.makeIsolated()
+        let storage = makeStorage(defaults)
+        let url = "https://api/v4/users/buyer/purchases"
+        let key = "createPurchase-buyer-tx"
+        func original(_ requiresUser: Bool) -> StoredRequest {
+            StoredRequest(url: url, method: "POST", body: Data("signed".utf8), dedupKey: key,
+                          trigger: "Purchase", attempt: 4, transactionId: "tx", requiresUserCreation: requiresUser)
+        }
+        let cold = StoredRequest(url: url, method: "POST", body: Data("other".utf8), dedupKey: key,
+                                 trigger: "Restore", transactionId: "tx", requiresUserCreation: true)
+        storage.append(original(false))
+        storage.append(cold)
+        storage.append(original(false))
+        XCTAssertEqual(makeStorage(defaults).fetchRequests(), [original(true)])
+    }
+
     func testAppendSkipsDuplicateDedupKey() {
         // The same purchase failing twice must not queue twice.
         let storage = makeStorage(TestDefaults.makeIsolated())
@@ -265,47 +344,5 @@ final class RequestsStorageTests: XCTestCase {
         defaults.set(["not", "stored", "requests"], forKey: storeKey)
 
         XCTAssertEqual(makeStorage(defaults).fetchRequests(), [])
-    }
-}
-
-// MARK: - legacy offline purchase queue
-
-final class LegacyPurchasesQueueMigrationTests: XCTestCase {
-
-    private let suiteName = "qonversion.localstorage.main"
-    private let queueKey = "com.qonversion.keys.requests.stored.purchases"
-    private var legacyDefaults: UserDefaults!
-
-    override func setUp() {
-        super.setUp()
-        legacyDefaults = UserDefaults(suiteName: suiteName)
-        legacyDefaults.removePersistentDomain(forName: suiteName)
-    }
-
-    override func tearDown() {
-        legacyDefaults.removePersistentDomain(forName: suiteName)
-        legacyDefaults = nil
-        super.tearDown()
-    }
-
-    func testTheLegacyPurchaseQueueIsConsumed() {
-        // The archived payloads target the previous API and cannot be
-        // replayed; the unfinished-transaction sweep re-reports the purchases,
-        // so the key is dropped instead of migrated.
-        legacyDefaults.set(Data([0x01, 0x02]), forKey: queueKey)
-        let migration = LegacyPurchasesQueueMigration()
-
-        migration.run()
-
-        XCTAssertNil(legacyDefaults.data(forKey: queueKey))
-    }
-
-    func testRunningTwiceIsHarmless() {
-        let migration = LegacyPurchasesQueueMigration()
-
-        migration.run()
-        migration.run()
-
-        XCTAssertNil(legacyDefaults.data(forKey: queueKey))
     }
 }

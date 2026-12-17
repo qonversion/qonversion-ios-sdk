@@ -2,6 +2,11 @@ name: Planned tests
 
 on:
   workflow_dispatch:
+    inputs:
+      stage_contract:
+        description: Run the v4 contract tests against the seeded staging project
+        type: boolean
+        default: false
   schedule:
     - cron: '0 3 * * *'
 
@@ -14,3 +19,41 @@ jobs:
 
       - name: Tests
         run: swift test
+
+  stage-contract:
+    if: github.event_name == 'workflow_dispatch' && inputs.stage_contract
+    # A runner configured on the staging environment must have Xcode installed.
+    runs-on: ${{ vars.CI_RUNNER_PROTECTED_MACOS || (startsWith(vars.CI_RUNNER_PROTECTED, 'macos-') && vars.CI_RUNNER_PROTECTED) || 'macos-latest' }}
+    environment: staging
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run v4 contract tests
+        env:
+          QON_CONTRACT_BASE_URL: ${{ vars.QON_CONTRACT_BASE_URL }}
+          QON_CONTRACT_API_KEY: ${{ secrets.QON_CONTRACT_API_KEY }}
+        run: |
+          : "${QON_CONTRACT_BASE_URL:?Configure the staging gateway URL}"
+          : "${QON_CONTRACT_API_KEY:?Configure the staging fixture project key}"
+          set -o pipefail
+          swift test --filter QonversionContractTests 2>&1 | tee "$RUNNER_TEMP/contract-tests.log"
+          python3 - "$RUNNER_TEMP/contract-tests.log" <<'PYTHON'
+          from pathlib import Path
+          import re
+          import sys
+          log = Path(sys.argv[1]).read_text()
+          source = Path("Tests/QonversionContractTests/ContractTests.swift").read_text()
+          expected = set(re.findall(r"^    func (test\w+)\(", source, re.MULTILINE))
+          results = re.findall(
+              r"^Test Case '-\[QonversionContractTests\.ContractTests (test\w+)\]' (passed|failed|skipped) \(",
+              log, re.MULTILINE,
+          )
+          passed = {name for name, result in results if result == "passed"}
+          if len(expected) < 13 or passed != expected or len(results) != len(expected):
+              raise SystemExit(
+                  f"Expected every v4 contract once: declared={len(expected)}, results={len(results)}, "
+                  f"missing={sorted(expected - passed)}, unexpected={sorted(passed - expected)}"
+              )
+          print(f"Passed all {len(expected)} staging contract tests")
+          PYTHON

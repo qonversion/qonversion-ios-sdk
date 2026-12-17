@@ -3,6 +3,7 @@
 //  Qonversion
 //
 
+import CryptoKit
 import Foundation
 
 /// Carries the previous SDK generation's purchase bookkeeping into this one.
@@ -23,9 +24,8 @@ import Foundation
 ///     no-op after the first success. Losing it re-sends the user's entire
 ///     purchase history to the backend once more.
 ///
-/// Nothing this SDK has already written is overwritten, and the legacy keys are
-/// consumed either way: undecodable data must not be retried on every launch
-/// forever.
+/// Existing values win. Consume undecodable options, but keep each usable
+/// source until its own replacement can be read back.
 struct LegacyPurchaseStateMigration {
 
     /// What the run actually managed to carry over. Returned (and logged) so
@@ -37,7 +37,6 @@ struct LegacyPurchaseStateMigration {
     }
 
     private enum LegacyKeys: String {
-        case suiteName = "qonversion.localstorage.main"
         case purchaseOptions = "com.qonversion.keys.purchases.options"
         case historicalDataSynced = "isHistoricalDataSynced"
     }
@@ -58,7 +57,7 @@ struct LegacyPurchaseStateMigration {
     init(
         localStorage: LocalStorageInterface,
         logger: LoggerWrapper,
-        legacyDefaults: UserDefaults? = UserDefaults(suiteName: LegacyPurchaseStateMigration.legacySuiteName),
+        legacyDefaults: UserDefaults? = UserDefaults(suiteName: LegacyDefaults.suiteName),
         hostDefaults: UserDefaults? = nil
     ) {
         self.localStorage = localStorage
@@ -67,16 +66,27 @@ struct LegacyPurchaseStateMigration {
         self.hostDefaults = hostDefaults
     }
 
-    static var legacySuiteName: String { LegacyKeys.suiteName.rawValue }
-
     @discardableResult
-    func run() -> Outcome {
+    func run(apiKey: String? = nil) -> Outcome {
+        let migration = LegacyDefaults.CacheMigration(host: hostDefaults, suite: legacyDefaults, apiKey: apiKey)
         var outcome = Outcome()
-        migratePurchaseOptions(into: &outcome)
-        migrateHistoricalDataFlag(into: &outcome)
+        do {
+            try migration.consume(LegacyKeys.purchaseOptions.rawValue) { sources in
+                try migratePurchaseOptions(from: sources, into: &outcome)
+                return !outcome.optionsDecodeFailed
+            }
+        } catch {
+            logger.warning("Failed to store the migrated purchase contexts: " + error.message)
+        }
 
-        LegacyDefaults.remove(LegacyKeys.purchaseOptions.rawValue, from: sources)
-        LegacyDefaults.remove(LegacyKeys.historicalDataSynced.rawValue, from: sources)
+        do {
+            try migration.consume(LegacyKeys.historicalDataSynced.rawValue) { sources in
+                try migrateHistoricalDataFlag(from: sources, into: &outcome)
+                return true
+            }
+        } catch {
+            logger.warning("Failed to store the historical sync flag: " + error.message)
+        }
 
         if outcome != Outcome() {
             logger.info("Migrated the previous SDK generation's purchase state: \(outcome.migratedAssociations) purchase contexts, historical sync flag \(outcome.migratedHistoricalFlag ? "carried over" : "absent").")
@@ -87,23 +97,18 @@ struct LegacyPurchaseStateMigration {
 
     // MARK: - Private
 
-    /// The host-provided defaults first, mirroring `QNUserDefaultsStorage`,
-    /// which wrote every blob to both and read the custom one first.
-    private var sources: [UserDefaults] {
-        return [hostDefaults, legacyDefaults].compactMap { $0 }
-    }
-
-    private func migratePurchaseOptions(into outcome: inout Outcome) {
-        guard let data: Data = LegacyDefaults.data(forKey: LegacyKeys.purchaseOptions.rawValue, in: sources) else { return }
-
-        let mappings: [String: AnyClass] = ["QONPurchaseOptions": LegacyArchivedPurchaseOptions.self]
-        guard let root = LegacyDefaults.unarchivedRoot(from: data, classMappings: mappings),
-              let archived = root as? [String: LegacyArchivedPurchaseOptions] else {
+    private func migratePurchaseOptions(from sources: [UserDefaults], into outcome: inout Outcome) throws {
+        let legacyKey = LegacyKeys.purchaseOptions.rawValue
+        guard let (archived, _) = LegacyDefaults.archive(
+            forKey: legacyKey, in: sources, as: [String: LegacyArchivedPurchaseOptions].self,
+            classMappings: ["QONPurchaseOptions": LegacyArchivedPurchaseOptions.self]
+        ) else {
             outcome.optionsDecodeFailed = true
             return
         }
 
-        var associations: [String: PurchaseAssociations] = (try? localStorage.object(forKey: TargetKeys.purchaseAssociations.rawValue, dataType: [String: PurchaseAssociations].self)) ?? [:]
+        let key = TargetKeys.purchaseAssociations.rawValue
+        var associations = try localStorage.object(forKey: key, dataType: [String: PurchaseAssociations].self) ?? [:]
         var migrated = 0
         for (storeProductId, options) in archived {
             // Never over an answer this SDK already has.
@@ -115,19 +120,17 @@ struct LegacyPurchaseStateMigration {
         }
         guard migrated > 0 else { return }
 
-        do {
-            try localStorage.set(associations, forKey: TargetKeys.purchaseAssociations.rawValue)
-            outcome.migratedAssociations = migrated
-        } catch {
-            logger.warning("Failed to store the migrated purchase contexts: " + error.message)
-        }
+        try LegacyDefaults.storeVerified(associations, forKey: key, in: localStorage)
+        outcome.migratedAssociations = migrated
     }
 
-    private func migrateHistoricalDataFlag(into outcome: inout Outcome) {
-        guard !localStorage.bool(forKey: TargetKeys.historicalDataSynced.rawValue) else { return }
+    private func migrateHistoricalDataFlag(from sources: [UserDefaults], into outcome: inout Outcome) throws {
+        let key = TargetKeys.historicalDataSynced.rawValue
+        guard !localStorage.bool(forKey: key) else { return }
         guard LegacyDefaults.bool(forKey: LegacyKeys.historicalDataSynced.rawValue, in: sources) else { return }
 
-        localStorage.set(bool: true, forKey: TargetKeys.historicalDataSynced.rawValue)
+        localStorage.set(bool: true, forKey: key)
+        guard localStorage.bool(forKey: key) else { throw LegacyDefaults.UnverifiedWrite(key: key) }
         outcome.migratedHistoricalFlag = true
     }
 }
@@ -173,18 +176,168 @@ final class LegacyArchivedPurchaseOptions: NSObject, NSCoding {
     }
 }
 
-// MARK: - Shared legacy reads
+// MARK: - Shared legacy storage
 
 /// The Objective-C SDK wrote every blob to BOTH its own suite and the
 /// host-provided `customUserDefaults`, and read the custom one first. Every
 /// migration therefore has to look in, and clean, both.
 enum LegacyDefaults {
 
-    static func data(forKey key: String, in sources: [UserDefaults]) -> Data? {
-        for source in sources {
-            if let data: Data = source.data(forKey: key) {
-                return data
+    static let suiteName = "qonversion.localstorage.main"
+    static let userIdKey = "com.qonversion.keys.storedUserID"
+    static let migrationCompleteKey = "qonversion.keys.legacyAccountMigrated"
+
+    struct UnverifiedWrite: LocalizedError {
+        let key: String
+        var errorDescription: String? { "Could not verify the stored value for \(key)." }
+    }
+
+    static func storeVerified<Value: Codable>(_ value: Value, forKey key: String, in storage: LocalStorageInterface) throws {
+        try storage.set(value, forKey: key)
+        guard let stored = try storage.object(forKey: key, dataType: Value.self) else {
+            throw UnverifiedWrite(key: key)
+        }
+
+        // Entitlement and PurchaseAssociations aren't Equatable. Compare their
+        // complete cache representations at the SDK encoder's date precision.
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = .sortedKeys
+        guard try encoder.encode(stored) == encoder.encode(value) else {
+            throw UnverifiedWrite(key: key)
+        }
+    }
+
+    /// The 6.x host defaults have priority. A mirror naming another account
+    /// cannot fill in missing values for this one.
+    static func matchingMirror(for hostUid: String?, suite: UserDefaults?) -> UserDefaults? {
+        if let hostUid, !hostUid.isEmpty,
+           let suiteUid = suite?.string(forKey: userIdKey), !suiteUid.isEmpty, suiteUid != hostUid {
+            return nil
+        }
+        return suite
+    }
+
+    /// Account adoption is one-shot. Each failed cache group can retry only
+    /// for the project and UID that owned it before UserService consumed the
+    /// legacy identity. The logout destination may be a different UID.
+    struct CacheMigration {
+        private let host: UserDefaults?
+        private let mirror: UserDefaults?
+        private let apiKey: String?
+        private let uid: String?
+        private let completed: Bool
+
+        init(host: UserDefaults?, suite: UserDefaults?, apiKey: String?) {
+            self.host = host
+            self.apiKey = apiKey
+            // 6.x did not stamp its cache with a project. If the suite also
+            // carries an explicit project, never use a conflicting mirror.
+            let suite = suite.flatMap { defaults -> UserDefaults? in
+                if let apiKey, let project = defaults.string(forKey: SDKStorageKeys.apiKey),
+                   project != apiKey { return nil }
+                return defaults
             }
+            completed = host?.bool(forKey: migrationCompleteKey) == true
+            let currentUid = host?.string(forKey: UserServiceStorageKeys.userIdKey.rawValue)
+            if completed {
+                uid = currentUid
+                mirror = matchingMirror(for: currentUid, suite: suite)
+            } else {
+                let hostUid = host?.string(forKey: userIdKey)
+                mirror = matchingMirror(for: hostUid ?? currentUid, suite: suite)
+                uid = [hostUid, mirror?.string(forKey: userIdKey), currentUid].compactMap { $0 }.first { !$0.isEmpty }
+            }
+        }
+
+        func consume(_ key: String, metadata: [String] = [], write: ([UserDefaults]) throws -> Bool) rethrows {
+            let pendingKey = "qonversion.keys.legacyRetry." + key
+            let keys = [key] + metadata
+            let sources = readableSources(pendingKey: pendingKey, keys: keys)
+            guard !sources.isEmpty else { return }
+            if sources.contains(where: { $0.object(forKey: key) != nil }) {
+                do {
+                    let decoded = try write(sources)
+                    // The only usable copy may be a temporarily unavailable
+                    // mirror. Retire corrupt archives only after checking both.
+                    if !decoded, completed, host?.dictionary(forKey: pendingKey)?["mirror"] != nil,
+                       !sources.contains(where: { $0 === mirror }) { return }
+                } catch {
+                    if !completed { recordFailure(pendingKey: pendingKey, keys: keys, sources: sources) }
+                    throw error
+                }
+            } else if completed {
+                // Metadata alone cannot complete a retry.
+                return
+            }
+
+            for key in keys { remove(key, from: sources) }
+            if completed {
+                if let mirror, sources.contains(where: { $0 === mirror }) {
+                    mirror.removeObject(forKey: pendingKey)
+                }
+                host?.removeObject(forKey: pendingKey)
+            }
+        }
+
+        private func readableSources(pendingKey: String, keys: [String]) -> [UserDefaults] {
+            if !completed {
+                // A failed mirror can outlive its legacy UID. A fresh host
+                // must neither adopt that orphaned entry nor remove it.
+                return [host, mirror].compactMap { $0 }.filter { $0.object(forKey: pendingKey) == nil }
+            }
+
+            guard let host, let apiKey, let uid,
+                  let pending = host.dictionary(forKey: pendingKey) as? [String: String],
+                  pending["project"] == apiKey, pending["uid"] == uid else { return [] }
+
+            var sources: [UserDefaults] = []
+            if let digest = pending["host"] {
+                guard fingerprint(host, keys: keys) == digest else { return [] }
+                sources.append(host)
+            }
+            if let digest = pending["mirror"], let mirror,
+               mirror.string(forKey: pendingKey) == digest, fingerprint(mirror, keys: keys) == digest {
+                sources.append(mirror)
+            }
+            return sources
+        }
+
+        private func recordFailure(pendingKey: String, keys: [String], sources: [UserDefaults]) {
+            guard let host, sources.contains(where: { $0 === host }),
+                  let apiKey, !apiKey.isEmpty, let uid else { return }
+            var pending = ["project": apiKey, "uid": uid]
+            pending["host"] = fingerprint(host, keys: keys)
+            if let mirror, sources.contains(where: { $0 === mirror }),
+               let digest = fingerprint(mirror, keys: keys) {
+                pending["mirror"] = digest
+                mirror.set(digest, forKey: pendingKey)
+            }
+            host.set(pending, forKey: pendingKey)
+        }
+
+        // Match the exact retained archive and metadata even if the shared
+        // suite has since been repopulated without a UID.
+        private func fingerprint(_ defaults: UserDefaults, keys: [String]) -> String? {
+            let values = keys.map { defaults.object(forKey: $0) }
+            guard values.contains(where: { $0 != nil }),
+                  let data = try? PropertyListSerialization.data(fromPropertyList: values.map { $0 ?? "" }, format: .binary, options: 0)
+            else { return nil }
+            return Data(SHA256.hash(data: data)).base64EncodedString()
+        }
+    }
+
+    /// Validate the root before choosing a copy. Only a decode failure can
+    /// fall through to the mirror; a failed write must retry the same snapshot.
+    static func archive<Value>(
+        forKey key: String, in sources: [UserDefaults], as type: Value.Type,
+        classMappings: [String: AnyClass] = [:], accepting: (Value) -> Bool = { _ in true }
+    ) -> (Value, UserDefaults)? {
+        for source in sources {
+            guard let data = source.data(forKey: key),
+                  let value = unarchivedRoot(from: data, classMappings: classMappings) as? Value,
+                  accepting(value) else { continue }
+            return (value, source)
         }
 
         return nil
@@ -230,5 +383,135 @@ enum LegacyDefaults {
         unarchiver.finishDecoding()
 
         return root
+    }
+}
+
+
+/// Recover only the identifiers from 6.18's two archives. The original
+/// request, receipt, URL and credentials never leave the archive. Reports are
+/// rebuilt from locally verified StoreKit history and use the normal v4 queue.
+struct LegacyPurchaseReportMigration {
+    private static let keyed = "com.qonversion.keys.requests.stored.purchases"
+    private static let mixed = "storedRequests"
+
+    private struct Purchase: Decodable, Hashable {
+        let transaction_id: String
+        let original_transaction_id: String
+        let product: String
+    }
+
+    private struct Body: Decodable {
+        let access_token: String
+        let debug_mode: Bool
+        let q_uid: String
+        let client_uid: String
+        let purchase: Purchase
+    }
+
+    let host: UserDefaults
+    let mirror: UserDefaults?
+    let apiKey: String
+    let userId: String
+
+    private var sources: [UserDefaults] {
+        [host, LegacyDefaults.matchingMirror(for: userId, suite: mirror)].compactMap { $0 }
+    }
+
+    var hasArchives: Bool {
+        sources.contains { $0.data(forKey: Self.keyed) != nil || $0.data(forKey: Self.mixed) != nil }
+    }
+
+    // Scoped independently of the current user's caches. A logout, a return
+    // to the original account or a mirrored archive must not re-import a row.
+    private var stagedKey: String {
+        "qonversion.keys.legacyPurchaseReports.\(apiKey.utf8.count).\(apiKey).\(userId)"
+    }
+
+    @discardableResult
+    func stage(store: StoreKitFacadeInterface, service: PurchasesServiceInterface, queue: RequestsStorageInterface,
+               access: TransactionAccess, alreadyHandled: (String) -> Bool = { _ in false }) async -> Set<String> {
+        guard !apiKey.isEmpty, !userId.isEmpty else { return [] }
+        var staged = Set(host.stringArray(forKey: stagedKey) ?? [])
+        let candidates = Set(sources.flatMap { purchases(in: $0) }).filter { !staged.contains($0.transaction_id) }
+        guard !candidates.isEmpty, let history = try? await store.historicalData().verified else { return [] }
+
+        var added = Set<String>()
+        let byId = Dictionary(grouping: candidates, by: \.transaction_id)
+        for transaction in history {
+            guard let id = transaction.id, !staged.contains(id),
+                  let matches = byId[id], matches.count == 1, let purchase = matches.first,
+                  transaction.originalId == purchase.original_transaction_id,
+                  transaction.productId == purchase.product, transaction.revocationDate == nil,
+                  transaction.jws?.isEmpty == false else { continue }
+            // A concurrent restore, listener or launch sweep can decide the
+            // next entry while this loop is staging the previous one.
+            guard !access.snapshot().excludes(id, userId: userId) else { continue }
+
+            // Replay or the unfinished sweep may have delivered the purchase
+            // while history was suspended. A live failure may have queued it.
+            func isQueued() -> Bool {
+                queue.fetchRequests().contains { $0.transactionId == id && $0.purchaseUserId == userId }
+            }
+            if !alreadyHandled(id) && !isQueued() {
+                service.enqueueForUserCreation(transaction, userId: userId, options: nil, trigger: .handleStoreKit2Transactions)
+                // Claim the transfer only once its new durable copy exists.
+                guard isQueued() else { continue }
+                added.insert(id)
+            }
+            staged.insert(id)
+            host.set(staged.sorted(), forKey: stagedKey)
+        }
+        return added
+    }
+
+    private func purchases(in source: UserDefaults) -> [Purchase] {
+        var purchases: [Purchase] = []
+        if let requests = archive(Self.keyed, in: source) as? [String: NSURLRequest] {
+            for (id, request) in requests {
+                if let purchase = purchase(in: request), purchase.transaction_id == id {
+                    purchases.append(purchase)
+                }
+            }
+        }
+        if let requests = archive(Self.mixed, in: source) as? [NSURLRequest] {
+            purchases.append(contentsOf: requests.compactMap { purchase(in: $0) })
+        }
+        return purchases
+    }
+
+    private func purchase(in request: NSURLRequest) -> Purchase? {
+        guard request.httpMethod == "POST", request.url?.path == "/v1/user/purchase",
+              let data = request.httpBody, let body = try? JSONDecoder().decode(Body.self, from: data),
+              body.q_uid == userId, body.client_uid == userId, !body.access_token.isEmpty,
+              !body.purchase.transaction_id.isEmpty, !body.purchase.original_transaction_id.isEmpty,
+              !body.purchase.product.isEmpty else { return nil }
+
+        // 6.18 stored the unprefixed key in the body. The project actually
+        // used for authorization has a test_ prefix when debug mode is on.
+        let effectiveKey = body.debug_mode ? "test_" + body.access_token : body.access_token
+        guard effectiveKey == apiKey, request.value(forHTTPHeaderField: "Authorization") == "Bearer " + apiKey else { return nil }
+        return body.purchase
+    }
+
+    private func archive(_ key: String, in source: UserDefaults) -> Any? {
+        // QNUserDefaultsStorage wrapped QNAPIClient's archived collection in
+        // a second keyed archive. Restrict decoding to Foundation types.
+        guard let outer = source.data(forKey: key),
+              let inner = try? NSKeyedUnarchiver.unarchivedObject(ofClass: NSData.self, from: outer) else { return nil }
+        // Foundation cannot decode the archived NSURLRequest with secure
+        // coding enabled on all supported versions. Validate the complete
+        // archive class table before decoding 6.18's non-secure format.
+        let allowed: Set<String> = [
+            "NSObject", "NSArray", "NSMutableArray", "NSDictionary", "NSMutableDictionary",
+            "NSURLRequest", "NSMutableURLRequest", "NSURL", "NSString", "NSMutableString",
+            "NSData", "NSMutableData", "NSNumber", "NSValue"
+        ]
+        guard let plist = try? PropertyListSerialization.propertyList(from: inner as Data, format: nil) as? [String: Any],
+              let objects = plist["$objects"] as? [Any] else { return nil }
+        for case let object as [String: Any] in objects where object["$classname"] != nil {
+            guard let name = object["$classname"] as? String, allowed.contains(name),
+                  let classes = object["$classes"] as? [String], classes.allSatisfy(allowed.contains) else { return nil }
+        }
+        return LegacyDefaults.unarchivedRoot(from: inner as Data, classMappings: [:])
     }
 }

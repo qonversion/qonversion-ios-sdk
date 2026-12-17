@@ -14,11 +14,20 @@ protocol PurchasesServiceInterface {
     @discardableResult
     func send(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger) async throws -> String?
 
-    /// Requests a backend-signed promotional offer for the store product.
-    func promotionalOffer(userId: String, offerId: String, productStoreId: String) async throws -> Qonversion.PromotionalOffer
+    /// Stores the complete report if the first user creation failed.
+    func enqueueForUserCreation(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger)
+
+    /// Requests a backend-signed promotional offer for the store product. The
+    /// app account token becomes part of the signed payload, so it must be the
+    /// one the purchase is made with.
+    func promotionalOffer(userId: String, offerId: String, productStoreId: String, appAccountToken: UUID?) async throws -> Qonversion.PromotionalOffer
 }
 
 extension PurchasesServiceInterface {
+
+    func promotionalOffer(userId: String, offerId: String, productStoreId: String) async throws -> Qonversion.PromotionalOffer {
+        try await promotionalOffer(userId: userId, offerId: offerId, productStoreId: productStoreId, appAccountToken: nil)
+    }
 
     @discardableResult
     func send(_ transaction: Qonversion.Transaction, userId: String, trigger: RequestTrigger) async throws -> String? {

@@ -62,7 +62,7 @@ final class CrashReportFilterTests: XCTestCase {
     }
 
     func testAnObjCEraSymbolIsStillRecognized() {
-        let symbols: [String] = [frame(0, appName, "-[QONNoCodesViewController viewDidLoad]")]
+        let symbols: [String] = [frame(0, appName, "-[QONProduct productID]")]
 
         XCTAssertEqual(CrashReportFilter.linkage(ofCallStackSymbols: symbols, appExecutableName: appName), .spm)
     }
@@ -177,48 +177,7 @@ final class CrashReportFilterTests: XCTestCase {
                      "\"My App\" is not the host executable \"My\"")
     }
 
-    // MARK: - the NoCodes module
 
-    func testANoCodesFrameworkFrameIsRecognized() {
-        // NoCodes is a separate module and a separate framework product, and it
-        // holds every piece of UIKit code in the SDK — the likeliest source of
-        // an NSException anywhere in it.
-        let symbols: [String] = [
-            frame(0, "CoreFoundation", "__exceptionPreprocess"),
-            frame(1, "NoCodes", "$s7NoCodes21NoCodesViewControllerC11viewDidLoadyyF"),
-            frame(2, appName, "main")
-        ]
-
-        XCTAssertEqual(CrashReportFilter.linkage(ofCallStackSymbols: symbols, appExecutableName: appName), .framework)
-    }
-
-    func testAMangledNoCodesSymbolInTheHostExecutableIsRecognized() {
-        let symbols: [String] = [
-            frame(0, "CoreFoundation", "__exceptionPreprocess"),
-            frame(1, appName, "$s7NoCodes21NoCodesViewControllerC11viewDidLoadyyF")
-        ]
-
-        XCTAssertEqual(CrashReportFilter.linkage(ofCallStackSymbols: symbols, appExecutableName: appName), .spm)
-    }
-
-    func testAHostFrameThatMerelyMentionsANoCodesTypeIsNotOurs() {
-        let symbols: [String] = [
-            frame(0, appName, "MyApp.PaywallRouter.present(screen: NoCodes.Screen) -> ()"),
-            frame(1, appName, "main")
-        ]
-
-        XCTAssertNil(CrashReportFilter.linkage(ofCallStackSymbols: symbols, appExecutableName: appName))
-    }
-
-    func testAnAppWhoseNameStartsWithTheNoCodesImageNameIsNotTheSdk() {
-        let sdkLikeAppName = "NoCodes Demo"
-        let symbols: [String] = [
-            frame(0, sdkLikeAppName, "$s12NoCodesDemo14LoginViewModelC5loginyyF"),
-            frame(1, sdkLikeAppName, "main")
-        ]
-
-        XCTAssertNil(CrashReportFilter.linkage(ofCallStackSymbols: symbols, appExecutableName: sdkLikeAppName))
-    }
 }
 
 // MARK: - persistence
@@ -324,6 +283,19 @@ final class CrashReportsStorageTests: XCTestCase {
 
         XCTAssertTrue(storage.all().isEmpty)
         XCTAssertTrue(fileStore.read().isEmpty)
+    }
+
+    // Application Support of a non-sandboxed macOS process is the user's own
+    // folder, shared by every app: without the host's own bundle identifier in
+    // the path, one vendor's crash-reports file would be read (and deleted on
+    // delivery) by every other Qonversion app installed on that Mac.
+    func testDefaultDirectoryIsScopedToTheHostBundleIdentifier() {
+        let expectedBundleComponent = Bundle.main.bundleIdentifier ?? "unknown"
+
+        let directory = CrashReportsFileStore.defaultDirectory()
+
+        XCTAssertEqual(directory?.lastPathComponent, expectedBundleComponent)
+        XCTAssertEqual(directory?.deletingLastPathComponent().lastPathComponent, "Qonversion")
     }
 
     private func makeReport(id: String = UUID().uuidString, name: String = "NSInvalidArgumentException") -> CrashReport {

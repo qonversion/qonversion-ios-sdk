@@ -41,4 +41,8 @@ protocol EntitlementsManagerInterface {
     /// transactions, merges them on top of the cached ones, persists the
     /// result and returns it. Never throws.
     func localFallbackEntitlements(for transactions: [Qonversion.Transaction]) async -> [String: Qonversion.Entitlement]
+
+    /// Calculates only the grants from these StoreKit transactions. Restore may
+    /// carry them to their confirmed owner without copying the current user's cache.
+    func storeEntitlements(for transactions: [Qonversion.Transaction]) async -> [String: Qonversion.Entitlement]
 }

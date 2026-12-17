@@ -46,7 +46,20 @@ final class QonversionAssembly {
     private var crashReportsStorageInstance: CrashReportsStorage?
     
     required init(apiKey: String, userDefaults: UserDefaults?, launchMode: Qonversion.LaunchMode = .analytics, baseURL: String? = nil, entitlementsCacheLifetime: Qonversion.EntitlementsCacheLifetime = .month, logLevel: Qonversion.LogLevel = .verbose) {
-        let userDefaults: UserDefaults = userDefaults ?? UserDefaults.standard
+        let usesInternalDefaults = userDefaults == nil
+        let userDefaults: UserDefaults = QonversionDefaults.resolve(userDefaults)
+        if usesInternalDefaults {
+            QonversionDefaults.moveStandardValues(
+                to: userDefaults,
+                keys: SDKStorageKeys.defaultSuiteMigrationKeys(
+                    currentApiKey: apiKey
+                )
+            )
+            QonversionDefaults.synchronizeStandardValues(
+                to: userDefaults,
+                keys: QonversionDefaults.sourceOverrideKeys
+            )
+        }
         let internalConfig = InternalConfig(userId: "", launchMode: launchMode, entitlementsCacheLifetime: entitlementsCacheLifetime, logLevel: logLevel)
         self.miscAssembly = MiscAssembly(apiKey: apiKey, userDefaults: userDefaults, internalConfig: internalConfig)
         self.servicesAssembly = ServicesAssembly(apiKey: apiKey, miscAssembly: miscAssembly, baseURL: baseURL)
@@ -59,29 +72,25 @@ final class QonversionAssembly {
             localStorage: miscAssembly.localStorage(),
             logger: miscAssembly.loggerWrapper()
         )
-        apiKeyChangeCleaner.run(apiKey: apiKey)
+        if apiKeyChangeCleaner.run(apiKey: apiKey) {
+            // The file mirror is the authoritative copy and survives the
+            // defaults wipe, so the previous project's crashes would be sent
+            // under the new project key.
+            crashReportsStorage().clear()
+        }
 
-        // Resolves the anonymous user id (persisted or generated) into InternalConfig.
-        _ = servicesAssembly.userService()
-
-        // The previous SDK generation mirrored every blob into the defaults the
-        // host handed it, so every migration below reads and cleans both.
+        // Version 6 mirrored each value into the host's configured defaults.
+        // Matching copies can fill gaps in the preferred account's cache.
         let hostDefaults: UserDefaults = miscAssembly.userDefaults
 
-        // The previous SDK generation's offline purchase queue cannot be
-        // replayed against v4; the unfinished-transaction sweep covers it.
-        let legacyPurchasesQueueMigration = LegacyPurchasesQueueMigration(hostDefaults: hostDefaults)
-        legacyPurchasesQueueMigration.run()
-
-        // ...but its entitlements cache and product mapping CAN be carried
-        // over, and must be: without them an upgrading user who opens the app
-        // offline has no access until the first successful request.
+        // A 6.x Analytics host may have finished a transaction before sending
+        // its report. Keep archived purchase requests until reconciled.
         let legacyEntitlementsMigration = LegacyEntitlementsMigration(
             localStorage: miscAssembly.localStorage(),
             logger: miscAssembly.loggerWrapper(),
             hostDefaults: hostDefaults
         )
-        legacyEntitlementsMigration.run()
+        legacyEntitlementsMigration.run(apiKey: apiKey)
 
         // Same launch, and before that sweep runs: the purchase context of an
         // unfinished transaction, and the flag that keeps syncHistoricalData()
@@ -91,7 +100,11 @@ final class QonversionAssembly {
             logger: miscAssembly.loggerWrapper(),
             hostDefaults: hostDefaults
         )
-        legacyPurchaseStateMigration.run()
+        legacyPurchaseStateMigration.run(apiKey: apiKey)
+
+        // Cache migrations compare both legacy uids before the user service
+        // consumes them and adopts the preferred account into InternalConfig.
+        _ = servicesAssembly.userService()
     }
 
     /// Registers every user-scoped cache with the user gate in a FIXED order,
@@ -110,8 +123,76 @@ final class QonversionAssembly {
 
     /// Resends requests that failed on transport in previous sessions —
     /// called once per initialization by the facade, after the graph is built.
-    func replayStoredRequests() {
-        servicesAssembly.requestProcessor().processStoredRequests()
+    @discardableResult
+    func replayStoredRequests() -> Task<Void, Never>? {
+        let processor = servicesAssembly.requestProcessor()
+        let migration = LegacyPurchaseReportMigration(
+            host: miscAssembly.userDefaults, mirror: UserDefaults(suiteName: LegacyDefaults.suiteName),
+            apiKey: miscAssembly.apiKey, userId: miscAssembly.internalConfig.userId
+        )
+        guard migration.hasArchives else { return processor.processStoredRequests() }
+
+        let store = servicesAssembly.storeKitFacade()
+        let service = servicesAssembly.purchasesService()
+        let queue = miscAssembly.requestsStorage()
+        let access = TransactionAccess(localStorage: miscAssembly.localStorage())
+        // Snapshot only the payer's IDs before replay can remove the rows.
+        // A logout during history also resets the in-memory reports gate.
+        let queued = Set(queue.fetchRequests().compactMap { request -> String? in
+            guard request.purchaseUserId == migration.userId else { return nil }
+            if let id = request.transactionId { return id }
+            // Older Swift queues only carried this ID in the dedup key.
+            let prefix = "createPurchase-\(migration.userId)-"
+            guard let key = request.dedupKey, key.hasPrefix(prefix) else { return nil }
+            return String(key.dropFirst(prefix.count))
+        })
+        let replay = processor.processStoredRequests()
+
+        // A second full pass would immediately retry failed purchases and
+        // auxiliary requests. Restrict reads to the new reports, but keep
+        // all acknowledgement and retry writes on the original queue.
+        struct MigratedReports: RequestsStorageInterface {
+            let queue: RequestsStorageInterface
+            let userId: String
+            let ids: Set<String>
+
+            func fetchRequests() -> [StoredRequest] {
+                queue.fetchRequests().filter { $0.purchaseUserId == userId && $0.transactionId.map(ids.contains) == true }
+            }
+
+            var cleanGeneration: Int { queue.cleanGeneration }
+            func clean() { queue.clean() }
+            func remove(_ request: StoredRequest) { queue.remove(request) }
+            func append(_ request: StoredRequest, ifGenerationIs generation: Int) {
+                queue.append(request, ifGenerationIs: generation)
+            }
+            func replace(_ request: StoredRequest, with replacement: StoredRequest, ifGenerationIs generation: Int) {
+                queue.replace(request, with: replacement, ifGenerationIs: generation)
+            }
+            func removeAll(ifGenerationIs generation: Int, where shouldRemove: @Sendable (StoredRequest) -> Bool) {
+                queue.removeAll(ifGenerationIs: generation, where: shouldRemove)
+            }
+        }
+
+        let provider = miscAssembly.internalConfig
+        let gate = miscAssembly.transactionReportsGate()
+        let session = gate.currentSession
+        return Task {
+            let added = await migration.stage(store: store, service: service, queue: queue, access: access) { id in
+                queued.contains(id) || (gate.wasReported(id) && gate.currentSession == session)
+            }
+            if !added.isEmpty, let base = processor as? RequestProcessor {
+                let reports = MigratedReports(queue: queue, userId: migration.userId, ids: added)
+                let followUp = RequestProcessor(
+                    baseURL: base.baseURL, networkProvider: base.networkProvider, headersBuilder: base.headersBuilder,
+                    errorHandler: base.errorHandler, decoder: base.decoder, retriableRequestKinds: base.retriableRequestKinds,
+                    requestsStorage: reports, rateLimiter: base.rateLimiter, reportsGate: base.reportsGate,
+                    criticalErrorLatch: base.criticalErrorLatch, userIdProvider: provider, transactionAccess: access
+                )
+                await followUp.processStoredRequests()?.value
+            }
+            await replay?.value
+        }
     }
 
     /// Starts capturing uncaught exceptions raised inside the SDK, chaining to

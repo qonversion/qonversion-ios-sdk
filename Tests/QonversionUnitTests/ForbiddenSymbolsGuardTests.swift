@@ -1,21 +1,3 @@
-//
-//  ForbiddenSymbolsGuardTests.swift
-//  QonversionUnitTests
-//
-//  A build-time guard, not a behaviour test. The SDK must never name the
-//  advertising framework or its symbols in shipped sources: App Review scans
-//  the compiled binary for those strings, and a match makes the SDK unusable in
-//  apps that declare no tracking — Kids Category apps above all. See
-//  AdvertisingIdReader for the full reasoning and the reflection path that
-//  replaces the linkage.
-//
-//  Sources/ is scanned, and so are the two build manifests: the linkage can be
-//  restored from Package.swift (`.linkedFramework`) or from the Xcode project
-//  (a frameworks build phase, or OTHER_LDFLAGS) without a single line of Swift
-//  changing. This test target is deliberately exempt: it has to spell the names
-//  out in order to assert they decode correctly, and it is never shipped.
-//
-
 import XCTest
 
 final class ForbiddenSymbolsGuardTests: XCTestCase {
@@ -27,7 +9,7 @@ final class ForbiddenSymbolsGuardTests: XCTestCase {
         "sharedManager",
     ]
 
-    func testShippedSourcesNeverNameTheAdvertisingFrameworkSymbols() throws {
+    func testCoreNeverNamesTheAdvertisingFrameworkSymbols() throws {
         let repositoryRoot: URL = repositoryRoot()
         let scannedFiles: [URL] = try scannedFiles(in: repositoryRoot)
         var offences: [String] = []
@@ -50,11 +32,10 @@ final class ForbiddenSymbolsGuardTests: XCTestCase {
 
         // Guards the guard: a broken path would otherwise pass vacuously.
         XCTAssertGreaterThan(scannedFiles.count, 100, "Scanned too few files — the source tree was probably not found")
-        XCTAssertEqual(offences, [], "Shipped sources and build manifests must not name the advertising identifier framework")
+        XCTAssertEqual(offences, [], "Only the optional provider may name the advertising identifier framework")
     }
 
-    /// Everything under `Sources/`, plus the two manifests that can restore the
-    /// linkage without any Swift file changing.
+    /// Check the core and build manifests. The dedicated provider is the only allowed reader.
     private func scannedFiles(in repositoryRoot: URL) throws -> [URL] {
         let sourcesDirectory: URL = repositoryRoot.appendingPathComponent("Sources")
 
@@ -71,10 +52,12 @@ final class ForbiddenSymbolsGuardTests: XCTestCase {
             "Could not enumerate \(sourcesDirectory.path)"
         )
 
+        let providerFile = sourcesDirectory.appendingPathComponent("QonversionIDFA/AdvertisingIdProvider.swift")
         var files: [URL] = []
         for case let fileURL as URL in unwrappedEnumerator {
             let resourceValues: URLResourceValues = try fileURL.resourceValues(forKeys: [.isRegularFileKey])
             guard resourceValues.isRegularFile == true else { continue }
+            if fileURL == providerFile { continue }
 
             files.append(fileURL)
         }

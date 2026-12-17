@@ -41,14 +41,19 @@ final class DeviceInfoCollector: DeviceInfoCollectorInterface {
 
     private let advertisingIdReader: AdvertisingIdReader
     private let installDateProvider: InstallDateProvider
+    private let vendorIdResolver: VendorIdResolver
 
-    init(installDateProvider: @escaping InstallDateProvider = DeviceInfoCollector.documentsCreationDate) {
+    init(
+        userDefaults: UserDefaults = .standard,
+        installDateProvider: @escaping InstallDateProvider = DeviceInfoCollector.documentsCreationDate
+    ) {
         let advertisingIdReader = AdvertisingIdReader()
         self.advertisingIdReader = advertisingIdReader
         self.installDateProvider = installDateProvider
+        self.vendorIdResolver = VendorIdResolver(userDefaults: userDefaults)
     }
 
-    func deviceInfo() -> Device {
+    func deviceInfo() async -> Device {
         // Built fresh on every call: advertisingId (ATT grant), locale and
         // appVersion change at runtime, and a cached snapshot would keep the
         // device update diff empty forever.
@@ -59,7 +64,7 @@ final class DeviceInfoCollector: DeviceInfoCollectorInterface {
         let country: String? = country()
         let language: String? = language()
         let advertisingId: String? = advertisingId()
-        let vendorId: String? = vendorId()
+        let vendorId: String? = await vendorId()
 
         let deviceInfo = Device(
             osName: OsName,
@@ -88,26 +93,23 @@ final class DeviceInfoCollector: DeviceInfoCollectorInterface {
         return headerDeviceInfo
     }
 
-    /// Nil unless the host app links Apple's advertising framework itself and
-    /// the user authorised tracking — see `AdvertisingIdReader` for why the SDK
-    /// never links it.
+    /// Returns nil for Kids Mode and when tracking is not authorised.
     func advertisingId() -> String? {
         return advertisingIdReader.advertisingId()
     }
 
     private func osVersion() -> String {
-        var osVersion: String? = nil
-
-        #if os(iOS)
-        osVersion = UIDevice.current.systemVersion
-        #elseif os(watchOS)
-        osVersion = WKInterfaceDevice.current().systemVersion
+        #if os(watchOS)
+        return WKInterfaceDevice.current().systemVersion
         #else
-        let systemVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
-        osVersion = "\(systemVersion.majorVersion).\(systemVersion.minorVersion).\(systemVersion.patchVersion)"
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        let majorMinor = "\(version.majorVersion).\(version.minorVersion)"
+        #if os(iOS)
+        // UIDevice omits the patch component on a major or minor release.
+        if version.patchVersion == 0 { return majorMinor }
         #endif
-
-        return osVersion ?? ""
+        return "\(majorMinor).\(version.patchVersion)"
+        #endif
     }
 
     private func deviceModel() -> String? {
@@ -155,17 +157,26 @@ final class DeviceInfoCollector: DeviceInfoCollectorInterface {
         }
     }
 
-    private func vendorId() -> String? {
-        var identifier: String? = nil
+    private func vendorId() async -> String? {
+        let identifier: String?
+        // Only macOS has no vendor identifier of its own — everywhere else a
+        // missing IDFV means "not yet", not "never".
+        let identityIsFinal: Bool
         #if os(iOS) || os(tvOS) || os(visionOS)
-        identifier = UIDevice.current.identifierForVendor?.uuidString
+        identifier = await MainActor.run { UIDevice.current.identifierForVendor?.uuidString }
+        identityIsFinal = false
         #elseif os(watchOS)
         identifier = WKInterfaceDevice.current().identifierForVendor?.uuidString
+        identityIsFinal = false
         #elseif os(macOS)
         identifier = getMacAddress()
+        identityIsFinal = true
+        #else
+        identifier = nil
+        identityIsFinal = false
         #endif
 
-        return identifier
+        return vendorIdResolver.resolve(systemVendorId: identifier, systemIdentityIsFinal: identityIsFinal)
     }
 
     #if os(macOS)

@@ -7,20 +7,15 @@ import Foundation
 
 protocol RequestsStorageInterface: Sendable {
 
-    /// Persists a failed retriable request for the offline replay, and only
-    /// while the queue still belongs to the same user: the request was sent
-    /// for the uid that was current when it was enqueued, so a clean() that
-    /// landed while it was in flight (user switch) must not be undone by its
-    /// failure. Skips the request when one with the same non-nil dedupKey is
-    /// already queued.
+    /// Auxiliary requests expire on user switch. Purchase reports stay
+    /// bound to the reporting UID and survive a switch even while in flight.
     func append(_ request: StoredRequest, ifGenerationIs generation: Int)
 
     /// Removes a delivered request from the queue.
     func remove(_ request: StoredRequest)
 
-    /// Atomically swaps a queued request for an updated copy of itself, and
-    /// only while the queue still belongs to the same user: a clean() in
-    /// between must not be undone by the replacement.
+    /// Atomically updates an existing entry. A stale generation cannot
+    /// replace auxiliary requests belonging to a new user.
     func replace(_ request: StoredRequest, with replacement: StoredRequest, ifGenerationIs generation: Int)
 
     /// Drops every queued request the predicate matches, and only while the

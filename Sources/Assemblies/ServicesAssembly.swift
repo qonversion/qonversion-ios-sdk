@@ -152,7 +152,7 @@ final class ServicesAssembly {
         // Shared SDK-wide, unlike the processor itself.
         let criticalErrorLatch: CriticalErrorLatch = miscAssembly.criticalErrorLatch()
 
-        let processor = RequestProcessor(baseURL: baseURL, networkProvider: networkProvider, headersBuilder: headersBuilder, errorHandler: errorHandler, decoder: decoder, retriableRequestKinds: retriableRequestKinds, requestsStorage: requestsStorage, rateLimiter: rateLimiter, delayCalculator: miscAssembly.delayCalculator(), reportsGate: reportsGate, criticalErrorLatch: criticalErrorLatch)
+        let processor = RequestProcessor(baseURL: baseURL, networkProvider: networkProvider, headersBuilder: headersBuilder, errorHandler: errorHandler, decoder: decoder, retriableRequestKinds: retriableRequestKinds, requestsStorage: requestsStorage, rateLimiter: rateLimiter, delayCalculator: miscAssembly.delayCalculator(), reportsGate: reportsGate, criticalErrorLatch: criticalErrorLatch, userIdProvider: miscAssembly.userIdProvider(), transactionAccess: TransactionAccess(localStorage: miscAssembly.localStorage()))
         
         return processor
     }
@@ -189,7 +189,7 @@ final class ServicesAssembly {
             return deviceInfoCollectorInstance
         }
         
-        let deviceInfoCollector = DeviceInfoCollector()
+        let deviceInfoCollector = DeviceInfoCollector(userDefaults: miscAssembly.userDefaults)
         deviceInfoCollectorInstance = deviceInfoCollector
         
         return deviceInfoCollector
@@ -202,7 +202,13 @@ final class ServicesAssembly {
         return networkProvider
     }
     
+    private static let sdkSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForResource = RequestProcessor.transportBudget
+        return URLSession(configuration: config)
+    }()
+
     func urlSession() -> URLSession {
-        return URLSession.shared
+        return Self.sdkSession
     }
 }

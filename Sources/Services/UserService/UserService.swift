@@ -10,6 +10,7 @@ import Foundation
 /// Storage keys shared between UserService and the user gate (UserManager).
 enum UserServiceStorageKeys: String {
     case userIdKey = "qonversion.keys.userId"
+    case externalIdentityKey = "qonversion.keys.identityExternalId"
     // The install's first anonymous uid — logout returns to it.
     case originalUserIdKey = "qonversion.keys.originalUserId"
 }
@@ -17,11 +18,8 @@ enum UserServiceStorageKeys: String {
 fileprivate enum Constants: String {
     case userIdPrefix = "QON_"
     // The uid keys of the previous production SDK generation.
-    case legacyUserIdKey = "com.qonversion.keys.storedUserID"
     case legacyOriginalUserIdKey = "com.qonversion.keys.originalUserID"
-    // That generation persisted everything into its own UserDefaults suite,
-    // never into the standard/configured one — the migration must read there.
-    case legacySuiteName = "qonversion.localstorage.main"
+    case legacyIdentityKey = "com.qonversion.keys.identityUserID"
     // The backend's answer (422) to a create carrying a uid it already knows.
     case alreadyExistsApiCode = "already_exists"
 }
@@ -123,44 +121,40 @@ extension UserService {
     }
 
     private func prepareUserId() {
-        // An install updated from the previous SDK generation keeps its user:
-        // the legacy uid moves to the new storage and the legacy key is cleaned.
-        if let legacyUserId: String = consumeLegacyValue(forKey: Constants.legacyUserIdKey.rawValue) {
-            localStorage.set(string: legacyUserId, forKey: UserServiceStorageKeys.userIdKey.rawValue)
-            internalConfig.userId = legacyUserId
-            // An install identified in the previous SDK carries the identified
-            // uid as its current one — the TRUE original anonymous uid lives
-            // in the production original-user key.
-            let legacyOriginalUserId: String? = consumeLegacyValue(forKey: Constants.legacyOriginalUserIdKey.rawValue)
-            rememberOriginalUserIdIfNeeded(legacyOriginalUserId ?? legacyUserId)
-            return
+        if !localStorage.bool(forKey: LegacyDefaults.migrationCompleteKey) {
+            migrateLegacyUser()
+            // Account adoption stays closed even when a cache write failed.
+            // The assembly retries those entries only for their recorded owner.
+            localStorage.set(bool: true, forKey: LegacyDefaults.migrationCompleteKey)
         }
-
         let userId: String = localStorage.string(forKey: UserServiceStorageKeys.userIdKey.rawValue) ?? generateUserId()
         internalConfig.userId = userId
         rememberOriginalUserIdIfNeeded(userId)
     }
 
-    /// Reads a key of the previous SDK generation and removes it, so the
-    /// migration runs exactly once. The dedicated production suite comes
-    /// first; the configured storage is checked as well, since a host app may
-    /// have pointed the previous SDK at its own UserDefaults.
-    private func consumeLegacyValue(forKey key: String) -> String? {
-        let legacyDefaults: UserDefaults? = UserDefaults(suiteName: Constants.legacySuiteName.rawValue)
-        if let suiteValue: String = legacyDefaults?.string(forKey: key), !suiteValue.isEmpty {
-            legacyDefaults?.removeObject(forKey: key)
-            localStorage.removeObject(forKey: key)
-            return suiteValue
+    private func migrateLegacyUser() {
+        let suite = UserDefaults(suiteName: LegacyDefaults.suiteName)
+        let hostUid = localStorage.string(forKey: LegacyDefaults.userIdKey) ?? localStorage.string(forKey: UserServiceStorageKeys.userIdKey.rawValue)
+        let mirror = LegacyDefaults.matchingMirror(for: hostUid, suite: suite)
+        func legacyString(_ key: String) -> String? {
+            if let value = localStorage.string(forKey: key), !value.isEmpty { return value }
+            guard let value = mirror?.string(forKey: key), !value.isEmpty else { return nil }
+            return value
         }
 
-        if let storageValue: String = localStorage.string(forKey: key), !storageValue.isEmpty {
-            localStorage.removeObject(forKey: key)
-            return storageValue
+        guard let legacyUserId = legacyString(LegacyDefaults.userIdKey) else { return }
+        localStorage.set(string: legacyUserId, forKey: UserServiceStorageKeys.userIdKey.rawValue)
+        let original = legacyString(Constants.legacyOriginalUserIdKey.rawValue)
+        rememberOriginalUserIdIfNeeded(original ?? legacyUserId)
+        if let identity = legacyString(Constants.legacyIdentityKey.rawValue) {
+            localStorage.set(string: identity, forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)
         }
-
-        legacyDefaults?.removeObject(forKey: key)
-        localStorage.removeObject(forKey: key)
-        return nil
+        // Drop the mirror before the preferred copy. An interrupted migration
+        // can still resume from the preferred account until all values are stored.
+        for key in [Constants.legacyOriginalUserIdKey.rawValue, Constants.legacyIdentityKey.rawValue, LegacyDefaults.userIdKey] {
+            mirror?.removeObject(forKey: key)
+            localStorage.removeObject(forKey: key)
+        }
     }
 
     /// The anonymous user this install started with: identity switches move

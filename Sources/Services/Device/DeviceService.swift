@@ -30,6 +30,15 @@ final class DeviceService: DeviceServiceInterface {
         self.encoder = encoder
     }
     
+    func boundToCurrentUser() -> DeviceServiceInterface {
+        struct Owner: UserIdProvider {
+            let id: String
+            func getUserId() -> String { id }
+        }
+        let owner = Owner(id: userIdProvider.getUserId())
+        return DeviceService(requestProcessor: requestProcessor, localStorage: localStorage, userIdProvider: owner, encoder: encoder)
+    }
+
     func save(device: Device) throws {
         try localStorage.set(device, forKey: deviceKey())
     }

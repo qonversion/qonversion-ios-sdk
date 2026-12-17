@@ -35,13 +35,13 @@
 		C600000000000000000000B1 /* SDKVersion.swift in Sources */ = {isa = PBXBuildFile; fileRef = C600000000000000000000A1 /* SDKVersion.swift */; };
 		CB00000000000000000000B1 /* IntegrationsInfoCollector.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB00000000000000000000A1 /* IntegrationsInfoCollector.swift */; };
 		AD00000000000000000000B1 /* AdvertisingIdReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD00000000000000000000A1 /* AdvertisingIdReader.swift */; };
+		AD00000000000000000000B2 /* AdvertisingIdProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD00000000000000000000A2 /* AdvertisingIdProvider.swift */; };
 		C900000000000000000000B1 /* RequestTrigger.swift in Sources */ = {isa = PBXBuildFile; fileRef = C900000000000000000000A1 /* RequestTrigger.swift */; };
 		C800000000000000000000B1 /* IntroEligibility.swift in Sources */ = {isa = PBXBuildFile; fileRef = C800000000000000000000A1 /* IntroEligibility.swift */; };
 		C500000000000000000000B1 /* PurchaseAssociationsStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = C500000000000000000000A1 /* PurchaseAssociationsStorage.swift */; };
 		C400000000000000000000B1 /* ListEnvelope.swift in Sources */ = {isa = PBXBuildFile; fileRef = C400000000000000000000A1 /* ListEnvelope.swift */; };
 		C100000000000000000000B1 /* AsyncMulticast.swift in Sources */ = {isa = PBXBuildFile; fileRef = C100000000000000000000A1 /* AsyncMulticast.swift */; };
 		D300000000000000000000B1 /* JSONDecoding.swift in Sources */ = {isa = PBXBuildFile; fileRef = D300000000000000000000A1 /* JSONDecoding.swift */; };
-		D400000000000000000000B1 /* LegacyPurchasesQueueMigration.swift in Sources */ = {isa = PBXBuildFile; fileRef = D400000000000000000000A1 /* LegacyPurchasesQueueMigration.swift */; };
 		D500000000000000000000B1 /* LegacyEntitlementsMigration.swift in Sources */ = {isa = PBXBuildFile; fileRef = D500000000000000000000A1 /* LegacyEntitlementsMigration.swift */; };
 		DA00000000000000000000B1 /* ApiKeyChangeCleaner.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA00000000000000000000A1 /* ApiKeyChangeCleaner.swift */; };
 		D600000000000000000000B1 /* CrashReport.swift in Sources */ = {isa = PBXBuildFile; fileRef = D600000000000000000000A1 /* CrashReport.swift */; };
@@ -96,10 +96,13 @@
 		70CD93162BC6E22B0039D65C /* ResponseDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70CD92C82BC6E22B0039D65C /* ResponseDecoder.swift */; };
 		70CD93172BC6E22B0039D65C /* ResponseDecoderInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70CD92C92BC6E22B0039D65C /* ResponseDecoderInterface.swift */; };
 		70CD93182BC6E22B0039D65C /* LocalStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70CD92CC2BC6E22B0039D65C /* LocalStorage.swift */; };
+		F100000000000000000000B1 /* DefaultSuiteMigration.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000A1 /* DefaultSuiteMigration.swift */; };
+		F100000000000000000000B2 /* QonversionDefaults.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000A2 /* QonversionDefaults.swift */; };
 		70CD93192BC6E22B0039D65C /* LocalStorageInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70CD92CD2BC6E22B0039D65C /* LocalStorageInterface.swift */; };
 		70CD931A2BC6E22B0039D65C /* PropertiesStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70CD92CF2BC6E22B0039D65C /* PropertiesStorage.swift */; };
 		70CD931B2BC6E22B0039D65C /* UserPropertiesStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70CD92D02BC6E22B0039D65C /* UserPropertiesStorage.swift */; };
 		70CD931C2BC6E22B0039D65C /* DeviceInfoCollector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70CD92D32BC6E22B0039D65C /* DeviceInfoCollector.swift */; };
+		F100000000000000000000B3 /* VendorIdResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000A3 /* VendorIdResolver.swift */; };
 		70CD931D2BC6E22B0039D65C /* DeviceInfoCollectorInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70CD92D42BC6E22B0039D65C /* DeviceInfoCollectorInterface.swift */; };
 		70CD931E2BC6E22B0039D65C /* DeviceService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70CD92D52BC6E22B0039D65C /* DeviceService.swift */; };
 		70CD931F2BC6E22B0039D65C /* DeviceServiceInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70CD92D62BC6E22B0039D65C /* DeviceServiceInterface.swift */; };
@@ -128,10 +131,6 @@
 		70CD93362BC6E22B0039D65C /* Qonversion.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70CD92F22BC6E22B0039D65C /* Qonversion.swift */; };
 		70CD93372BC6E22B0039D65C /* StorageConstants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70CD92F32BC6E22B0039D65C /* StorageConstants.swift */; };
 		70D876CF2B8634230059AA2B /* StoreKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 70D876CE2B8634230059AA2B /* StoreKit.framework */; };
-		70D877122B8F4E5E0059AA2B /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70D877112B8F4E5E0059AA2B /* AppDelegate.swift */; };
-		70D877142B8F4E5E0059AA2B /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70D877132B8F4E5E0059AA2B /* SceneDelegate.swift */; };
-		70D877162B8F4E5E0059AA2B /* ViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70D877152B8F4E5E0059AA2B /* ViewController.swift */; };
-		70D877192B8F4E5E0059AA2B /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 70D877172B8F4E5E0059AA2B /* Main.storyboard */; };
 		70D8771B2B8F4E5F0059AA2B /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 70D8771A2B8F4E5F0059AA2B /* Assets.xcassets */; };
 		70D8771E2B8F4E5F0059AA2B /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 70D8771C2B8F4E5F0059AA2B /* LaunchScreen.storyboard */; };
 		70D877232B8F5B370059AA2B /* Qonversion.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 70F163A22B6D0D3D00033BEF /* Qonversion.framework */; };
@@ -144,70 +143,28 @@
 		70EA735D2BD6B66300B0DFDA /* ProductsManagerInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70EA735C2BD6B66300B0DFDA /* ProductsManagerInterface.swift */; };
 		A700000000000000000000B1 /* ProductsDataSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = A700000000000000000000A1 /* ProductsDataSource.swift */; };
 		70EA735F2BD6B68000B0DFDA /* ProductsManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70EA735E2BD6B68000B0DFDA /* ProductsManager.swift */; };
-		AC0DE0000000000000000002 /* MiscAssembly.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000001 /* MiscAssembly.swift */; };
-		AC0DE0000000000000000004 /* NoCodesAssembly.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000003 /* NoCodesAssembly.swift */; };
-		AC0DE0000000000000000006 /* NoCodesViewsAssembly.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000005 /* NoCodesViewsAssembly.swift */; };
-		AC0DE0000000000000000008 /* ServicesAssembly.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000007 /* ServicesAssembly.swift */; };
-		AC0DE000000000000000000A /* Delegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000009 /* Delegate.swift */; };
-		AC0DE000000000000000000C /* DeviceInfoCollector.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000000B /* DeviceInfoCollector.swift */; };
-		AC0DE000000000000000000E /* DeviceInfoCollectorInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000000D /* DeviceInfoCollectorInterface.swift */; };
-		AC0DE0000000000000000010 /* Device.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000000F /* Device.swift */; };
-		AC0DE0000000000000000012 /* NoCodesAction.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000011 /* NoCodesAction.swift */; };
-		AC0DE0000000000000000014 /* NoCodesError.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000013 /* NoCodesError.swift */; };
-		AC0DE0000000000000000016 /* NoCodesErrorType.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000015 /* NoCodesErrorType.swift */; };
-		AC0DE0000000000000000018 /* NoCodesLoadingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000017 /* NoCodesLoadingView.swift */; };
-		AC0DE000000000000000001A /* NoCodesPresentationConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000019 /* NoCodesPresentationConfiguration.swift */; };
-		AC0DE000000000000000001C /* NoCodesScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000001B /* NoCodesScreen.swift */; };
-		AC0DE000000000000000001E /* NoCodesTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000001D /* NoCodesTheme.swift */; };
-		AC0DE0000000000000000020 /* ScreenEvent.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000001F /* ScreenEvent.swift */; };
-		AC0DE0000000000000000022 /* ScreenEventType.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000021 /* ScreenEventType.swift */; };
-		AC0DE0000000000000000024 /* NoCodesMapper.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000023 /* NoCodesMapper.swift */; };
-		AC0DE0000000000000000026 /* NoCodesMapperInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000025 /* NoCodesMapperInterface.swift */; };
-		AC0DE0000000000000000028 /* ApiError.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000027 /* ApiError.swift */; };
-		AC0DE000000000000000002A /* EmptyApiResponse.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000029 /* EmptyApiResponse.swift */; };
-		AC0DE000000000000000002C /* ErrorConstants.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000002B /* ErrorConstants.swift */; };
-		AC0DE000000000000000002E /* Header.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000002D /* Header.swift */; };
-		AC0DE0000000000000000030 /* HeadersBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000002F /* HeadersBuilder.swift */; };
-		AC0DE0000000000000000032 /* HeadersBuilderInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000031 /* HeadersBuilderInterface.swift */; };
-		AC0DE0000000000000000034 /* NetworkErrorHandler.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000033 /* NetworkErrorHandler.swift */; };
-		AC0DE0000000000000000036 /* NetworkErrorHandlerInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000035 /* NetworkErrorHandlerInterface.swift */; };
-		AC0DE0000000000000000038 /* NetworkProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000037 /* NetworkProvider.swift */; };
-		AC0DE000000000000000003A /* NetworkProviderInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000039 /* NetworkProviderInterface.swift */; };
-		AC0DE000000000000000003C /* RateLimiter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000003B /* RateLimiter.swift */; };
-		AC0DE000000000000000003E /* RateLimiterInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000003D /* RateLimiterInterface.swift */; };
-		AC0DE0000000000000000040 /* Request.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000003F /* Request.swift */; };
-		AC0DE0000000000000000042 /* RequestType.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000041 /* RequestType.swift */; };
-		AC0DE0000000000000000044 /* RequestProcessor.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000043 /* RequestProcessor.swift */; };
-		AC0DE0000000000000000046 /* RequestProcessorInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000045 /* RequestProcessorInterface.swift */; };
-		AC0DE0000000000000000048 /* ResponseDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000047 /* ResponseDecoder.swift */; };
-		AC0DE000000000000000004A /* ResponseDecoderInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000049 /* ResponseDecoderInterface.swift */; };
-		AC0DE000000000000000004C /* NoCodes.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000004B /* NoCodes.swift */; };
-		AC0DE00000000000000000F2 /* SDKVersion.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE00000000000000000F1 /* SDKVersion.swift */; };
-		AC0DE000000000000000004E /* NoCodesConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000004D /* NoCodesConfiguration.swift */; };
-		AC0DE0000000000000000050 /* NoCodesFlowCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000004F /* NoCodesFlowCoordinator.swift */; };
-		AC0DE0000000000000000052 /* NoCodesNavigationController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000051 /* NoCodesNavigationController.swift */; };
-		AC0DE0000000000000000054 /* NoCodesViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000053 /* NoCodesViewController.swift */; };
-		AC0DE0000000000000000056 /* FallbackService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000055 /* FallbackService.swift */; };
-		AC0DE0000000000000000058 /* FallbackServiceInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000057 /* FallbackServiceInterface.swift */; };
-		AC0DE000000000000000005A /* ImagePreloader.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000059 /* ImagePreloader.swift */; };
-		AC0DE000000000000000005C /* ImagePreloaderInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000005B /* ImagePreloaderInterface.swift */; };
-		AC0DE000000000000000005E /* NoCodesService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000005D /* NoCodesService.swift */; };
-		AC0DE0000000000000000060 /* NoCodesServiceInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000005F /* NoCodesServiceInterface.swift */; };
-		AC0DE0000000000000000062 /* ScreenEventsService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000061 /* ScreenEventsService.swift */; };
-		AC0DE0000000000000000064 /* ScreenEventsServiceInterface.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000063 /* ScreenEventsServiceInterface.swift */; };
-		AC0DE0000000000000000066 /* SkeletonView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000065 /* SkeletonView.swift */; };
-		AC0DE0000000000000000068 /* LoggerWrapper.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000067 /* LoggerWrapper.swift */; };
-		AC0DE000000000000000006A /* NoCodesContextBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000069 /* NoCodesContextBuilder.swift */; };
-		AC0DE000000000000000006C /* NoCodesHTMLInjector.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000006B /* NoCodesHTMLInjector.swift */; };
-		AC0DE000000000000000020B /* NoCodesScreenLifecycle.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000020A /* NoCodesScreenLifecycle.swift */; };
-		AC0DE000000000000000020D /* NoCodesJavaScript.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000020C /* NoCodesJavaScript.swift */; };
-		AC0DE000000000000000020F /* NoCodesURLRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000020E /* NoCodesURLRouter.swift */; };
-		AC0DE000000000000000006E /* Utils.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000006D /* Utils.swift */; };
-		AC0DE000000000000000007B /* NoCodes.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000070 /* NoCodes.framework */; };
-		AC0DE000000000000000007C /* NoCodes.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = AC0DE0000000000000000070 /* NoCodes.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
-		AC0DE000000000000000007E /* NoCodesViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000007D /* NoCodesViewController.swift */; };
-		AC0DE0000000000000000080 /* nocodes_fallbacks.json in Resources */ = {isa = PBXBuildFile; fileRef = AC0DE000000000000000007F /* nocodes_fallbacks.json */; };
-		AC0DE0000000000000000200 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 70CD92EF2BC6E22B0039D65C /* PrivacyInfo.xcprivacy */; };
+		ACD0E20000000000000000001 /* SampleApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD0E10000000000000000001 /* SampleApp.swift */; };
+		ACD0E20000000000000000002 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD0E10000000000000000002 /* AppState.swift */; };
+		ACD0E20000000000000000003 /* ConfigurationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD0E10000000000000000003 /* ConfigurationManager.swift */; };
+		ACD0E20000000000000000004 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD0E10000000000000000004 /* ContentView.swift */; };
+		ACD0E20000000000000000005 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD0E10000000000000000005 /* HomeView.swift */; };
+		ACD0E20000000000000000006 /* ProductsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD0E10000000000000000006 /* ProductsView.swift */; };
+		ACD0E20000000000000000007 /* ProductDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD0E10000000000000000007 /* ProductDetailView.swift */; };
+		ACD0E20000000000000000008 /* EntitlementsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD0E10000000000000000008 /* EntitlementsView.swift */; };
+		ACD0E20000000000000000009 /* EntitlementDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD0E10000000000000000009 /* EntitlementDetailView.swift */; };
+		ACD0E2000000000000000000A /* RemoteConfigsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD0E1000000000000000000A /* RemoteConfigsView.swift */; };
+		ACD0E2000000000000000000B /* UserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD0E1000000000000000000B /* UserView.swift */; };
+		ACD0E2000000000000000000D /* MoreView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD0E1000000000000000000D /* MoreView.swift */; };
+		ACD0E2000000000000000000E /* OtherView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD0E1000000000000000000E /* OtherView.swift */; };
+		ACD0E2000000000000000000F /* qonversion_ios_fallbacks.json in Resources */ = {isa = PBXBuildFile; fileRef = ACD0E1000000000000000000F /* qonversion_ios_fallbacks.json */; };
+		D23010000000000000000004 /* StoreKitTestHostApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = D23010000000000000000003 /* StoreKitTestHostApp.swift */; };
+		D23010000000000000000005 /* Qonversion.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 70F163A22B6D0D3D00033BEF /* Qonversion.framework */; };
+		D23010000000000000000006 /* Qonversion.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 70F163A22B6D0D3D00033BEF /* Qonversion.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		D23010000000000000000027 /* StoreKitSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D23010000000000000000023 /* StoreKitSessionTests.swift */; };
+		D23010000000000000000028 /* IntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D23010000000000000000024 /* IntegrationTests.swift */; };
+		D23010000000000000000029 /* Mocks.swift in Sources */ = {isa = PBXBuildFile; fileRef = D23010000000000000000025 /* Mocks.swift */; };
+		D2301000000000000000002A /* Qonversion.storekit in Resources */ = {isa = PBXBuildFile; fileRef = D23010000000000000000026 /* Qonversion.storekit */; };
+		D2301000000000000000002B /* Qonversion.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 70F163A22B6D0D3D00033BEF /* Qonversion.framework */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -218,19 +175,19 @@
 			remoteGlobalIDString = 70F163A12B6D0D3D00033BEF;
 			remoteInfo = Qonversion;
 		};
-		AC0DE0000000000000000078 /* PBXContainerItemProxy */ = {
+		D2301000000000000000000B /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 70F163992B6D0D3D00033BEF /* Project object */;
 			proxyType = 1;
 			remoteGlobalIDString = 70F163A12B6D0D3D00033BEF;
 			remoteInfo = Qonversion;
 		};
-		AC0DE000000000000000007A /* PBXContainerItemProxy */ = {
+		D2301000000000000000002F /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 70F163992B6D0D3D00033BEF /* Project object */;
 			proxyType = 1;
-			remoteGlobalIDString = AC0DE0000000000000000071;
-			remoteInfo = NoCodes;
+			remoteGlobalIDString = D23010000000000000000001;
+			remoteInfo = StoreKitTestHost;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -241,8 +198,18 @@
 			dstPath = "";
 			dstSubfolderSpec = 10;
 			files = (
-				AC0DE000000000000000007C /* NoCodes.framework in Embed Frameworks */,
 				70D877242B8F5B370059AA2B /* Qonversion.framework in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D2301000000000000000000A /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				D23010000000000000000006 /* Qonversion.framework in Embed Frameworks */,
 			);
 			name = "Embed Frameworks";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -285,13 +252,13 @@
 		C600000000000000000000A1 /* SDKVersion.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = SDKVersion.swift; sourceTree = "<group>"; };
 		CB00000000000000000000A1 /* IntegrationsInfoCollector.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = IntegrationsInfoCollector.swift; sourceTree = "<group>"; };
 		AD00000000000000000000A1 /* AdvertisingIdReader.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = AdvertisingIdReader.swift; sourceTree = "<group>"; };
+		AD00000000000000000000A2 /* AdvertisingIdProvider.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; name = AdvertisingIdProvider.swift; path = Sources/QonversionIDFA/AdvertisingIdProvider.swift; sourceTree = SOURCE_ROOT; };
 		C900000000000000000000A1 /* RequestTrigger.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = RequestTrigger.swift; sourceTree = "<group>"; };
 		C800000000000000000000A1 /* IntroEligibility.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = IntroEligibility.swift; sourceTree = "<group>"; };
 		C500000000000000000000A1 /* PurchaseAssociationsStorage.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PurchaseAssociationsStorage.swift; sourceTree = "<group>"; };
 		C400000000000000000000A1 /* ListEnvelope.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ListEnvelope.swift; sourceTree = "<group>"; };
 		C100000000000000000000A1 /* AsyncMulticast.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = AsyncMulticast.swift; sourceTree = "<group>"; };
 		D300000000000000000000A1 /* JSONDecoding.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = JSONDecoding.swift; sourceTree = "<group>"; };
-		D400000000000000000000A1 /* LegacyPurchasesQueueMigration.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = LegacyPurchasesQueueMigration.swift; sourceTree = "<group>"; };
 		D500000000000000000000A1 /* LegacyEntitlementsMigration.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = LegacyEntitlementsMigration.swift; sourceTree = "<group>"; };
 		DA00000000000000000000A1 /* ApiKeyChangeCleaner.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ApiKeyChangeCleaner.swift; sourceTree = "<group>"; };
 		D600000000000000000000A1 /* CrashReport.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CrashReport.swift; sourceTree = "<group>"; };
@@ -342,10 +309,13 @@
 		70CD92C82BC6E22B0039D65C /* ResponseDecoder.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ResponseDecoder.swift; sourceTree = "<group>"; };
 		70CD92C92BC6E22B0039D65C /* ResponseDecoderInterface.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ResponseDecoderInterface.swift; sourceTree = "<group>"; };
 		70CD92CC2BC6E22B0039D65C /* LocalStorage.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = LocalStorage.swift; sourceTree = "<group>"; };
+		F100000000000000000000A1 /* DefaultSuiteMigration.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = DefaultSuiteMigration.swift; sourceTree = "<group>"; };
+		F100000000000000000000A2 /* QonversionDefaults.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = QonversionDefaults.swift; sourceTree = "<group>"; };
 		70CD92CD2BC6E22B0039D65C /* LocalStorageInterface.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = LocalStorageInterface.swift; sourceTree = "<group>"; };
 		70CD92CF2BC6E22B0039D65C /* PropertiesStorage.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = PropertiesStorage.swift; sourceTree = "<group>"; };
 		70CD92D02BC6E22B0039D65C /* UserPropertiesStorage.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = UserPropertiesStorage.swift; sourceTree = "<group>"; };
 		70CD92D32BC6E22B0039D65C /* DeviceInfoCollector.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = DeviceInfoCollector.swift; sourceTree = "<group>"; };
+		F100000000000000000000A3 /* VendorIdResolver.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = VendorIdResolver.swift; sourceTree = "<group>"; };
 		70CD92D42BC6E22B0039D65C /* DeviceInfoCollectorInterface.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = DeviceInfoCollectorInterface.swift; sourceTree = "<group>"; };
 		70CD92D52BC6E22B0039D65C /* DeviceService.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = DeviceService.swift; sourceTree = "<group>"; };
 		70CD92D62BC6E22B0039D65C /* DeviceServiceInterface.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = DeviceServiceInterface.swift; sourceTree = "<group>"; };
@@ -377,10 +347,6 @@
 		70CD937A2BC9298E0039D65C /* Podfile */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text; path = Podfile; sourceTree = "<group>"; };
 		70D876CE2B8634230059AA2B /* StoreKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = StoreKit.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX14.2.sdk/System/iOSSupport/System/Library/Frameworks/StoreKit.framework; sourceTree = DEVELOPER_DIR; };
 		70D8770F2B8F4E5E0059AA2B /* Sample.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Sample.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		70D877112B8F4E5E0059AA2B /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
-		70D877132B8F4E5E0059AA2B /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
-		70D877152B8F4E5E0059AA2B /* ViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewController.swift; sourceTree = "<group>"; };
-		70D877182B8F4E5E0059AA2B /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/Main.storyboard; sourceTree = "<group>"; };
 		70D8771A2B8F4E5F0059AA2B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		70D8771D2B8F4E5F0059AA2B /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
 		70D8771F2B8F4E5F0059AA2B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -400,68 +366,27 @@
 		A700000000000000000000A1 /* ProductsDataSource.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProductsDataSource.swift; sourceTree = "<group>"; };
 		70EA735E2BD6B68000B0DFDA /* ProductsManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProductsManager.swift; sourceTree = "<group>"; };
 		70F163A22B6D0D3D00033BEF /* Qonversion.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Qonversion.framework; sourceTree = BUILT_PRODUCTS_DIR; };
-		AC0DE0000000000000000001 /* MiscAssembly.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = MiscAssembly.swift; path = Assemblies/MiscAssembly.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000003 /* NoCodesAssembly.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesAssembly.swift; path = Assemblies/NoCodesAssembly.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000005 /* NoCodesViewsAssembly.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesViewsAssembly.swift; path = Assemblies/NoCodesViewsAssembly.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000007 /* ServicesAssembly.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ServicesAssembly.swift; path = Assemblies/ServicesAssembly.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000009 /* Delegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Delegate.swift; path = Delegate.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000000B /* DeviceInfoCollector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = DeviceInfoCollector.swift; path = Device/DeviceInfoCollector.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000000D /* DeviceInfoCollectorInterface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = DeviceInfoCollectorInterface.swift; path = Device/DeviceInfoCollectorInterface.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000000F /* Device.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Device.swift; path = Entities/Device.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000011 /* NoCodesAction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesAction.swift; path = Entities/NoCodesAction.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000013 /* NoCodesError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesError.swift; path = Entities/NoCodesError.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000015 /* NoCodesErrorType.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesErrorType.swift; path = Entities/NoCodesErrorType.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000017 /* NoCodesLoadingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesLoadingView.swift; path = Entities/NoCodesLoadingView.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000019 /* NoCodesPresentationConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesPresentationConfiguration.swift; path = Entities/NoCodesPresentationConfiguration.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000001B /* NoCodesScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesScreen.swift; path = Entities/NoCodesScreen.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000001D /* NoCodesTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesTheme.swift; path = Entities/NoCodesTheme.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000001F /* ScreenEvent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ScreenEvent.swift; path = Entities/ScreenEvent.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000021 /* ScreenEventType.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ScreenEventType.swift; path = Entities/ScreenEventType.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000023 /* NoCodesMapper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesMapper.swift; path = Mappers/NoCodesMapper.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000025 /* NoCodesMapperInterface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesMapperInterface.swift; path = Mappers/NoCodesMapperInterface.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000027 /* ApiError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ApiError.swift; path = NetworkLayer/Entities/ApiError.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000029 /* EmptyApiResponse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = EmptyApiResponse.swift; path = NetworkLayer/Entities/EmptyApiResponse.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000002B /* ErrorConstants.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ErrorConstants.swift; path = NetworkLayer/Error/ErrorConstants.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000002D /* Header.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Header.swift; path = NetworkLayer/HeadersBuilder/Header.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000002F /* HeadersBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = HeadersBuilder.swift; path = NetworkLayer/HeadersBuilder/HeadersBuilder.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000031 /* HeadersBuilderInterface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = HeadersBuilderInterface.swift; path = NetworkLayer/HeadersBuilder/HeadersBuilderInterface.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000033 /* NetworkErrorHandler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NetworkErrorHandler.swift; path = NetworkLayer/NetworkErrorHandler/NetworkErrorHandler.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000035 /* NetworkErrorHandlerInterface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NetworkErrorHandlerInterface.swift; path = NetworkLayer/NetworkErrorHandler/NetworkErrorHandlerInterface.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000037 /* NetworkProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NetworkProvider.swift; path = NetworkLayer/NetworkProvider/NetworkProvider.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000039 /* NetworkProviderInterface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NetworkProviderInterface.swift; path = NetworkLayer/NetworkProvider/NetworkProviderInterface.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000003B /* RateLimiter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = RateLimiter.swift; path = NetworkLayer/RateLimiter/RateLimiter.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000003D /* RateLimiterInterface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = RateLimiterInterface.swift; path = NetworkLayer/RateLimiter/RateLimiterInterface.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000003F /* Request.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Request.swift; path = NetworkLayer/Request/Request.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000041 /* RequestType.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = RequestType.swift; path = NetworkLayer/Request/RequestType.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000043 /* RequestProcessor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = RequestProcessor.swift; path = NetworkLayer/RequestProcessor/RequestProcessor.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000045 /* RequestProcessorInterface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = RequestProcessorInterface.swift; path = NetworkLayer/RequestProcessor/RequestProcessorInterface.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000047 /* ResponseDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ResponseDecoder.swift; path = NetworkLayer/ResponseDecoder/ResponseDecoder.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000049 /* ResponseDecoderInterface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ResponseDecoderInterface.swift; path = NetworkLayer/ResponseDecoder/ResponseDecoderInterface.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000004B /* NoCodes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodes.swift; path = NoCodes.swift; sourceTree = "<group>"; };
-		AC0DE00000000000000000F1 /* SDKVersion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SDKVersion.swift; path = SDKVersion.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000004D /* NoCodesConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesConfiguration.swift; path = NoCodesConfiguration.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000004F /* NoCodesFlowCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesFlowCoordinator.swift; path = NoCodesFlowCoordinator.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000051 /* NoCodesNavigationController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesNavigationController.swift; path = NoCodesNavigationController.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000053 /* NoCodesViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesViewController.swift; path = NoCodesViewController.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000055 /* FallbackService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = FallbackService.swift; path = Services/FallbackService.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000057 /* FallbackServiceInterface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = FallbackServiceInterface.swift; path = Services/FallbackServiceInterface.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000059 /* ImagePreloader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ImagePreloader.swift; path = Services/ImagePreloader.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000005B /* ImagePreloaderInterface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ImagePreloaderInterface.swift; path = Services/ImagePreloaderInterface.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000005D /* NoCodesService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesService.swift; path = Services/NoCodesService.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000005F /* NoCodesServiceInterface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesServiceInterface.swift; path = Services/NoCodesServiceInterface.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000061 /* ScreenEventsService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ScreenEventsService.swift; path = Services/ScreenEventsService.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000063 /* ScreenEventsServiceInterface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ScreenEventsServiceInterface.swift; path = Services/ScreenEventsServiceInterface.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000065 /* SkeletonView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SkeletonView.swift; path = SkeletonView.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000067 /* LoggerWrapper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = LoggerWrapper.swift; path = Utils/LoggerWrapper.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000069 /* NoCodesContextBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesContextBuilder.swift; path = Utils/NoCodesContextBuilder.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000006B /* NoCodesHTMLInjector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesHTMLInjector.swift; path = Utils/NoCodesHTMLInjector.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000020A /* NoCodesScreenLifecycle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesScreenLifecycle.swift; path = Utils/NoCodesScreenLifecycle.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000020C /* NoCodesJavaScript.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesJavaScript.swift; path = Utils/NoCodesJavaScript.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000020E /* NoCodesURLRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = NoCodesURLRouter.swift; path = Utils/NoCodesURLRouter.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000006D /* Utils.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Utils.swift; path = Utils/Utils.swift; sourceTree = "<group>"; };
-		AC0DE0000000000000000070 /* NoCodes.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = NoCodes.framework; sourceTree = BUILT_PRODUCTS_DIR; };
-		AC0DE000000000000000007D /* NoCodesViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoCodesViewController.swift; sourceTree = "<group>"; };
-		AC0DE000000000000000007F /* nocodes_fallbacks.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = nocodes_fallbacks.json; sourceTree = "<group>"; };
+		ACD0E10000000000000000001 /* SampleApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SampleApp.swift; sourceTree = "<group>"; };
+		ACD0E10000000000000000002 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
+		ACD0E10000000000000000003 /* ConfigurationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigurationManager.swift; sourceTree = "<group>"; };
+		ACD0E10000000000000000004 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		ACD0E10000000000000000005 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
+		ACD0E10000000000000000006 /* ProductsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProductsView.swift; sourceTree = "<group>"; };
+		ACD0E10000000000000000007 /* ProductDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProductDetailView.swift; sourceTree = "<group>"; };
+		ACD0E10000000000000000008 /* EntitlementsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EntitlementsView.swift; sourceTree = "<group>"; };
+		ACD0E10000000000000000009 /* EntitlementDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EntitlementDetailView.swift; sourceTree = "<group>"; };
+		ACD0E1000000000000000000A /* RemoteConfigsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteConfigsView.swift; sourceTree = "<group>"; };
+		ACD0E1000000000000000000B /* UserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UserView.swift; sourceTree = "<group>"; };
+		ACD0E1000000000000000000D /* MoreView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MoreView.swift; sourceTree = "<group>"; };
+		ACD0E1000000000000000000E /* OtherView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OtherView.swift; sourceTree = "<group>"; };
+		ACD0E1000000000000000000F /* qonversion_ios_fallbacks.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = qonversion_ios_fallbacks.json; sourceTree = "<group>"; };
+		D23010000000000000000002 /* StoreKitTestHost.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = StoreKitTestHost.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		D23010000000000000000003 /* StoreKitTestHostApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoreKitTestHostApp.swift; sourceTree = "<group>"; };
+		D23010000000000000000022 /* QonversionStoreKitTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = QonversionStoreKitTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		D23010000000000000000023 /* StoreKitSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoreKitSessionTests.swift; sourceTree = "<group>"; };
+		D23010000000000000000024 /* IntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IntegrationTests.swift; sourceTree = "<group>"; };
+		D23010000000000000000025 /* Mocks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Mocks.swift; sourceTree = "<group>"; };
+		D23010000000000000000026 /* Qonversion.storekit */ = {isa = PBXFileReference; lastKnownFileType = text; path = Resources/Qonversion.storekit; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -469,7 +394,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				AC0DE000000000000000007B /* NoCodes.framework in Frameworks */,
 				70D877232B8F5B370059AA2B /* Qonversion.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -482,10 +406,19 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		AC0DE0000000000000000073 /* Frameworks */ = {
+		D23010000000000000000008 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				D23010000000000000000005 /* Qonversion.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D2301000000000000000002D /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D2301000000000000000002B /* Qonversion.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -764,7 +697,8 @@
 			isa = PBXGroup;
 			children = (
 				70CD92CC2BC6E22B0039D65C /* LocalStorage.swift */,
-				D400000000000000000000A1 /* LegacyPurchasesQueueMigration.swift */,
+				F100000000000000000000A1 /* DefaultSuiteMigration.swift */,
+				F100000000000000000000A2 /* QonversionDefaults.swift */,
 				D500000000000000000000A1 /* LegacyEntitlementsMigration.swift */,
 				D5PS00000000000000000A1 /* LegacyPurchaseStateMigration.swift */,
 				DA00000000000000000000A1 /* ApiKeyChangeCleaner.swift */,
@@ -809,7 +743,9 @@
 			isa = PBXGroup;
 			children = (
 				AD00000000000000000000A1 /* AdvertisingIdReader.swift */,
+				AD00000000000000000000A2 /* AdvertisingIdProvider.swift */,
 				70CD92D32BC6E22B0039D65C /* DeviceInfoCollector.swift */,
+				F100000000000000000000A3 /* VendorIdResolver.swift */,
 				CB00000000000000000000A1 /* IntegrationsInfoCollector.swift */,
 				70CD92D42BC6E22B0039D65C /* DeviceInfoCollectorInterface.swift */,
 				70CD92D52BC6E22B0039D65C /* DeviceService.swift */,
@@ -884,7 +820,6 @@
 		70CD92F52BC6E22B0039D65C /* Sources */ = {
 			isa = PBXGroup;
 			children = (
-				AC0DE000000000000000006F /* NoCodes */,
 				70CD929E2BC6E22B0039D65C /* Assemblies */,
 				70CD92A52BC6E22B0039D65C /* Entities */,
 				70CD92AD2BC6E22B0039D65C /* Managers */,
@@ -917,12 +852,11 @@
 		70D877102B8F4E5E0059AA2B /* Sample */ = {
 			isa = PBXGroup;
 			children = (
-				AC0DE000000000000000007D /* NoCodesViewController.swift */,
-				AC0DE000000000000000007F /* nocodes_fallbacks.json */,
-				70D877112B8F4E5E0059AA2B /* AppDelegate.swift */,
-				70D877132B8F4E5E0059AA2B /* SceneDelegate.swift */,
-				70D877152B8F4E5E0059AA2B /* ViewController.swift */,
-				70D877172B8F4E5E0059AA2B /* Main.storyboard */,
+				ACD0E10000000000000000001 /* SampleApp.swift */,
+				ACD0E10000000000000000002 /* AppState.swift */,
+				ACD0E10000000000000000003 /* ConfigurationManager.swift */,
+				ACD0E10000000000000000FF /* Views */,
+				ACD0E1000000000000000000F /* qonversion_ios_fallbacks.json */,
 				70D8771A2B8F4E5F0059AA2B /* Assets.xcassets */,
 				70D8771C2B8F4E5F0059AA2B /* LaunchScreen.storyboard */,
 				70D8771F2B8F4E5F0059AA2B /* Info.plist */,
@@ -956,6 +890,8 @@
 				70CD933B2BC6E2940039D65C /* Package.swift */,
 				70CD92F52BC6E22B0039D65C /* Sources */,
 				70D877102B8F4E5E0059AA2B /* Sample */,
+				D2301000000000000000000D /* StoreKitTestHost */,
+				D23010000000000000000031 /* QonversionStoreKitTests */,
 				70F163A32B6D0D3D00033BEF /* Products */,
 				70D876CD2B8634220059AA2B /* Frameworks */,
 				6ABCBE0F2B91C86D003DB107 /* Recovered References */,
@@ -965,77 +901,49 @@
 		70F163A32B6D0D3D00033BEF /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				AC0DE0000000000000000070 /* NoCodes.framework */,
 				70F163A22B6D0D3D00033BEF /* Qonversion.framework */,
 				70D8770F2B8F4E5E0059AA2B /* Sample.app */,
+				D23010000000000000000002 /* StoreKitTestHost.app */,
+				D23010000000000000000022 /* QonversionStoreKitTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
 		};
-		AC0DE000000000000000006F /* NoCodes */ = {
+		ACD0E10000000000000000FF /* Views */ = {
 			isa = PBXGroup;
 			children = (
-				AC0DE0000000000000000001 /* MiscAssembly.swift */,
-				AC0DE0000000000000000003 /* NoCodesAssembly.swift */,
-				AC0DE0000000000000000005 /* NoCodesViewsAssembly.swift */,
-				AC0DE0000000000000000007 /* ServicesAssembly.swift */,
-				AC0DE0000000000000000009 /* Delegate.swift */,
-				AC0DE000000000000000000B /* DeviceInfoCollector.swift */,
-				AC0DE000000000000000000D /* DeviceInfoCollectorInterface.swift */,
-				AC0DE000000000000000000F /* Device.swift */,
-				AC0DE0000000000000000011 /* NoCodesAction.swift */,
-				AC0DE0000000000000000013 /* NoCodesError.swift */,
-				AC0DE0000000000000000015 /* NoCodesErrorType.swift */,
-				AC0DE0000000000000000017 /* NoCodesLoadingView.swift */,
-				AC0DE0000000000000000019 /* NoCodesPresentationConfiguration.swift */,
-				AC0DE000000000000000001B /* NoCodesScreen.swift */,
-				AC0DE000000000000000001D /* NoCodesTheme.swift */,
-				AC0DE000000000000000001F /* ScreenEvent.swift */,
-				AC0DE0000000000000000021 /* ScreenEventType.swift */,
-				AC0DE0000000000000000023 /* NoCodesMapper.swift */,
-				AC0DE0000000000000000025 /* NoCodesMapperInterface.swift */,
-				AC0DE0000000000000000027 /* ApiError.swift */,
-				AC0DE0000000000000000029 /* EmptyApiResponse.swift */,
-				AC0DE000000000000000002B /* ErrorConstants.swift */,
-				AC0DE000000000000000002D /* Header.swift */,
-				AC0DE000000000000000002F /* HeadersBuilder.swift */,
-				AC0DE0000000000000000031 /* HeadersBuilderInterface.swift */,
-				AC0DE0000000000000000033 /* NetworkErrorHandler.swift */,
-				AC0DE0000000000000000035 /* NetworkErrorHandlerInterface.swift */,
-				AC0DE0000000000000000037 /* NetworkProvider.swift */,
-				AC0DE0000000000000000039 /* NetworkProviderInterface.swift */,
-				AC0DE000000000000000003B /* RateLimiter.swift */,
-				AC0DE000000000000000003D /* RateLimiterInterface.swift */,
-				AC0DE000000000000000003F /* Request.swift */,
-				AC0DE0000000000000000041 /* RequestType.swift */,
-				AC0DE0000000000000000043 /* RequestProcessor.swift */,
-				AC0DE0000000000000000045 /* RequestProcessorInterface.swift */,
-				AC0DE0000000000000000047 /* ResponseDecoder.swift */,
-				AC0DE0000000000000000049 /* ResponseDecoderInterface.swift */,
-				AC0DE000000000000000004B /* NoCodes.swift */,
-				AC0DE00000000000000000F1 /* SDKVersion.swift */,
-				AC0DE000000000000000004D /* NoCodesConfiguration.swift */,
-				AC0DE000000000000000004F /* NoCodesFlowCoordinator.swift */,
-				AC0DE0000000000000000051 /* NoCodesNavigationController.swift */,
-				AC0DE0000000000000000053 /* NoCodesViewController.swift */,
-				AC0DE0000000000000000055 /* FallbackService.swift */,
-				AC0DE0000000000000000057 /* FallbackServiceInterface.swift */,
-				AC0DE0000000000000000059 /* ImagePreloader.swift */,
-				AC0DE000000000000000005B /* ImagePreloaderInterface.swift */,
-				AC0DE000000000000000005D /* NoCodesService.swift */,
-				AC0DE000000000000000005F /* NoCodesServiceInterface.swift */,
-				AC0DE0000000000000000061 /* ScreenEventsService.swift */,
-				AC0DE0000000000000000063 /* ScreenEventsServiceInterface.swift */,
-				AC0DE0000000000000000065 /* SkeletonView.swift */,
-				AC0DE0000000000000000067 /* LoggerWrapper.swift */,
-				AC0DE0000000000000000069 /* NoCodesContextBuilder.swift */,
-				AC0DE000000000000000006B /* NoCodesHTMLInjector.swift */,
-				AC0DE000000000000000020A /* NoCodesScreenLifecycle.swift */,
-				AC0DE000000000000000020C /* NoCodesJavaScript.swift */,
-				AC0DE000000000000000020E /* NoCodesURLRouter.swift */,
-				AC0DE000000000000000006D /* Utils.swift */,
+				ACD0E10000000000000000004 /* ContentView.swift */,
+				ACD0E10000000000000000005 /* HomeView.swift */,
+				ACD0E10000000000000000006 /* ProductsView.swift */,
+				ACD0E10000000000000000007 /* ProductDetailView.swift */,
+				ACD0E10000000000000000008 /* EntitlementsView.swift */,
+				ACD0E10000000000000000009 /* EntitlementDetailView.swift */,
+				ACD0E1000000000000000000A /* RemoteConfigsView.swift */,
+				ACD0E1000000000000000000B /* UserView.swift */,
+				ACD0E1000000000000000000D /* MoreView.swift */,
+				ACD0E1000000000000000000E /* OtherView.swift */,
 			);
-			path = NoCodes;
+			path = Views;
+			sourceTree = "<group>";
+		};
+		D2301000000000000000000D /* StoreKitTestHost */ = {
+			isa = PBXGroup;
+			children = (
+				D23010000000000000000003 /* StoreKitTestHostApp.swift */,
+			);
+			path = Tests/StoreKitTestHost;
+			sourceTree = "<group>";
+		};
+		D23010000000000000000031 /* QonversionStoreKitTests */ = {
+			isa = PBXGroup;
+			children = (
+				D23010000000000000000023 /* StoreKitSessionTests.swift */,
+				D23010000000000000000024 /* IntegrationTests.swift */,
+				D23010000000000000000025 /* Mocks.swift */,
+				D23010000000000000000026 /* Qonversion.storekit */,
+			);
+			name = QonversionStoreKitTests;
+			path = Tests/QonversionUnitTests;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -1065,7 +973,6 @@
 			);
 			dependencies = (
 				70D877262B8F5B370059AA2B /* PBXTargetDependency */,
-				AC0DE0000000000000000079 /* PBXTargetDependency */,
 			);
 			name = Sample;
 			productName = Sample;
@@ -1090,23 +997,42 @@
 			productReference = 70F163A22B6D0D3D00033BEF /* Qonversion.framework */;
 			productType = "com.apple.product-type.framework";
 		};
-		AC0DE0000000000000000071 /* NoCodes */ = {
+		D23010000000000000000001 /* StoreKitTestHost */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = AC0DE0000000000000000074 /* Build configuration list for PBXNativeTarget "NoCodes" */;
+			buildConfigurationList = D2301000000000000000000E /* Build configuration list for PBXNativeTarget "StoreKitTestHost" */;
 			buildPhases = (
-				AC0DE0000000000000000072 /* Sources */,
-				AC0DE0000000000000000073 /* Frameworks */,
-				AC0DE0000000000000000201 /* Resources */,
+				D23010000000000000000007 /* Sources */,
+				D23010000000000000000008 /* Frameworks */,
+				D23010000000000000000009 /* Resources */,
+				D2301000000000000000000A /* Embed Frameworks */,
 			);
 			buildRules = (
 			);
 			dependencies = (
-				AC0DE0000000000000000077 /* PBXTargetDependency */,
+				D2301000000000000000000C /* PBXTargetDependency */,
 			);
-			name = NoCodes;
-			productName = NoCodes;
-			productReference = AC0DE0000000000000000070 /* NoCodes.framework */;
-			productType = "com.apple.product-type.framework";
+			name = StoreKitTestHost;
+			productName = StoreKitTestHost;
+			productReference = D23010000000000000000002 /* StoreKitTestHost.app */;
+			productType = "com.apple.product-type.application";
+		};
+		D23010000000000000000021 /* QonversionStoreKitTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D23010000000000000000032 /* Build configuration list for PBXNativeTarget "QonversionStoreKitTests" */;
+			buildPhases = (
+				D2301000000000000000002C /* Sources */,
+				D2301000000000000000002D /* Frameworks */,
+				D2301000000000000000002E /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				D23010000000000000000030 /* PBXTargetDependency */,
+			);
+			name = QonversionStoreKitTests;
+			productName = QonversionStoreKitTests;
+			productReference = D23010000000000000000022 /* QonversionStoreKitTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
 		};
 /* End PBXNativeTarget section */
 
@@ -1124,6 +1050,13 @@
 					70F163A12B6D0D3D00033BEF = {
 						CreatedOnToolsVersion = 15.2;
 					};
+					D23010000000000000000001 = {
+						CreatedOnToolsVersion = 15.2;
+					};
+					D23010000000000000000021 = {
+						CreatedOnToolsVersion = 15.2;
+						TestTargetID = D23010000000000000000001;
+					};
 				};
 			};
 			buildConfigurationList = 70F1639C2B6D0D3D00033BEF /* Build configuration list for PBXProject "Qonversion" */;
@@ -1140,8 +1073,9 @@
 			projectRoot = "";
 			targets = (
 				70F163A12B6D0D3D00033BEF /* Qonversion */,
-				AC0DE0000000000000000071 /* NoCodes */,
 				70D8770E2B8F4E5E0059AA2B /* Sample */,
+				D23010000000000000000001 /* StoreKitTestHost */,
+				D23010000000000000000021 /* QonversionStoreKitTests */,
 			);
 		};
 /* End PBXProject section */
@@ -1151,10 +1085,9 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				AC0DE0000000000000000080 /* nocodes_fallbacks.json in Resources */,
+				ACD0E2000000000000000000F /* qonversion_ios_fallbacks.json in Resources */,
 				70D8771E2B8F4E5F0059AA2B /* LaunchScreen.storyboard in Resources */,
 				70D8771B2B8F4E5F0059AA2B /* Assets.xcassets in Resources */,
-				70D877192B8F4E5E0059AA2B /* Main.storyboard in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1166,11 +1099,18 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		AC0DE0000000000000000201 /* Resources */ = {
+		D23010000000000000000009 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				AC0DE0000000000000000200 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D2301000000000000000002E /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D2301000000000000000002A /* Qonversion.storekit in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1181,10 +1121,19 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				AC0DE000000000000000007E /* NoCodesViewController.swift in Sources */,
-				70D877162B8F4E5E0059AA2B /* ViewController.swift in Sources */,
-				70D877122B8F4E5E0059AA2B /* AppDelegate.swift in Sources */,
-				70D877142B8F4E5E0059AA2B /* SceneDelegate.swift in Sources */,
+				ACD0E20000000000000000001 /* SampleApp.swift in Sources */,
+				ACD0E20000000000000000002 /* AppState.swift in Sources */,
+				ACD0E20000000000000000003 /* ConfigurationManager.swift in Sources */,
+				ACD0E20000000000000000004 /* ContentView.swift in Sources */,
+				ACD0E20000000000000000005 /* HomeView.swift in Sources */,
+				ACD0E20000000000000000006 /* ProductsView.swift in Sources */,
+				ACD0E20000000000000000007 /* ProductDetailView.swift in Sources */,
+				ACD0E20000000000000000008 /* EntitlementsView.swift in Sources */,
+				ACD0E20000000000000000009 /* EntitlementDetailView.swift in Sources */,
+				ACD0E2000000000000000000A /* RemoteConfigsView.swift in Sources */,
+				ACD0E2000000000000000000B /* UserView.swift in Sources */,
+				ACD0E2000000000000000000D /* MoreView.swift in Sources */,
+				ACD0E2000000000000000000E /* OtherView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1229,7 +1178,6 @@
 				C400000000000000000000B1 /* ListEnvelope.swift in Sources */,
 				C100000000000000000000B1 /* AsyncMulticast.swift in Sources */,
 				D300000000000000000000B1 /* JSONDecoding.swift in Sources */,
-				D400000000000000000000B1 /* LegacyPurchasesQueueMigration.swift in Sources */,
 				D500000000000000000000B1 /* LegacyEntitlementsMigration.swift in Sources */,
 				DA00000000000000000000B1 /* ApiKeyChangeCleaner.swift in Sources */,
 				D600000000000000000000B1 /* CrashReport.swift in Sources */,
@@ -1300,13 +1248,17 @@
 				70CD93092BC6E22B0039D65C /* HeadersBuilderInterface.swift in Sources */,
 				70CD93142BC6E22B0039D65C /* RequestsStorage.swift in Sources */,
 				70CD93182BC6E22B0039D65C /* LocalStorage.swift in Sources */,
+				F100000000000000000000B1 /* DefaultSuiteMigration.swift in Sources */,
+				F100000000000000000000B2 /* QonversionDefaults.swift in Sources */,
 				70CD932B2BC6E22B0039D65C /* StoreKitWrapperInterface.swift in Sources */,
 				70CD93162BC6E22B0039D65C /* ResponseDecoder.swift in Sources */,
 				6A840E092BD6AE7C00E5E8E3 /* EmptyApiResponse.swift in Sources */,
 				70B4E9772BDAA7C300EE808C /* RemoteConfigServiceInterface.swift in Sources */,
 				70CD93242BC6E22B0039D65C /* StoreKitMapper.swift in Sources */,
 				70CD931C2BC6E22B0039D65C /* DeviceInfoCollector.swift in Sources */,
+				F100000000000000000000B3 /* VendorIdResolver.swift in Sources */,
 				AD00000000000000000000B1 /* AdvertisingIdReader.swift in Sources */,
+				AD00000000000000000000B2 /* AdvertisingIdProvider.swift in Sources */,
 				70CD93112BC6E22B0039D65C /* RequestType.swift in Sources */,
 				70CD92F92BC6E22B0039D65C /* Device.swift in Sources */,
 				70CD93152BC6E22B0039D65C /* RequestsStorageInterface.swift in Sources */,
@@ -1321,69 +1273,21 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
-		AC0DE0000000000000000072 /* Sources */ = {
+		D23010000000000000000007 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				AC0DE0000000000000000002 /* MiscAssembly.swift in Sources */,
-				AC0DE0000000000000000004 /* NoCodesAssembly.swift in Sources */,
-				AC0DE0000000000000000006 /* NoCodesViewsAssembly.swift in Sources */,
-				AC0DE0000000000000000008 /* ServicesAssembly.swift in Sources */,
-				AC0DE000000000000000000A /* Delegate.swift in Sources */,
-				AC0DE000000000000000000C /* DeviceInfoCollector.swift in Sources */,
-				AC0DE000000000000000000E /* DeviceInfoCollectorInterface.swift in Sources */,
-				AC0DE0000000000000000010 /* Device.swift in Sources */,
-				AC0DE0000000000000000012 /* NoCodesAction.swift in Sources */,
-				AC0DE0000000000000000014 /* NoCodesError.swift in Sources */,
-				AC0DE0000000000000000016 /* NoCodesErrorType.swift in Sources */,
-				AC0DE0000000000000000018 /* NoCodesLoadingView.swift in Sources */,
-				AC0DE000000000000000001A /* NoCodesPresentationConfiguration.swift in Sources */,
-				AC0DE000000000000000001C /* NoCodesScreen.swift in Sources */,
-				AC0DE000000000000000001E /* NoCodesTheme.swift in Sources */,
-				AC0DE0000000000000000020 /* ScreenEvent.swift in Sources */,
-				AC0DE0000000000000000022 /* ScreenEventType.swift in Sources */,
-				AC0DE0000000000000000024 /* NoCodesMapper.swift in Sources */,
-				AC0DE0000000000000000026 /* NoCodesMapperInterface.swift in Sources */,
-				AC0DE0000000000000000028 /* ApiError.swift in Sources */,
-				AC0DE000000000000000002A /* EmptyApiResponse.swift in Sources */,
-				AC0DE000000000000000002C /* ErrorConstants.swift in Sources */,
-				AC0DE000000000000000002E /* Header.swift in Sources */,
-				AC0DE0000000000000000030 /* HeadersBuilder.swift in Sources */,
-				AC0DE0000000000000000032 /* HeadersBuilderInterface.swift in Sources */,
-				AC0DE0000000000000000034 /* NetworkErrorHandler.swift in Sources */,
-				AC0DE0000000000000000036 /* NetworkErrorHandlerInterface.swift in Sources */,
-				AC0DE0000000000000000038 /* NetworkProvider.swift in Sources */,
-				AC0DE000000000000000003A /* NetworkProviderInterface.swift in Sources */,
-				AC0DE000000000000000003C /* RateLimiter.swift in Sources */,
-				AC0DE000000000000000003E /* RateLimiterInterface.swift in Sources */,
-				AC0DE0000000000000000040 /* Request.swift in Sources */,
-				AC0DE0000000000000000042 /* RequestType.swift in Sources */,
-				AC0DE0000000000000000044 /* RequestProcessor.swift in Sources */,
-				AC0DE0000000000000000046 /* RequestProcessorInterface.swift in Sources */,
-				AC0DE0000000000000000048 /* ResponseDecoder.swift in Sources */,
-				AC0DE000000000000000004A /* ResponseDecoderInterface.swift in Sources */,
-				AC0DE000000000000000004C /* NoCodes.swift in Sources */,
-				AC0DE00000000000000000F2 /* SDKVersion.swift in Sources */,
-				AC0DE000000000000000004E /* NoCodesConfiguration.swift in Sources */,
-				AC0DE0000000000000000050 /* NoCodesFlowCoordinator.swift in Sources */,
-				AC0DE0000000000000000052 /* NoCodesNavigationController.swift in Sources */,
-				AC0DE0000000000000000054 /* NoCodesViewController.swift in Sources */,
-				AC0DE0000000000000000056 /* FallbackService.swift in Sources */,
-				AC0DE0000000000000000058 /* FallbackServiceInterface.swift in Sources */,
-				AC0DE000000000000000005A /* ImagePreloader.swift in Sources */,
-				AC0DE000000000000000005C /* ImagePreloaderInterface.swift in Sources */,
-				AC0DE000000000000000005E /* NoCodesService.swift in Sources */,
-				AC0DE0000000000000000060 /* NoCodesServiceInterface.swift in Sources */,
-				AC0DE0000000000000000062 /* ScreenEventsService.swift in Sources */,
-				AC0DE0000000000000000064 /* ScreenEventsServiceInterface.swift in Sources */,
-				AC0DE0000000000000000066 /* SkeletonView.swift in Sources */,
-				AC0DE0000000000000000068 /* LoggerWrapper.swift in Sources */,
-				AC0DE000000000000000006A /* NoCodesContextBuilder.swift in Sources */,
-				AC0DE000000000000000006C /* NoCodesHTMLInjector.swift in Sources */,
-				AC0DE000000000000000020B /* NoCodesScreenLifecycle.swift in Sources */,
-				AC0DE000000000000000020D /* NoCodesJavaScript.swift in Sources */,
-				AC0DE000000000000000020F /* NoCodesURLRouter.swift in Sources */,
-				AC0DE000000000000000006E /* Utils.swift in Sources */,
+				D23010000000000000000004 /* StoreKitTestHostApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D2301000000000000000002C /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D23010000000000000000027 /* StoreKitSessionTests.swift in Sources */,
+				D23010000000000000000028 /* IntegrationTests.swift in Sources */,
+				D23010000000000000000029 /* Mocks.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1395,27 +1299,19 @@
 			target = 70F163A12B6D0D3D00033BEF /* Qonversion */;
 			targetProxy = 70D877252B8F5B370059AA2B /* PBXContainerItemProxy */;
 		};
-		AC0DE0000000000000000077 /* PBXTargetDependency */ = {
+		D2301000000000000000000C /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = 70F163A12B6D0D3D00033BEF /* Qonversion */;
-			targetProxy = AC0DE0000000000000000078 /* PBXContainerItemProxy */;
+			targetProxy = D2301000000000000000000B /* PBXContainerItemProxy */;
 		};
-		AC0DE0000000000000000079 /* PBXTargetDependency */ = {
+		D23010000000000000000030 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
-			target = AC0DE0000000000000000071 /* NoCodes */;
-			targetProxy = AC0DE000000000000000007A /* PBXContainerItemProxy */;
+			target = D23010000000000000000001 /* StoreKitTestHost */;
+			targetProxy = D2301000000000000000002F /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
 /* Begin PBXVariantGroup section */
-		70D877172B8F4E5E0059AA2B /* Main.storyboard */ = {
-			isa = PBXVariantGroup;
-			children = (
-				70D877182B8F4E5E0059AA2B /* Base */,
-			);
-			name = Main.storyboard;
-			sourceTree = "<group>";
-		};
 		70D8771C2B8F4E5F0059AA2B /* LaunchScreen.storyboard */ = {
 			isa = PBXVariantGroup;
 			children = (
@@ -1674,63 +1570,85 @@
 			};
 			name = Release;
 		};
-		AC0DE0000000000000000075 /* Debug */ = {
+		D2301000000000000000000F /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				DEFINES_MODULE = YES;
-				DEVELOPMENT_TEAM = 5ZBNSPDUJ2;
-				DYLIB_COMPATIBILITY_VERSION = 1;
-				DYLIB_CURRENT_VERSION = 1;
-				DYLIB_INSTALL_NAME_BASE = "@rpath";
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_NSHumanReadableCopyright = "";
-				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
-					"@loader_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = io.qonversion.sdk.NoCodes;
-				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
-				SKIP_INSTALL = YES;
-				SWIFT_EMIT_LOC_STRINGS = YES;
-				SWIFT_UPCOMING_FEATURE_STRICT_CONCURRENCY = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = io.qonversion.sdk.StoreKitTestHost;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
 		};
-		AC0DE0000000000000000076 /* Release */ = {
+		D23010000000000000000010 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				DEFINES_MODULE = YES;
-				DEVELOPMENT_TEAM = 5ZBNSPDUJ2;
-				DYLIB_COMPATIBILITY_VERSION = 1;
-				DYLIB_CURRENT_VERSION = 1;
-				DYLIB_INSTALL_NAME_BASE = "@rpath";
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_NSHumanReadableCopyright = "";
-				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
-					"@loader_path/Frameworks",
 				);
 				MARKETING_VERSION = 1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = io.qonversion.sdk.NoCodes;
-				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
-				SKIP_INSTALL = YES;
-				SWIFT_EMIT_LOC_STRINGS = YES;
-				SWIFT_UPCOMING_FEATURE_STRICT_CONCURRENCY = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = io.qonversion.sdk.StoreKitTestHost;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		D23010000000000000000033 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = io.qonversion.sdk.StoreKitTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "QONVERSION_REQUIRE_STOREKIT $(inherited)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/StoreKitTestHost.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/StoreKitTestHost";
+			};
+			name = Debug;
+		};
+		D23010000000000000000034 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = io.qonversion.sdk.StoreKitTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "QONVERSION_REQUIRE_STOREKIT $(inherited)";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/StoreKitTestHost.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/StoreKitTestHost";
 			};
 			name = Release;
 		};
@@ -1764,11 +1682,20 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;
 		};
-		AC0DE0000000000000000074 /* Build configuration list for PBXNativeTarget "NoCodes" */ = {
+		D2301000000000000000000E /* Build configuration list for PBXNativeTarget "StoreKitTestHost" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
-				AC0DE0000000000000000075 /* Debug */,
-				AC0DE0000000000000000076 /* Release */,
+				D2301000000000000000000F /* Debug */,
+				D23010000000000000000010 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D23010000000000000000032 /* Build configuration list for PBXNativeTarget "QonversionStoreKitTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D23010000000000000000033 /* Debug */,
+				D23010000000000000000034 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

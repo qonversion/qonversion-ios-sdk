@@ -11,7 +11,7 @@ fileprivate enum Constants: String {
     case emptyContextKey = ""
 }
 
-// @unchecked: the cache and generation are lock-guarded.
+// @unchecked: the cache, the generations and the load registry are lock-guarded.
 final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendable {
 
     private let remoteConfigService: RemoteConfigServiceInterface
@@ -19,153 +19,229 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
     private let userPropertiesManager: UserPropertiesManagerInterface
     private let fallbackService: FallbackServiceInterface
     private let logger: LoggerWrapper
+    // Optional synchronization points for race tests. Both run outside the lock.
+    private let beforeCacheLookup: (@Sendable () async -> Void)?
+    private let onLoadJoined: (@Sendable () -> Void)?
 
-    // The cache is read/written from concurrent loads and cleared from the
-    // user-change notification thread.
     private let lock = NSLock()
     private var loadedConfigs: [String: Qonversion.RemoteConfig] = [:]
 
-    /// Bumped on every user switch: a load that started for the previous user
-    /// must not cache its (stale) response for the new one.
+    /// Bumped by every invalidation (user switch, identity change, attach/detach,
+    /// ``invalidateRemoteConfigsCache()``): a response whose request was sent
+    /// before the bump is never cached.
     private var cacheGeneration = 0
 
-    /// One in-flight load per context key: N concurrent callers share a single
-    /// request instead of racing each other into the rate limiter.
-    private var loadTasks: [String: Task<Qonversion.RemoteConfig, Error>] = [:]
+    /// Bumped by a user switch only. Every answer — a response, a re-issue
+    /// baseline or the bundled fallback — is checked against the generation
+    /// its caller started at, so nothing computed for (or failing on behalf of)
+    /// the previous user ever reaches the host.
+    private var userGeneration = 0
 
-    init(remoteConfigService: RemoteConfigServiceInterface, userManager: UserManagerInterface, userPropertiesManager: UserPropertiesManagerInterface, fallbackService: FallbackServiceInterface, logger: LoggerWrapper) {
+    /// The joinable load per context key: concurrent callers share one request.
+    private var loadTasks: [String: LoadEntry] = [:]
+
+    /// Every unfinished load, joinable or not. An invalidation can deregister a
+    /// load that is still running; a user switch must cancel it all the same.
+    private var liveLoads: [ObjectIdentifier: LoadEntry] = [:]
+
+    /// One single-config load. Mutable fields are guarded by `lock`.
+    private final class LoadEntry: @unchecked Sendable {
+        let userGeneration: Int
+        var task: Task<Qonversion.RemoteConfig, Error>?
+        /// The cache generation of the request on the wire; nil while none is
+        /// (before the first request, or between the response and the re-issue).
+        var requestGeneration: Int?
+        var isReissued = false
+
+        init(userGeneration: Int) {
+            self.userGeneration = userGeneration
+        }
+    }
+
+    init(
+        remoteConfigService: RemoteConfigServiceInterface,
+        userManager: UserManagerInterface,
+        userPropertiesManager: UserPropertiesManagerInterface,
+        fallbackService: FallbackServiceInterface,
+        logger: LoggerWrapper,
+        beforeCacheLookup: (@Sendable () async -> Void)? = nil,
+        onLoadJoined: (@Sendable () -> Void)? = nil
+    ) {
         self.remoteConfigService = remoteConfigService
         self.userManager = userManager
         self.userPropertiesManager = userPropertiesManager
         self.fallbackService = fallbackService
         self.logger = logger
+        self.beforeCacheLookup = beforeCacheLookup
+        self.onLoadJoined = onLoadJoined
     }
 
-    /// Production's "user stability" rule: a config requested while an
-    /// identify is switching the uid would belong to the previous user, so the
-    /// gate runs before anything is served — the cache included.
+    /// A config requested while an identify is switching the uid would belong
+    /// to the previous user, so the gate runs before anything is served — the
+    /// cache included.
     private func awaitUserStability() async throws {
         try await userManager.awaitUserStability()
     }
 
-    /// Remote configs are computed per user from fresh segmentation data: the
-    /// pending properties batch must reach the backend before the config is
-    /// computed. A flush failure is not fatal — properties retry on their own
-    /// schedule.
+    /// Pending properties must reach the backend before the config is computed.
+    /// A flush failure is not fatal — properties retry on their own schedule.
     private func prepareUserForRemoteConfig() async throws {
         _ = try await userManager.obtainUser()
         try? await userPropertiesManager.sendProperties(force: true)
     }
 
+    // MARK: - Single config
+
     func loadRemoteConfig(contextKey: String?) async throws -> Qonversion.RemoteConfig {
         let finalKey: String = contextKey ?? Constants.emptyContextKey.rawValue
+        var userGeneration: Int?
 
         do {
             try await awaitUserStability()
+            let generation = currentUserGeneration()
+            userGeneration = generation
 
-            if let cached: Qonversion.RemoteConfig = cachedConfig(for: finalKey) {
+            await beforeCacheLookup?()
+            if let cached: Qonversion.RemoteConfig = try cachedConfig(for: finalKey, user: generation) {
                 return cached
             }
 
-            let task: Task<Qonversion.RemoteConfig, Error> = joinedLoadTask(for: finalKey, contextKey: contextKey)
-            defer { clearLoadTask(task, for: finalKey) }
-
-            do {
-                return try await task.value
-            } catch {
-                // userDidChange cancels the loads of the previous user. A bare
-                // CancellationError is a Swift runtime type: it must never
-                // reach the host through a public API that documents
-                // QonversionError.
-                throw error.classifiedForPublicAPI
-            }
+            let config: Qonversion.RemoteConfig = try await joinedLoadTask(for: finalKey, contextKey: contextKey, user: generation).value
+            try ensureCurrentUser(userGeneration)
+            return config
         } catch {
-            // Cancellation is checked FIRST: a load the SDK abandoned because
-            // the user switched has no answer, and serving the bundled
-            // fallback instead would hand the caller a config for a user that
-            // is no longer current. URLError(.cancelled) satisfies
-            // allowsLocalEntitlementsFallback, so the order matters here.
-            guard !error.isCancellation else { throw error.classifiedForPublicAPI }
-            guard error.allowsLocalEntitlementsFallback, let fallback: Qonversion.RemoteConfig = fallbackRemoteConfig(for: finalKey) else { throw error.classifiedForPublicAPI }
+            // Checked before the fallback: URLError(.cancelled) and a network
+            // error that outlived its user both satisfy the fallback rule, but
+            // neither may be answered once the user is no longer current.
+            if error.isCancellation || !isCurrentUser(userGeneration) { throw abandoned(error) }
+            guard error.allowsBundledRemoteConfigFallback else { throw error }
+            let fallback = fallbackRemoteConfig(for: finalKey)
+            guard isCurrentUser(userGeneration) else { throw abandoned(error) }
+            guard let fallback else { throw error }
 
             logger.warning("Remote config request failed, using the bundled fallback file: " + error.message)
             return fallback
         }
     }
 
-    private func joinedLoadTask(for key: String, contextKey: String?) -> Task<Qonversion.RemoteConfig, Error> {
+    private func joinedLoadTask(for key: String, contextKey: String?, user: Int) throws -> Task<Qonversion.RemoteConfig, Error> {
         lock.lock()
+        guard user == userGeneration else {
+            lock.unlock()
+            throw CancellationError()
+        }
+        if let task = loadTasks[key]?.task {
+            lock.unlock()
+            onLoadJoined?()
+            return task
+        }
         defer { lock.unlock() }
 
-        if let inFlight: Task<Qonversion.RemoteConfig, Error> = loadTasks[key] {
-            return inFlight
-        }
-
+        let entry = LoadEntry(userGeneration: userGeneration)
         let task = Task { [weak self] () throws -> Qonversion.RemoteConfig in
             guard let self else { throw QonversionError.initializationError() }
+            defer { self.finishLoad(entry, for: key) }
 
             try await self.prepareUserForRemoteConfig()
+            let first: Qonversion.RemoteConfig
+            do {
+                first = try await self.sendRequest(of: entry, contextKey: contextKey)
+            } catch {
+                guard !error.isCancellation, self.settle(entry, with: nil, for: key) else { throw error }
+                return try await self.reissue(entry, baseline: nil, for: key, contextKey: contextKey)
+            }
+            guard self.settle(entry, with: first, for: key) else { return first }
 
-            // Snapshotted right before the request, like every other loader.
-            let generation: Int = self.currentGeneration()
-            let remoteConfig: Qonversion.RemoteConfig = try await self.remoteConfigService.loadRemoteConfig(contextKey: contextKey)
-            // Abandoned by a user switch while the request was in flight: this
-            // config was computed for the previous user, so it is neither
-            // cached nor returned. The awaiter gets a classified
-            // QonversionError, never a bare CancellationError.
-            try Task.checkCancellation()
-            self.cacheConfig(remoteConfig, for: key, ifGenerationIs: generation)
-
-            return remoteConfig
+            return try await self.reissue(entry, baseline: first, for: key, contextKey: contextKey)
         }
-        loadTasks[key] = task
+        entry.task = task
+        loadTasks[key] = entry
+        liveLoads[ObjectIdentifier(entry)] = entry
 
         return task
     }
 
-    private func clearLoadTask(_ task: Task<Qonversion.RemoteConfig, Error>, for key: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        if loadTasks[key] == task {
-            loadTasks[key] = nil
-        }
-    }
-
-    private func cachedConfig(for key: String) -> Qonversion.RemoteConfig? {
-        lock.lock()
-        defer { lock.unlock() }
-        return loadedConfigs[key]
-    }
-
-    private func cacheConfig(_ config: Qonversion.RemoteConfig, for key: String, ifGenerationIs generation: Int) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard generation == cacheGeneration else { return }
-        loadedConfigs[key] = config
-    }
-
-    func loadRemoteConfigList() async throws -> Qonversion.RemoteConfigList {
+    /// The single re-issue of a load superseded by an invalidation (6.18
+    /// parity): every awaiter — the starter and every joiner, before or after
+    /// the invalidation — receives the fresh evaluation. A failed re-issue
+    /// uses the superseded evaluation if available. Otherwise the fresh error
+    /// determines fallback eligibility. A user switch outranks both.
+    private func reissue(_ entry: LoadEntry, baseline: Qonversion.RemoteConfig?, for key: String, contextKey: String?) async throws -> Qonversion.RemoteConfig {
         do {
             try await awaitUserStability()
             try await prepareUserForRemoteConfig()
-
-            let generation: Int = currentGeneration()
-            let remoteConfigList: Qonversion.RemoteConfigList = try await remoteConfigService.loadRemoteConfigList()
-            try checkGenerationUnchanged(generation)
-            handleLoadedRemoteConfigList(remoteConfigList, generation: generation)
-            return remoteConfigList
+            let fresh: Qonversion.RemoteConfig = try await sendRequest(of: entry, contextKey: contextKey)
+            _ = settle(entry, with: fresh, for: key)
+            return fresh
         } catch {
-            guard !error.isCancellation else { throw error.classifiedForPublicAPI }
-            guard error.allowsLocalEntitlementsFallback, let configs: [Qonversion.RemoteConfig] = fallbackService.obtainFallbackData()?.remoteConfigs else { throw error.classifiedForPublicAPI }
+            try ensureCurrentUser(entry.userGeneration)
+            guard !error.isCancellation, let baseline else { throw error }
 
-            logger.warning("Remote config list request failed, using the bundled fallback file: " + error.message)
-            return Qonversion.RemoteConfigList(remoteConfigs: configs)
+            logger.warning("Remote config re-issue after the cache invalidation failed, using the superseded evaluation: " + error.message)
+            return baseline
+        }
+    }
+
+    /// Never sends a request, nor returns a response, for a user other than
+    /// the load's own.
+    private func sendRequest(of entry: LoadEntry, contextKey: String?) async throws -> Qonversion.RemoteConfig {
+        lock.lock()
+        let isSameUser: Bool = entry.userGeneration == userGeneration
+        if isSameUser { entry.requestGeneration = cacheGeneration }
+        lock.unlock()
+        guard isSameUser else { throw CancellationError() }
+
+        let config: Qonversion.RemoteConfig = try await remoteConfigService.loadRemoteConfig(contextKey: contextKey)
+        try ensureCurrentUser(entry.userGeneration)
+        return config
+    }
+
+    /// Returns true when the response was superseded by an invalidation and
+    /// the load still has its one re-issue (it must also still be joinable: a
+    /// user switch deregisters it). Otherwise the load settles: a still-current
+    /// response is cached and the load leaves the registry in the same step,
+    /// so a later caller hits the cache instead of joining a decided load.
+    private func settle(_ entry: LoadEntry, with config: Qonversion.RemoteConfig?, for key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let isCurrent: Bool = entry.requestGeneration == cacheGeneration
+        entry.requestGeneration = nil
+
+        if !isCurrent, !entry.isReissued, loadTasks[key] === entry {
+            entry.isReissued = true
+            return true
+        }
+
+        if isCurrent, let config { loadedConfigs[key] = config }
+        if loadTasks[key] === entry { loadTasks[key] = nil }
+        return false
+    }
+
+    private func finishLoad(_ entry: LoadEntry, for key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        if loadTasks[key] === entry { loadTasks[key] = nil }
+        liveLoads[ObjectIdentifier(entry)] = nil
+    }
+
+    private func cachedConfig(for key: String, user: Int) throws -> Qonversion.RemoteConfig? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard user == userGeneration else { throw CancellationError() }
+        return loadedConfigs[key]
+    }
+
+    // MARK: - Lists
+
+    func loadRemoteConfigList() async throws -> Qonversion.RemoteConfigList {
+        try await loadList(fallback: { $0 }) {
+            try await self.remoteConfigService.loadRemoteConfigList()
         }
     }
 
     func loadRemoteConfigList(contextKeys: [String], includeEmptyContextKey: Bool) async throws -> Qonversion.RemoteConfigList {
-        // The empty-context config participates in the cache check when
-        // requested; duplicate keys must not fake a full hit.
+        // Duplicate keys must not fake a full cache hit.
         var requestedKeys: [String] = []
         for key in contextKeys where !requestedKeys.contains(key) {
             requestedKeys.append(key)
@@ -174,129 +250,174 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
             requestedKeys.append(Constants.emptyContextKey.rawValue)
         }
 
-        do {
-            try await awaitUserStability()
-
-            let cachedConfigs: [Qonversion.RemoteConfig] = cachedConfigs(for: requestedKeys)
-            if (cachedConfigs.count == requestedKeys.count) {
-                return Qonversion.RemoteConfigList(remoteConfigs: cachedConfigs)
-            }
-
-            try await prepareUserForRemoteConfig()
-
-            let generation: Int = currentGeneration()
-            let remoteConfigList: Qonversion.RemoteConfigList = try await remoteConfigService.loadRemoteConfigList(contextKeys: contextKeys, includeEmptyContextKey: includeEmptyContextKey)
-            try checkGenerationUnchanged(generation)
-            handleLoadedRemoteConfigList(remoteConfigList, generation: generation)
-            return remoteConfigList
-        } catch {
-            guard !error.isCancellation else { throw error.classifiedForPublicAPI }
-            guard error.allowsLocalEntitlementsFallback, let allConfigs: [Qonversion.RemoteConfig] = fallbackService.obtainFallbackData()?.remoteConfigs else { throw error.classifiedForPublicAPI }
-
-            logger.warning("Remote config list request failed, using the bundled fallback file: " + error.message)
-            let matching: [Qonversion.RemoteConfig] = allConfigs.filter { config in
+        let fallback: ([Qonversion.RemoteConfig]) -> [Qonversion.RemoteConfig] = { configs in
+            configs.filter { config in
                 if let contextKey: String = config.source?.contextKey {
                     return contextKeys.contains(contextKey)
                 }
                 return includeEmptyContextKey
             }
-            return Qonversion.RemoteConfigList(remoteConfigs: matching)
+        }
+
+        return try await loadList(cachedKeys: requestedKeys, fallback: fallback) {
+            try await self.remoteConfigService.loadRemoteConfigList(contextKeys: contextKeys, includeEmptyContextKey: includeEmptyContextKey)
         }
     }
 
-    /// The stability gate matters as much here as on the loading paths: an
-    /// attach issued while an identify is switching the uid would bind the
-    /// pre-identify user.
+    /// Lists are not shared nor re-issued: an invalidation mid-flight delivers
+    /// the list uncached (6.18 parity); a user switch fails it as cancelled.
+    private func loadList(cachedKeys: [String]? = nil, fallback: ([Qonversion.RemoteConfig]) -> [Qonversion.RemoteConfig], request: () async throws -> Qonversion.RemoteConfigList) async throws -> Qonversion.RemoteConfigList {
+        var userGeneration: Int?
+
+        do {
+            try await awaitUserStability()
+            let generation = currentUserGeneration()
+            userGeneration = generation
+
+            if let cachedKeys {
+                await beforeCacheLookup?()
+                let cached: [Qonversion.RemoteConfig] = try cachedConfigs(for: cachedKeys, user: generation)
+                if cached.count == cachedKeys.count {
+                    return Qonversion.RemoteConfigList(remoteConfigs: cached)
+                }
+            }
+
+            try await prepareUserForRemoteConfig()
+
+            let cacheGeneration: Int = currentCacheGeneration()
+            let remoteConfigList: Qonversion.RemoteConfigList = try await request()
+            try cacheLoadedList(remoteConfigList, cacheGeneration: cacheGeneration, userGeneration: userGeneration)
+            return remoteConfigList
+        } catch {
+            if error.isCancellation || !isCurrentUser(userGeneration) { throw abandoned(error) }
+            guard error.allowsBundledRemoteConfigFallback else { throw error }
+            let configs = fallbackService.obtainFallbackData()?.remoteConfigs.map(fallback)
+            guard isCurrentUser(userGeneration) else { throw abandoned(error) }
+            guard let configs else { throw error }
+
+            logger.warning("Remote config list request failed, using the bundled fallback file: " + error.message)
+            return Qonversion.RemoteConfigList(remoteConfigs: configs)
+        }
+    }
+
+    private func cachedConfigs(for contextKeys: [String], user: Int) throws -> [Qonversion.RemoteConfig] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard user == userGeneration else { throw CancellationError() }
+        return contextKeys.compactMap { loadedConfigs[$0] }
+    }
+
+    private func cacheLoadedList(_ remoteConfigList: Qonversion.RemoteConfigList, cacheGeneration generation: Int, userGeneration requestUser: Int?) throws {
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard requestUser == nil || requestUser == userGeneration else { throw CancellationError() }
+        guard generation == cacheGeneration else { return }
+
+        remoteConfigList.remoteConfigs.forEach { remoteConfig in
+            // A config without a source serves no context key: caching it under
+            // "" would shadow the empty-context-key config.
+            guard let source: Qonversion.RemoteConfig.Source = remoteConfig.source else { return }
+
+            loadedConfigs[source.contextKey ?? Constants.emptyContextKey.rawValue] = remoteConfig
+        }
+    }
+
+    // MARK: - Attach / detach
+
     func attachUserToRemoteConfig(id: String) async throws {
-        try await awaitUserStability()
-        _ = try await userManager.obtainUser()
-        try await remoteConfigService.attachUserToRemoteConfig(id: id)
-        invalidateCache()
+        try await changeAssignment { try await $0.attachUserToRemoteConfig(id: id) }
     }
 
     func detachUserFromRemoteConfig(id: String) async throws {
-        try await awaitUserStability()
-        _ = try await userManager.obtainUser()
-        try await remoteConfigService.detachUserFromRemoteConfig(id: id)
-        invalidateCache()
+        try await changeAssignment { try await $0.detachUserFromRemoteConfig(id: id) }
     }
 
     func attachUserToExperiment(id: String, groupId: String) async throws {
-        try await awaitUserStability()
-        _ = try await userManager.obtainUser()
-        try await remoteConfigService.attachUserToExperiment(id: id, groupId: groupId)
-        invalidateCache()
+        try await changeAssignment { try await $0.attachUserToExperiment(id: id, groupId: groupId) }
     }
 
     func detachUserFromExperiment(id: String) async throws {
-        try await awaitUserStability()
-        _ = try await userManager.obtainUser()
-        try await remoteConfigService.detachUserFromExperiment(id: id)
-        invalidateCache()
+        try await changeAssignment { try await $0.detachUserFromExperiment(id: id) }
     }
 
-    /// Attach/detach exist to CHANGE the user's configs — serving the cached
-    /// ones afterwards would defeat the call.
-    private func invalidateCache() {
+    /// Gated on user stability (an attach mid-identify would bind the
+    /// pre-identify user). A successful change invalidates exactly like
+    /// ``invalidateRemoteConfigsCache()`` (6.18 parity): in-flight loads
+    /// re-issue and deliver the post-change evaluation. The invalidation runs
+    /// after the backend confirmed the change, so the re-issue cannot race it.
+    private func changeAssignment(_ change: (RemoteConfigServiceInterface) async throws -> Void) async throws {
+        try await awaitUserStability()
+        let generation = currentUserGeneration()
+        let user = try await userManager.obtainUser()
+        guard isCurrentUser(generation) else { throw abandoned(CancellationError()) }
+        // A switch after this check must not redirect the write to a user
+        // whose cache this completion cannot invalidate.
+        try await change(remoteConfigService.forAssignments(userId: user.id))
+        invalidateRemoteConfigsCache(ifUserIs: generation)
+    }
+
+    // MARK: - Invalidation
+
+    /// No request of its own; synchronous, so a same-uid identify invalidates
+    /// before it releases the callers parked on the stability gate.
+    /// - A load whose request is not on the wire yet needs nothing: it sends
+    ///   after this call.
+    /// - A first request on the wire stays joinable and re-issues once.
+    /// - A re-issue on the wire is deregistered: its own awaiters get it
+    ///   uncached, new callers start a fresh load.
+    /// - An in-flight list is delivered uncached.
+    func invalidateRemoteConfigsCache() {
+        invalidateRemoteConfigsCache(ifUserIs: nil)
+    }
+
+    private func invalidateRemoteConfigsCache(ifUserIs generation: Int?) {
         lock.lock()
-        // The generation bump keeps an in-flight pre-attach response from
-        // repopulating the cache it just cleared.
+        defer { lock.unlock() }
+        guard generation == nil || generation == userGeneration else { return }
+
         cacheGeneration += 1
         loadedConfigs = [:]
-        // Deregistering the in-flight loads stops a post-attach caller from
-        // joining a request that was computed before the attach. Unlike
-        // userDidChange they are not cancelled: the response still belongs to
-        // the SAME user, so the caller that started it keeps its answer.
-        loadTasks = [:]
-        lock.unlock()
+        for (key, entry) in loadTasks where entry.isReissued && entry.requestGeneration != nil {
+            loadTasks[key] = nil
+        }
     }
-    
+
     // MARK: - Private
 
-    /// The bundled config for the context key ("" is the empty-key config).
     private func fallbackRemoteConfig(for key: String) -> Qonversion.RemoteConfig? {
         guard let configs: [Qonversion.RemoteConfig] = fallbackService.obtainFallbackData()?.remoteConfigs else { return nil }
 
         return configs.first { ($0.source?.contextKey ?? Constants.emptyContextKey.rawValue) == key }
     }
 
-    private func currentGeneration() -> Int {
+    private func currentCacheGeneration() -> Int {
         lock.lock()
         defer { lock.unlock() }
         return cacheGeneration
     }
 
-    /// A list that came back after a user switch was computed for the previous
-    /// user: it is neither cached nor returned. Throwing cancellation puts it
-    /// on the same path as an abandoned single-config load — the caller gets a
-    /// classified QonversionError and never the bundled fallback.
-    private func checkGenerationUnchanged(_ generation: Int) throws {
+    private func currentUserGeneration() -> Int {
         lock.lock()
         defer { lock.unlock() }
-        guard generation == cacheGeneration else { throw CancellationError() }
+        return userGeneration
     }
 
-    private func cachedConfigs(for contextKeys: [String]) -> [Qonversion.RemoteConfig] {
-        lock.lock()
-        defer { lock.unlock() }
-        return contextKeys.compactMap { loadedConfigs[$0] }
+    /// nil: the caller failed before it was bound to a user (the gate itself).
+    private func isCurrentUser(_ generation: Int?) -> Bool {
+        guard let generation else { return true }
+        return generation == currentUserGeneration()
     }
 
-    private func handleLoadedRemoteConfigList(_ remoteConfigList: Qonversion.RemoteConfigList, generation: Int) {
-        lock.lock()
-        defer { lock.unlock() }
+    private func ensureCurrentUser(_ generation: Int?) throws {
+        guard isCurrentUser(generation) else { throw CancellationError() }
+    }
 
-        guard generation == cacheGeneration else { return }
-
-        remoteConfigList.remoteConfigs.forEach { remoteConfig in
-            // A config the backend reports no source for is assigned to no
-            // context key at all: caching it under "" would let it shadow the
-            // empty-context-key config that loadRemoteConfig(nil) asks for.
-            guard let source: Qonversion.RemoteConfig.Source = remoteConfig.source else { return }
-
-            let contextKey: String = source.contextKey ?? Constants.emptyContextKey.rawValue
-            loadedConfigs[contextKey] = remoteConfig
-        }
+    /// The public face of a load abandoned by a user switch: always a
+    /// QonversionError of type `.cancelled`, never a bare CancellationError
+    /// nor the previous user's own failure.
+    private func abandoned(_ error: Error) -> Error {
+        error.isCancellation ? error.classifiedForPublicAPI : QonversionError(type: .cancelled, message: nil, error: error)
     }
 }
 
@@ -307,14 +428,39 @@ extension RemoteConfigManager: UserChangedObserver {
     func userDidChange() {
         lock.lock()
         cacheGeneration += 1
+        userGeneration += 1
         loadedConfigs = [:]
-        // The in-flight loads belong to the previous user: the generation guard
-        // stops them from CACHING their answer, but a caller joining after the
-        // switch would still be handed it.
-        let abandoned: [Task<Qonversion.RemoteConfig, Error>] = Array(loadTasks.values)
         loadTasks = [:]
+        // Deregistered loads included: an invalidation may have taken a load
+        // out of `loadTasks` while it was still running for this user.
+        let previousUserLoads: [Task<Qonversion.RemoteConfig, Error>] = liveLoads.values.compactMap { $0.task }
+        liveLoads = [:]
         lock.unlock()
 
-        abandoned.forEach { $0.cancel() }
+        previousUserLoads.forEach { $0.cancel() }
+    }
+
+    /// Same uid, new identity: the targeting inputs moved, but the in-flight
+    /// loads still belong to this user, so they re-issue instead of being
+    /// cancelled (6.18 DEV-1236 B4 parity).
+    func userIdentityDidChange() {
+        invalidateRemoteConfigsCache()
+    }
+}
+
+fileprivate extension Error {
+
+    /// 6.18 `shouldFireFallback` parity: server (5xx) and connection errors,
+    /// plus a request the SDK's own rate limiter short-circuited — no network
+    /// attempt was made, which is exactly what the bundled payload is for. A
+    /// server 429 carries its status code and is not covered.
+    var allowsBundledRemoteConfigFallback: Bool {
+        allowsLocalEntitlementsFallback || isLocallyRateLimited
+    }
+
+    private var isLocallyRateLimited: Bool {
+        guard let qonversionError = self as? QonversionError else { return false }
+        if qonversionError.type == .rateLimitExceeded && backendStatusCode == nil { return true }
+        return qonversionError.error?.isLocallyRateLimited ?? false
     }
 }

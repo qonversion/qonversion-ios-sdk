@@ -9,18 +9,19 @@ what powers the offline local entitlement calculation, so a user who updates
 the app and opens it without a network keeps their access instead of losing it
 until the first successful request. The old keys are consumed once read.
 
-The one thing that is NOT carried over is the previous SDK's offline purchase
-queue: those requests target the previous API and cannot be replayed. Nothing
-is lost — that SDK never finished a transaction whose report had failed, so the
-unfinished-transaction sweep re-reports them in v4 form.
+The previous SDK's offline purchase reports remain archived during the
+upgrade. See [Offline purchase queue](#offline-purchase-queue-of-the-objective-c-sdk).
 
 ## Requirements
 
 - iOS 15.0+ / macOS 12.0+ / tvOS 15.0+ / watchOS 8.0+ / visionOS 1.0+ (previously iOS 9)
+- The public API is Swift. Objective-C apps can call it through an app-owned Swift adapter, or stay on 6.x.
 - Swift Package Manager only — CocoaPods and Carthage are not supported anymore
 - Purchases run natively on StoreKit 2; StoreKit 1 is not used
 - App Store promoted purchases surface via `promoPurchaseIntents` on iOS 16.4+ and macOS 14.4+ (a known gap on iOS 15.0–16.3). StoreKit declares `PurchaseIntent` unavailable on watchOS, tvOS and visionOS, so there the stream exists but finishes immediately — a `for await` over it is safe and returns at once
 - On visionOS, call `setPurchaseConfirmationScene(_:)` before purchasing — see [visionOS purchases](#visionos-purchases)
+
+On Mac Catalyst, SDK device metadata reports the host macOS version. On older systems this can differ from the iOS compatibility version reported by 6.x.
 
 ## API mapping
 
@@ -32,38 +33,56 @@ Every completion-handler API became `async`. Errors are thrown instead of passed
 | `identify(userID)` / `identify(userID, completion)` | `try await identify(userID)` |
 | `logout()` | `await logout()` — await it before the next `identify` |
 | `userInfo(completion)` | `try await userInfo()` |
-| `products(completion)` | `try await products()` |
+| `products(completion)` | `try await products()` returns an array. Match `product.qonversionId` to look up a dashboard product. |
 | `purchaseWithResult(product, options, completion)` | `try await purchase(product, options: options)` |
 | `restore(completion)` | `try await restore()` |
 | `checkEntitlements(completion)` | `try await checkEntitlements()` |
-| `checkTrialIntroEligibility(productIds, completion)` | `try await checkTrialIntroEligibility(productIds)` |
+| `checkTrialIntroEligibility(productIds, completion)` | `try await checkTrialIntroEligibility(productIds)` returns a status per product ID, without the 6.x eligibility wrapper. |
 | `getPromotionalOfferForProduct(product, discount, completion)` | `try await getPromotionalOffer(for: product, discountId: discountId)` |
 | `syncHistoricalData()` | `syncHistoricalData()` — unchanged, still once per install |
 | `setDeferredPurchasesListener(listener)` | `for await purchase in Qonversion.shared.deferredPurchases { ... }` |
 | `setEntitlementsUpdateListener(listener)` *(deprecated)* | `entitlementsUpdates` — the entitlements-only projection of the same stream |
 | `setPromoPurchasesDelegate(delegate)` | `for await intent in Qonversion.shared.promoPurchaseIntents { try await intent.purchase() }` |
 | `handlePurchases([QONStoreKit2PurchaseModel], completion)` | `await handlePurchases([VerificationResult<Transaction>]) -> Bool` — pass StoreKit 2 results directly; the returned flag replaces the completion |
-| `setUserProperty:value:` / `setCustomUserProperty:value:` | `setUserProperty(key:value:)` / `setCustomUserProperty(key:value:)` — same key-first order as Objective-C, plus the new `.tenjinAnalyticsInstallationId` key |
+| `setUserProperty:value:` / `setCustomUserProperty:value:` | `setUserProperty(key:value:)` / `setCustomUserProperty(key:value:)` — the key-first order and `.tenjinAnalyticsInstallationId` are preserved |
 | `userProperties(completion)` | `try await userProperties()` |
 | `forceSendProperties(completion)` | `await forceSendProperties()` |
 | `collectAppleSearchAdsAttribution()` / `collectAdvertisingId()` | unchanged |
 | `remoteConfig(...)` / `remoteConfigList(...)` | `try await remoteConfig(contextKey:)` / `try await remoteConfigList(...)` |
 | `attachUserToExperiment` / `detach...` / `...RemoteConfiguration` | unchanged, `async throws` |
+| `invalidateRemoteConfigsCache` | `invalidateRemoteConfigsCache()` — unchanged: synchronous, no request of its own |
 | `presentCodeRedemptionSheet()` | unchanged; plus `presentOfferCodeRedeemSheet(in:)` on iOS 16+ |
 | `isFallbackFileAccessible()` | unchanged |
 | `QONEnvironment` on the configuration | Removed — see [The environment flag is gone](#the-environment-flag-is-gone). |
 
-### `identify` accepts a restricted character set
+### User, product and storage names
 
-The external id must match `^[a-zA-Z0-9._-]+$` — the backend validates it as a
-path id. Anything outside that set (an `@` in an email, for example) is
-percent-encoded by the SDK and then rejected by the backend, so map such ids to
-a stable opaque value (a hash or your own internal id) before calling
-`identify`.
+- Read `user.id` for the former `user.qonversionId`, and `product.storeId` for `product.storeID`.
+- Use `product.displayPrice` for localized display and `product.subscription?.subscriptionPeriod` for the billing interval. A free trial is an introductory offer whose `paymentMode` is `.freeTrial`. Its `period` and `periodCount` describe the duration. StoreKit metadata can be absent while the store is unavailable.
+- If you set a custom suite in 6.x, pass the same `UserDefaults(suiteName:)` to `Configuration(userDefaults:)` on upgrade.
+
+### External identities
+
+Keep the existing external ID on upgrade. The SDK percent-encodes it when building the request path. The v4 SDK contract accepts email addresses, including `+`. It requires an ID of 1–255 UTF-8 bytes and excludes slash and the standalone path segments `.` and `..`. The stage contract suite includes an email identify round trip.
+
+### Apps that make their own purchases in Analytics mode
+
+Before adopting 7.0, move the host purchase path from `SKPaymentQueue` to StoreKit 2.
+Pass the verified StoreKit 2 result to `handlePurchases(_:)` before finishing it
+in the host. An unverified result, a pending concurrent report or a temporary
+reporting failure returns `false`. Retry unconfirmed transactions before finishing
+them. A terminally rejected purchase can return `true`, so read entitlements
+separately when granting access.
+Apps that still make and finish SK1 payments
+can keep the 6.x SDK for automatic tracking.
+
+In an app-hosted test on iOS 27.2, a same-launch SK1 purchase produced no automatic
+SDK report. Once the host finished a consumable, neither the unfinished sweep nor a
+history sync recovered it with the default StoreKit history configuration.
 
 ### Listeners became streams
 
-Delegate/listener protocols are gone. Both streams follow the style of StoreKit's `Transaction.updates`: every access returns an independent stream, subscribe from as many places as you need, and promo purchase intents arriving before your first subscription are buffered.
+Delegate/listener protocols are gone. Both streams follow the style of StoreKit's `Transaction.updates`: every access returns an independent stream, subscribe from as many places as you need, and promo purchase intents arriving before your first subscription are buffered. To accept an App Store promoted purchase, subscribe to `promoPurchaseIntents` and call `purchase()` on the intent. In 6.x the SDK accepted the store payment by default when the app had no delegate.
 
 ```swift
 // before: conforming to QONDeferredPurchasesListener
@@ -108,7 +127,10 @@ surface), so handling more specific than `type` stays possible.
 `type` is derived from the HTTP status and then refined by the backend code.
 The refinement never overrides the two classifications the SDK acts on itself:
 401/402/403 stay `.critical` (they latch the revoked-key stop) and 5xx stays
-`.internal` (it drives the offline entitlements fallback).
+`.internal` (it drives the offline entitlements fallback). In code migrating
+from `QONErrors.isAuthorizationError`, inspect `QonversionError.type` for
+`.critical`, including the underlying `QonversionError` when an operation
+wraps the network failure.
 
 These are the backend codes that map to a type of their own; anything else
 keeps the status-derived type and reaches you as `apiCode`:
@@ -158,7 +180,7 @@ be classified.
 `RemoteConfig.source` is now `Source?`. The backend reports no source for an
 unassigned config, and treating that as a malformed payload used to fail the
 whole decode — one sourceless config took the entire list down with it. Unwrap
-it (`config.source?.contextKey`) where you read it.
+it (`config.source?.contextKey`) where you read it. For an assigned source, the default context now has a nil `contextKey`; update comparisons that previously checked for an empty string.
 
 ### visionOS purchases
 
@@ -247,9 +269,10 @@ billing history records behind the entitlement (`QONTransaction` in the
 Objective-C SDK). The StoreKit wrapper returned by purchases keeps its own
 name, `Qonversion.Transaction`.
 
-Every one of these fields is optional on the wire: an older backend that does
-not send them yet yields the defaults (`grantType == .purchase`,
-`renewsCount == 0`, nil dates, an empty `transactions` list).
+The eight additional fields depend on the backend response. If the gateway
+omits them, the SDK exposes `.purchase`, zero, nil dates or codes, and an empty
+transaction list. A fresh server response replaces cached history. In particular,
+an empty list alone cannot establish that the customer never transacted.
 
 ### `renewState` and non-renewable products
 
@@ -294,42 +317,9 @@ ignored.
 
 ## IDFA and the Kids Category
 
-**Action required only if your app collects the advertising identifier.**
+For the standard integration, link the `Qonversion` package product. It includes the advertising identifier provider. Call `collectAdvertisingId()` after the user grants tracking permission.
 
-The Objective-C SDK linked `AdSupport`, the advertising *identifier* framework,
-so every app that integrated it carried the reference — which is why the
-`Qonversion/NoIdfa` subspec existed as an opt-*out* for Kids Category apps and
-anyone else declaring no tracking.
-
-This SDK never links `AdSupport`. Nothing in the binary references it, and there
-is no separate product or build flag to pick: **kids apps need to do nothing at
-all**, and the `NoIdfa` subspec has no successor because it no longer has a job.
-
-`AdServices` is a different framework and is still linked — it is what
-`collectAppleSearchAdsAttribution()` reads the Apple Search Ads attribution
-token through, and it exposes no advertising identifier.
-
-Linking is now the opt-*in*, and it lives in your app instead of in the SDK. If
-your app collects the identifier, add the framework to your own target:
-
-- **Xcode:** target → *General* → *Frameworks, Libraries, and Embedded Content*
-  → **+** → `AdSupport.framework`.
-- **Swift Package Manager:** add `.linkedFramework("AdSupport")` to your
-  target's `linkerSettings`.
-
-The SDK picks the framework up at run time and reads the identifier through it.
-No API changed: `collectAdvertisingId()` keeps its signature and its meaning,
-the identifier still respects App Tracking Transparency, and the SDK still
-reports none when the user has not granted the permission. The only difference
-is that with the framework absent the identifier is simply never available —
-silently, with no error and no crash.
-
-| Objective-C SDK | Swift SDK |
-|---|---|
-| `pod 'Qonversion'` linked the advertising framework for you | Never linked — link it in your app target if you want the identifier |
-| `pod 'Qonversion/NoIdfa'` to opt out | Removed — not linking is the default |
-| `collectAdvertisingId()` | Unchanged; a no-op when your app does not link `AdSupport` |
-| The identifier also became the `_q_advertising_id` user property | Removed — it travels in the device record only (`advertisingId`) |
+For an app migrating from the `Qonversion/NoIdfa` CocoaPods subspec or the `QonversionNoIdfa` SPM product, link `QonversionNoIdfa`. This omits the provider and its AdSupport dependency. Both products expose the `Qonversion` module. Select one core product per app.
 
 ### The identifier is no longer a user property
 
@@ -359,46 +349,62 @@ for you.
 
 ### One knock-on effect: the Facebook anonymous id
 
-If your app integrates the Facebook SDK, the rule is unchanged in principle —
-the anonymous id is collected **exactly when no usable IDFA exists** — but which
-apps that covers has widened. Previously "no usable IDFA" meant the user had
-denied tracking; now it also covers every app that does not link `AdSupport`.
-So a host app without the framework will start sending `facebook_anon_id` on the
-wire where it previously sent an IDFA instead. Link `AdSupport` if you want the
-old split back; there is nothing to change in your code either way.
+When collecting Facebook integration data, the SDK reads the Facebook anonymous ID if the advertising identifier is unavailable. This includes apps using the `QonversionNoIdfa` product and devices where tracking permission was denied.
 
-## NoCodes
+## NoCodes screens
 
-NoCodes screens are part of this SDK, as a separate `NoCodes` library in the same package — add it to your app target next to `Qonversion` and `import NoCodes`. In the Objective-C SDK the module was compiled into the main framework, so the only integration change is the extra product and import.
+SDK 7.0 removes the `NoCodes` product and its screen presentation APIs. If your app shows dashboard-built screens through this module, keep using SDK 6.x until you replace that flow. When upgrading, remove the package product, its imports and its delegate setup. You can continue to use Remote Configs and purchase products from your own screens.
 
-No-Codes is an iOS-only feature. The library resolves on the other platforms so a multi-platform package can depend on it unconditionally, but it exposes no entry point there — keep the calls behind `#if os(iOS)`.
+## Web2App redemption
 
-The API kept its shape: `NoCodes.initialize(with: NoCodesConfiguration(projectKey:))`, `showScreen(withContextKey:)`, `loadScreen(withContextKey:)`, `close()`, `setLocale(_:)`, `setTheme(_:)` and the `NoCodesDelegate` / `NoCodesScreenCustomizationDelegate` / `NoCodesCustomVariablesDelegate` / `NoCodesPurchaseDelegate` set. The differences to expect:
+Version 7.0 removes the 6.x Web2App methods `handleRedemptionLink(url:completion:)`
+and `reissueRedemption(email:completion:)`. There is no 7.0 replacement for either
+method. If your app redeems a web purchase from a deep link or requests a new
+redemption email, keep it on SDK 6.x while it offers that flow. For a cross-platform
+app, keep the wrapper version that embeds native SDK 6.x. Check native deep-link
+handlers and wrapper calls before upgrading.
 
-| Objective-C SDK | Swift SDK |
-|---|---|
-| `showScreen(with id:)` *(deprecated)* | Removed — screens are addressed by their context key: `showScreen(withContextKey:)` |
-| `NoCodesScreenCustomizationDelegate.presentationConfigurationForScreen(id:)` | Removed together with the id-based entry point that used to call it. Configure the presentation in `presentationConfigurationForScreen(contextKey:)`; screens opened by an in-chain navigation action keep the configuration of the screen that opened them. |
-| Delegates retained by the SDK | Held **weakly**, like any UIKit delegate. All four protocols are class-bound now (`AnyObject`), so keep your own strong reference — a delegate created inline and passed to `NoCodesConfiguration` is released immediately and the callbacks stop arriving. |
-| `import NoCodes` re-exported the main SDK | Import both: `import Qonversion` is required wherever you touch `Qonversion.Product` (for example in a `NoCodesPurchaseDelegate` implementation) — the `@_exported` import is gone now that NoCodes is its own module. |
-| `noCodesFailedToExecute(action:error:)` had no working default | The protocol declared `noCodesFailedToExecute(action:error:)` while the default implementation was written for `noCodesFailedToExecute(action:)` — a different selector, so it never satisfied the requirement and every host had to implement the method. The default now matches the declared signature, like every other `NoCodesDelegate` method. The flip side: a misspelled signature compiles and silently loses the callbacks — the exact signature is `func noCodesFailedToExecute(action: NoCodesAction, error: Error?)`. |
-| Facade and delegates callable from any thread | Main-actor isolated: they present and hand out UIKit objects, so call them from the main actor and mark your delegate implementations `@MainActor`. `NoCodesConfiguration` is main-actor isolated too. |
-
-The bundled fallback file keeps the same name (`nocodes_fallbacks.json`) and shape.
-
-## Web2App
-
-The Web2App redemption flow is not part of this SDK yet. If you rely on it, stay on the Objective-C SDK for now.
+App Store offer codes use a separate StoreKit flow. Apps that only present
+Apple's offer-code sheet can migrate using the offer-code API listed above.
 
 ## Offline purchase queue of the Objective-C SDK
 
-The previous SDK kept failed purchase reports in its own UserDefaults suite as
-archived `NSURLRequest`s. Those requests target the previous API, so they
-cannot be replayed against v4, and the transaction ids they are keyed by are
-not enough to rebuild a v4 report. The SDK therefore drops that key on the
-first launch.
+Version 6.18 stored purchase reports that received HTTP 5xx responses by
+transaction ID under `com.qonversion.keys.requests.stored.purchases`. After
+repeated connection failures, it stored purchase, init and attribution requests
+together under `storedRequests`. Version 7 preserves both archives in the
+6.x SDK defaults suite and in the host's custom defaults when configured.
 
-No purchase is lost by this: the Objective-C SDK never finished a transaction
-whose report had failed, so those purchases are still unfinished in StoreKit
-and the SDK re-reports them on the first launch (and `syncHistoricalData()`
-covers the rest of the history once per install).
+Version 7 checks both archives against the active project and user at launch.
+An entry must match the effective project key (including the old debug prefix),
+both user identifiers, and a locally verified, unrevoked StoreKit transaction
+with the same transaction ID, original transaction ID and product ID. Version 7
+builds a fresh v4 report from that transaction. It never submits the old HTTP
+request or app receipt. The backend looks up the signed transaction with Apple
+using the transaction ID.
+
+Matching copies across both archives and defaults suites share one v4 retry.
+Once the report is queued, a per-project and per-user record prevents another
+import on the next launch. Both original archives remain intact. Missing,
+ambiguous and mismatched entries stay in place for later reconciliation.
+
+**Some finished purchases cannot be recovered on the device.** In Analytics
+mode the app may have finished the transaction before the SDK delivered it.
+[StoreKit transaction history](https://developer.apple.com/documentation/storekit/transaction/all)
+normally excludes finished consumables. Before upgrading, reconcile any
+outstanding reports with your server. Apple recommends server-side tracking
+of consumable deliveries before enabling
+[`SKIncludeConsumableInAppPurchaseHistory`](https://developer.apple.com/documentation/bundleresources/information-property-list/skincludeconsumableinapppurchasehistory).
+
+## Maintainer workflow for a 7.x alpha
+
+Preview the SDK version from the package root:
+
+```sh
+ruby fastlane/prepare_alpha.rb 7.0.0-alpha.1
+```
+
+On the release branch based on `major/base`, apply the same change with
+`fastlane bump version:7.0.0-alpha.1` and review the change to
+`Sources/SDKVersion.swift`. The lane updates the local version. Publishing
+an SPM version is a separate release decision after the alpha acceptance checks.
