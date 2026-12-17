@@ -264,6 +264,45 @@ final class RequestProcessorTests: XCTestCase {
         XCTAssertEqual(requestsStorage.storedRequests.count, 1, "the entry stays queued for the sweep to evict on delivery")
     }
 
+    func testDefinitivelyRejectedReplayDoesNotCountAsDelivered() async {
+        let reportsGate = TransactionReportsGate()
+        requestsStorage.append(StoredRequest(
+            url: baseURL + "v4/users/u/purchases", method: "POST", body: nil,
+            dedupKey: "createPurchase-u-tx1", transactionId: "tx1"
+        ))
+        networkProvider.response = makeHTTPResponse(statusCode: 422)
+        errorHandler.errorToReturn = QonversionError(
+            type: .fraudPurchase, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 422],
+            apiCode: "purchase_fraud", apiType: "logical"
+        )
+        let processor = makeProcessor(reportsGate: reportsGate)
+
+        processor.processStoredRequests()
+        await waitUntil { self.requestsStorage.storedRequests.isEmpty }
+
+        XCTAssertEqual(networkProvider.sentRequests.count, 1)
+        XCTAssertFalse(reportsGate.wasReported("tx1"))
+        XCTAssertNotNil(reportsGate.tryTake("tx1"))
+    }
+
+    func testReplayOfAnInvalidPurchaseRequestStaysRetriable() async {
+        let reportsGate = TransactionReportsGate()
+        requestsStorage.append(StoredRequest(
+            url: baseURL + "v4/users/u/purchases", method: "POST", body: nil,
+            dedupKey: "createPurchase-u-tx1", transactionId: "tx1"
+        ))
+        networkProvider.response = makeHTTPResponse(statusCode: 400)
+        errorHandler.errorToReturn = QonversionError(type: .invalidRequest, message: "invalid data")
+        let processor = makeProcessor(reportsGate: reportsGate)
+
+        processor.processStoredRequests()
+        await waitUntil { self.requestsStorage.storedRequests.first?.attempt == 2 }
+
+        XCTAssertEqual(requestsStorage.storedRequests.first?.transactionId, "tx1")
+        XCTAssertFalse(reportsGate.wasReported("tx1"))
+        XCTAssertNotNil(reportsGate.tryTake("tx1"))
+    }
+
     func testADeliveredReplayHandsTheTransactionBackToTheSweepAsAlreadyReported() async {
         // The replay only POSTs — it never finishes the StoreKit transaction
         // and never surfaces a deferred purchase. Holding the id would strand

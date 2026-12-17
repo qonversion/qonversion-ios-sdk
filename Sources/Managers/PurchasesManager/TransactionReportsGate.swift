@@ -35,11 +35,21 @@ import Foundation
 // on a user change must be ordered before the next restore call.
 final class TransactionReportsGate: @unchecked Sendable {
 
+    enum ReplayResult {
+        case accepted(ownerId: String?)
+        case rejected
+    }
+
+    typealias ReplayObserver = @Sendable (String, String, ReplayResult) -> Void
+    typealias Observation = @Sendable () async -> Void
+
     final class Claim: Sendable {
         fileprivate let transactionId: String
+        fileprivate let isReplay: Bool
         let wasReported: Bool
 
-        fileprivate init(transactionId: String, wasReported: Bool) {
+        fileprivate init(transactionId: String, wasReported: Bool, isReplay: Bool) {
+            self.isReplay = isReplay
             self.transactionId = transactionId
             self.wasReported = wasReported
         }
@@ -49,11 +59,54 @@ final class TransactionReportsGate: @unchecked Sendable {
     private var claims: [String: Claim] = [:]
     private var reportedIds: Set<String> = []
 
-    func tryTake(_ id: String) -> Claim? {
+    private var replayObserver: ReplayObserver?
+    private var pendingObservations: [String: Observation] = [:]
+    private var session = 0
+
+    var currentSession: Int {
         lock.lock()
         defer { lock.unlock() }
-        guard claims[id] == nil else { return nil }
-        let claim = Claim(transactionId: id, wasReported: reportedIds.contains(id))
+        return session
+    }
+
+    /// The observer only persists the backend decision. It runs synchronously
+    /// before the next claimant can see the id and must not re-enter the gate.
+    func observeReplay(_ observer: @escaping ReplayObserver) {
+        lock.lock()
+        defer { lock.unlock() }
+        replayObserver = observer
+    }
+
+    func tryTake(_ id: String) -> Claim? {
+        take(id, isReplay: false)
+    }
+
+    func tryTake(_ id: String, in session: Int) -> Claim? {
+        take(id, isReplay: false, in: session)
+    }
+
+    func tryTakeForReplay(_ id: String, in session: Int) -> Claim? {
+        take(id, isReplay: true, in: session)
+    }
+
+    /// Never block an entire StoreKit sweep on one offline request. If the
+    /// replay wins, retain one observation to complete the StoreKit lifecycle
+    /// in this launch, after the backend has made a decision.
+    func tryTakeForObservation(_ id: String, in session: Int, afterReplay: @escaping Observation) -> Claim? {
+        take(id, isReplay: false, in: session, afterReplay: afterReplay)
+    }
+
+    private func take(_ id: String, isReplay: Bool, in expectedSession: Int? = nil, afterReplay: Observation? = nil) -> Claim? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard expectedSession == nil || expectedSession == session else { return nil }
+        if let holder = claims[id] {
+            if holder.isReplay, let afterReplay {
+                pendingObservations[id] = afterReplay
+            }
+            return nil
+        }
+        let claim = Claim(transactionId: id, wasReported: reportedIds.contains(id), isReplay: isReplay)
         claims[id] = claim
         return claim
     }
@@ -63,6 +116,27 @@ final class TransactionReportsGate: @unchecked Sendable {
         defer { lock.unlock() }
         guard claims[claim.transactionId] === claim else { return }
         claims.removeValue(forKey: claim.transactionId)
+        pendingObservations.removeValue(forKey: claim.transactionId)
+    }
+
+    func completeReplay(_ claim: Claim, userId: String?, result: ReplayResult) async {
+        let resume = resolveReplay(claim, userId: userId, result: result)
+        await resume?()
+    }
+
+    private func resolveReplay(_ claim: Claim, userId: String?, result: ReplayResult) -> Observation? {
+        lock.lock()
+        defer { lock.unlock() }
+        let id = claim.transactionId
+        guard claims[id] === claim else { return nil }
+        if let userId {
+            replayObserver?(id, userId, result)
+        }
+        if case .accepted = result {
+            reportedIds.insert(id)
+        }
+        claims.removeValue(forKey: id)
+        return pendingObservations.removeValue(forKey: id)
     }
 
     /// The report reached the backend. Hands the id back so a path that can
@@ -99,6 +173,8 @@ final class TransactionReportsGate: @unchecked Sendable {
     func reset() {
         lock.lock()
         defer { lock.unlock() }
+        session &+= 1
+        pendingObservations.removeAll()
         claims.removeAll()
         reportedIds.removeAll()
     }

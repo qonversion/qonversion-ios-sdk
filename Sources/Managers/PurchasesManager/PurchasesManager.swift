@@ -77,21 +77,6 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
 
     private let reportsGate: TransactionReportsGate
 
-    /// Takes the id for a path that reports a transaction but neither finishes
-    /// nor surfaces it. Such a path hands the id straight back — as delivered
-    /// when it posted the report, as free when it did not — so the path that
-    /// owns the whole outcome can still take it. Nil means someone else is
-    /// posting this transaction, or already has.
-    private func claimForReport(_ id: String) -> TransactionReportsGate.Claim? {
-        guard let claim = reportsGate.tryTake(id) else { return nil }
-        guard !claim.wasReported else {
-            reportsGate.release(claim)
-            return nil
-        }
-
-        return claim
-    }
-
     // Guards the surfaced bookkeeping below.
     private let surfacedLock = NSLock()
 
@@ -316,6 +301,14 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         self.localStorage = localStorage
         self.reportsGate = reportsGate
         self.logger = logger
+        reportsGate.observeReplay { [weak self] id, userId, result in
+            switch result {
+            case .accepted(let ownerId):
+                self?.recordTransactionOwner(id, ownerId: ownerId ?? userId, reportedBy: userId)
+            case .rejected:
+                self?.recordRejectedTransaction(id, userId: userId)
+            }
+        }
     }
 
     @discardableResult
@@ -724,32 +717,58 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         }
 
         // The host app made these purchases and owns their lifecycle — the
-        // SDK only tracks them, so no transaction is ever finished here. The
-        // owner the backend resolves is deliberately dropped: an automatic
-        // report must never move the uid behind the host's back.
+        // SDK records ownership for local access without switching users or
+        // finishing transactions on the app's behalf.
+        let session = reportsGate.currentSession
         var allReported = true
         for transaction in transactions {
+            guard session == reportsGate.currentSession, userId == userIdProvider.getUserId() else {
+                // A switch during a batch must not lose the remaining reports
+                // or redirect them to the new user.
+                queueBeforeUserCreation(transaction, userId: userId, trigger: .handleStoreKit2Transactions)
+                allReported = false
+                continue
+            }
             let claim: TransactionReportsGate.Claim?
             if let id: String = transaction.id {
-                // Refused for good earlier: the host hands the same
-                // transactions over on every launch, and repeating the report
-                // changes nothing.
-                guard !isRejectedTransaction(id) else { continue }
-                claim = claimForReport(id)
-                guard claim != nil else { continue }
+                guard let taken = reportsGate.tryTake(id, in: session) else {
+                    // A concurrent sender has not necessarily succeeded yet.
+                    if !reportsGate.wasReported(id) && !isRejectedTransaction(id) { allReported = false }
+                    continue
+                }
+                if taken.wasReported || isRejectedTransaction(id) {
+                    reportsGate.release(taken)
+                    continue
+                }
+                // A stored report belongs to its original SDK user. A host
+                // handoff is not an explicit restore or ownership transfer.
+                if let owner = transactionAccess.owner(of: id), owner != userId {
+                    reportsGate.release(taken)
+                    allReported = false
+                    continue
+                }
+                claim = taken
             } else {
                 claim = nil
             }
             do {
-                try await purchasesService.send(transaction, userId: userId, trigger: .handleStoreKit2Transactions)
+                let ownerId = try await purchasesService.send(transaction, userId: userId, trigger: .handleStoreKit2Transactions)
+                guard session == reportsGate.currentSession else {
+                    allReported = false
+                    continue
+                }
+                if let id = transaction.id {
+                    recordTransactionOwner(id, ownerId: ownerId ?? userId, reportedBy: userId)
+                }
                 // Reported, but the host owns the lifecycle here: the id goes
                 // back for the path that finishes and surfaces it.
                 if let claim {
                     reportsGate.markReported(claim)
                 }
             } catch {
-                if let claim {
-                    reportsGate.release(claim)
+                guard session == reportsGate.currentSession else {
+                    allReported = false
+                    continue
                 }
                 // Only a report that may yet succeed is a failure the host can
                 // act on: a purchase the backend refused is refused again on
@@ -760,10 +779,13 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                 } else {
                     allReported = false
                 }
+                if let claim {
+                    reportsGate.release(claim)
+                }
                 logger.error("Failed to report a handed transaction: " + error.message)
             }
         }
-        return allReported
+        return allReported && session == reportsGate.currentSession
     }
 
     @discardableResult
@@ -937,7 +959,11 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     /// whichever claims one produces the WHOLE outcome — report, finish per
     /// launch mode, one deferred purchase. A nil `userId` makes the funnel pass
     /// the user gate itself, and only once it owns the transaction.
-    private func processObservedTransaction(_ transaction: Qonversion.Transaction, userId: String?, trigger: RequestTrigger) async {
+    private func processObservedTransaction(
+        _ transaction: Qonversion.Transaction, userId: String?, trigger: RequestTrigger, replaySession: Int? = nil
+    ) async {
+        let session = replaySession ?? reportsGate.currentSession
+        guard session == reportsGate.currentSession, userId == nil || userId == userIdProvider.getUserId() else { return }
         // Checked before every dedup gate below: a revocation arrives as the
         // very transaction the purchase already reported and surfaced, so both
         // gates hold its id and both would swallow it.
@@ -951,13 +977,15 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         // the store re-delivers it.
         guard !isPurchasing(transaction.productId) else { return }
 
-        // Transactions without a store id (degraded SK1 mapping) cannot be
-        // deduplicated and are reported unconditionally.
+        // Transactions without a store id cannot be deduplicated.
         let claim: TransactionReportsGate.Claim?
         if let id: String = transaction.id {
-            // The backend refused this one for good, here or in restore, which
-            // does not own the lifecycle: the report cannot succeed, and an
-            // unfinished transaction is re-delivered forever.
+            claim = reportsGate.tryTakeForObservation(id, in: session) { [weak self] in
+                await self?.processObservedTransaction(transaction, userId: userId, trigger: trigger, replaySession: session)
+            }
+            guard claim != nil else { return }
+            // Read the decision after taking the claim. A replay may have
+            // rejected this transaction immediately before handing it back.
             guard !isRejectedTransaction(id) else {
                 if launchModeProvider.launchMode == .subscriptionManagement {
                     await storeKitFacade.finish(transaction)
@@ -965,8 +993,6 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
 
                 return
             }
-            claim = reportsGate.tryTake(id)
-            guard claim != nil else { return }
         } else {
             claim = nil
         }
@@ -994,14 +1020,22 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         // finish or surface a transaction, so the rest of the outcome is still
         // owed — only the POST must not happen twice.
         let alreadyReported = claim?.wasReported ?? false
+        guard session == reportsGate.currentSession else { return }
+        if let claim, !alreadyReported, let id = transaction.id,
+           let owner = transactionAccess.owner(of: id), owner != reportUserId {
+            // Do not race a queued purchase by reposting it for a new user.
+            reportsGate.release(claim)
+            return
+        }
 
         var reportFailed = false
         do {
             if !alreadyReported {
-                // The resolved owner is dropped on purpose: this funnel runs
-                // without the host asking, and only a host-initiated restore
-                // may follow the purchase to another user.
-                try await purchasesService.send(transaction, userId: reportUserId, options: reportOptions(for: transaction), trigger: trigger)
+                let ownerId = try await purchasesService.send(transaction, userId: reportUserId, options: reportOptions(for: transaction), trigger: trigger)
+                guard session == reportsGate.currentSession else { return }
+                if let id = transaction.id {
+                    recordTransactionOwner(id, ownerId: ownerId ?? reportUserId, reportedBy: reportUserId)
+                }
                 // The id stays taken, so a later path only learns from the gate
                 // that this report was delivered, not that it was skipped.
                 if let claim {
@@ -1013,7 +1047,8 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             // entitlements the report produced, not the ones cached before it.
             entitlementsManager.invalidateFreshBackendCache()
         } catch {
-            if let claim {
+            guard session == reportsGate.currentSession else { return }
+            if let claim, !error.isUnacceptablePurchase {
                 reportsGate.release(claim)
             }
             logger.error("Failed to report an observed transaction: " + error.message)
@@ -1053,6 +1088,14 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         if let transactionId, !claimForHost(transactionId) { return }
 
         let deferredPurchase: Qonversion.DeferredPurchase = await self.deferredPurchase(for: transaction, reportFailed: reportFailed)
+        guard session == reportsGate.currentSession else {
+            if let transactionId, isFinishedBySDK(transactionId) {
+                await rebuildFinishedDeferredPurchase(transaction)
+            } else if let transactionId {
+                unclaim([transactionId])
+            }
+            return
+        }
         // Marked heard only once it reaches a subscriber: an approval nobody
         // received must come back after the next launch.
         deferredPurchasesMulticast.yield(deferredPurchase) { [weak self] in

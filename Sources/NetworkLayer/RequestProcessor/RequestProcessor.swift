@@ -129,10 +129,18 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                 // the queued copy when its own report is delivered.
                 // An older user's report still goes to its original endpoint,
                 // but cannot mark a claim delivered in the active user's gate.
+                let replaySession = self.reportsGate.currentSession
                 let isCurrentUser = self.userIdProvider == nil || stored.purchaseUserId == self.userIdProvider?.getUserId()
                 let transactionId = isCurrentUser ? stored.transactionId : nil
-                let claim = transactionId.flatMap(self.reportsGate.tryTake)
+                let claim = transactionId.flatMap { self.reportsGate.tryTakeForReplay($0, in: replaySession) }
                 if transactionId != nil && claim == nil {
+                    continue
+                }
+                if let claim, claim.wasReported {
+                    // A live send beat our queue snapshot. Preserve its owner
+                    // and wake any sweep that arrived after we took the claim.
+                    await self.reportsGate.completeReplay(claim, userId: nil, result: .accepted(ownerId: nil))
+                    self.requestsStorage.remove(stored)
                     continue
                 }
 
@@ -160,24 +168,24 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                         return
                     }
 
-                    // 5xx/429 mean the backend did not process the request —
-                    // keep it queued. Everything else counts as delivered
-                    // (resending would duplicate) or permanently rejected.
+                    // For a purchase, a bad request body or a missing user
+                    // is not a verdict on the transaction. Preserve it for
+                    // retry and never let the sweep infer success from a 4xx.
                     let statusCode = (urlResponse as? HTTPURLResponse)?.statusCode ?? 0
-                    if Self.isRetriableStatusCode(statusCode) {
+                    let accepted = (200..<300).contains(statusCode) && responseError == nil
+                    let rejected = responseError?.isUnacceptablePurchase == true
+                    if Self.isRetriableStatusCode(statusCode) || (stored.isPurchaseReport && !accepted && !rejected) {
                         self.bumpAttempt(of: stored, ifGenerationIs: generation)
-                        // Not delivered: let the next attempt (or the sweep)
-                        // have the transaction back.
                         if let claim {
                             self.reportsGate.release(claim)
                         }
                     } else {
-                        // Delivered. The replay cannot finish the StoreKit
-                        // transaction nor surface it, so the id goes back to the
-                        // sweep marked as reported — it completes the outcome
-                        // without posting the purchase twice.
                         if let claim {
-                            self.reportsGate.markReported(claim)
+                            let ownerId = try? self.decoder.decode(PurchaseReportResponse.self, from: data).userId
+                            await self.reportsGate.completeReplay(
+                                claim, userId: stored.purchaseUserId,
+                                result: rejected ? .rejected : .accepted(ownerId: ownerId)
+                            )
                         }
                         self.requestsStorage.remove(stored)
                     }

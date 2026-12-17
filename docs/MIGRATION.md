@@ -67,8 +67,10 @@ Keep the existing external ID on upgrade. The SDK percent-encodes it when buildi
 
 Before adopting 7.0, move the host purchase path from `SKPaymentQueue` to StoreKit 2.
 Pass the verified StoreKit 2 result to `handlePurchases(_:)` before finishing it
-in the host. A temporary reporting failure returns `false`. A terminally rejected
-purchase can return `true`, so read entitlements separately when granting access.
+in the host. An unverified result, a pending concurrent report or a temporary
+reporting failure returns `false`. Retry unconfirmed transactions before finishing
+them. A terminally rejected purchase can return `true`, so read entitlements
+separately when granting access.
 Apps that still make and finish SK1 payments
 can keep the 6.x SDK for automatic tracking.
 

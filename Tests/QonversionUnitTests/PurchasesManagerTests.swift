@@ -2038,6 +2038,100 @@ final class PurchasesManagerTests: XCTestCase {
 
     // MARK: - handlePurchases (analytics ingestion)
 
+    func testSwitchDuringHandoffKeepsTheRestOfTheBatchUnderItsOriginalUser() async {
+        service.onSend = { [weak self] in
+            self?.config.userId = "QON_new"
+            self?.manager.userDidChange()
+        }
+        let confirmed = await manager.handle(transactions: [makeTransaction(id: "first"), makeTransaction(id: "second")])
+
+        XCTAssertFalse(confirmed)
+        XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["first"])
+        XCTAssertEqual(service.pendingPurchases.map(\.transaction.id), ["second"])
+        XCTAssertEqual(service.pendingPurchases.map(\.userId), [uid])
+    }
+
+    func testPendingReportIsNotHandedOffOrSweptUnderADifferentUser() async {
+        let payment = makeTransaction(id: "pending")
+        TransactionAccess(localStorage: localStorage).bindIfUnknown("pending", to: uid)
+        config.userId = "QON_new"
+        manager.userDidChange()
+        facade.unfinishedTransactionsResult = [payment]
+
+        let confirmed = await manager.handle(transactions: [payment])
+        await manager.processUnfinishedTransactions()
+
+        XCTAssertFalse(confirmed)
+        XCTAssertTrue(service.sentTransactions.isEmpty)
+        XCTAssertTrue(facade.finishedTransactions.isEmpty)
+    }
+
+    func testRejectedReplayCompletesAPendingSweepWithoutPublishingSuccess() async throws {
+        let reportsGate = TransactionReportsGate()
+        manager = makeManager(launchMode: .subscriptionManagement, reportsGate: reportsGate)
+        let replay = try XCTUnwrap(reportsGate.tryTakeForReplay("refused", in: reportsGate.currentSession))
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "refused")]
+        await manager.processUnfinishedTransactions()
+        XCTAssertTrue(facade.finishedTransactions.isEmpty)
+
+        await reportsGate.completeReplay(replay, userId: uid, result: .rejected)
+
+        XCTAssertEqual(facade.finishedTransactions.map(\.id), ["refused"])
+        XCTAssertTrue(service.sentTransactions.isEmpty)
+        XCTAssertTrue(manager.deferredPurchasesMulticast.clearBacklog().isEmpty)
+        XCTAssertFalse(reportsGate.wasReported("refused"))
+    }
+
+    func testAUserChangeDiscardsTheOldSessionsParkedObservationAndReplayResult() async throws {
+        let reportsGate = TransactionReportsGate()
+        manager = makeManager(launchMode: .subscriptionManagement, reportsGate: reportsGate)
+        let payment = makeTransaction(id: "pending")
+        let replay = try XCTUnwrap(reportsGate.tryTakeForReplay("pending", in: reportsGate.currentSession))
+        facade.unfinishedTransactionsResult = [payment]
+        await manager.processUnfinishedTransactions()
+        config.userId = "QON_new"
+        manager.userDidChange()
+
+        await reportsGate.completeReplay(replay, userId: uid, result: .accepted(ownerId: uid))
+
+        XCTAssertFalse(reportsGate.wasReported("pending"))
+        XCTAssertNil(TransactionAccess(localStorage: localStorage).owner(of: "pending"))
+        XCTAssertTrue(service.sentTransactions.isEmpty)
+        XCTAssertTrue(facade.finishedTransactions.isEmpty)
+    }
+
+    func testConcurrentHandoffDoesNotConfirmAnUnacknowledgedPayment() async {
+        let payment = makeTransaction(id: "handoff")
+        let blocked = PurchasesAsyncGate()
+        service.onSend = { await blocked.wait() }
+        service.error = malformedBodyError()
+        let first = Task { await self.manager.handle(transactions: [payment]) }
+        await waitUntil { self.service.sentTransactions.count == 1 }
+        let second = await manager.handle(transactions: [payment])
+        await blocked.open()
+        let initial = await first.value
+        XCTAssertFalse(initial)
+        XCTAssertFalse(second, "A competing call returned success before an HTTP acknowledgement; pending report then failed.")
+    }
+
+    func testDelayedRefusalDoesNotBanTheNewUsersSweep() async {
+        let payment = makeTransaction(id: "delayed-denial")
+        let blocked = PurchasesAsyncGate()
+        service.onSend = { await blocked.wait() }
+        service.error = unacceptablePurchaseError()
+        let first = Task { await self.manager.handle(transactions: [payment]) }
+        await waitUntil { self.service.sentTransactions.count == 1 }
+        config.userId = "QON_new"
+        manager.userDidChange()
+        await blocked.open()
+        _ = await first.value
+        service.error = nil
+        service.onSend = nil
+        facade.unfinishedTransactionsResult = [payment]
+        await manager.processUnfinishedTransactions()
+        XCTAssertEqual(service.sentTransactions.map { $0.userId }, [uid, "QON_new"])
+    }
+
     func testHandleTransactionsReportsEachThroughGateAndNeverFinishes() async {
         await manager.handle(transactions: [makeTransaction(id: "t1"), makeTransaction(id: "t2", productId: "com.app.lite")])
 

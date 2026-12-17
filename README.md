@@ -361,8 +361,8 @@ Keep your own StoreKit 2 purchase code and feed the results to Qonversion:
 let result = try await storeProduct.purchase()
 if case .success(let verificationResult) = result {
     let reported = await Qonversion.shared.handlePurchases([verificationResult])
-    // false — a report failed or a result was unverified; failed reports
-    // are retried automatically by the offline queue
+    // If reported is false, keep the transaction unfinished and retry.
+    // Check access separately before delivering the purchase.
 }
 
 // and your transaction updates listener
@@ -371,7 +371,9 @@ for await update in StoreKit.Transaction.updates {
 }
 ```
 
-The SDK reports these purchases for analytics and never finishes the transactions — your app owns their lifecycle. Repeated reports of the same transaction are deduplicated, so passing both the purchase result and the updates stream is safe.
+Your app owns the StoreKit lifecycle in Analytics mode. The SDK deduplicates reports from the purchase result and the updates stream. If another report for the same transaction is still in flight, `handlePurchases` returns `false`. An unverified result or an unconfirmed report also returns `false`. The SDK queues transport failures for replay.
+
+A `true` result includes definitive refusals such as invalid receipts. Check entitlements or your own delivery record before granting access.
 
 ### User properties
 

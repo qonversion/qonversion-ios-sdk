@@ -209,10 +209,10 @@ public final class Qonversion: @unchecked Sendable {
     /// track them (Analytics mode). Pass the verification results you receive
     /// from `Product.PurchaseResult` or `Transaction.updates`. The SDK never
     /// finishes these transactions — your app owns their lifecycle.
-    /// - Returns: true when every purchase was reported to Qonversion. A report
-    ///   that failed for a temporary reason makes it false and is retried
-    ///   automatically by the offline queue; a purchase Qonversion refused for
-    ///   good is never reported again and does not make the answer false.
+    /// - Returns: true when every purchase was acknowledged or definitively
+    ///   refused by Qonversion. Returns false if a report is still in flight
+    ///   or could not be confirmed. Retry those transactions before finishing
+    ///   them. The SDK also queues reports that fail on transport.
     @discardableResult
     public func handlePurchases(_ verificationResults: [VerificationResult<StoreKit.Transaction>]) async -> Bool {
         guard let managers: Managers = currentManagers() else {

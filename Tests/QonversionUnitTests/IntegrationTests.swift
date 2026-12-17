@@ -433,13 +433,42 @@ final class IntegrationTests: XCTestCase {
 
     // MARK: - 7b. launch replay vs the unfinished-transaction sweep
 
+    func testRejectedReplayIsFinishedWithoutSurfacingASuccessfulDeferredPurchase() async throws {
+        let sdk = SdkWorld(userDefaults: TestDefaults.makeIsolated(), launchMode: .subscriptionManagement)
+        sdk.stubHappyUser()
+        let storage = sdk.assembly.servicesAssembly.miscAssembly.requestsStorage()
+        storage.append(StoredRequest(
+            url: "https://api2.qonversion.io/v4/users/" + sdk.uid + "/purchases", method: "POST", body: Data(),
+            dedupKey: "createPurchase-" + sdk.uid + "-refused", transactionId: "refused"
+        ))
+        sdk.network.stub("POST", "/v4/users/*/purchases", status: 422,
+                         body: #"{"error":{"code":"purchase_fraud","type":"logical"}}"#)
+        sdk.assembly.replayStoredRequests()
+        for _ in 0..<200 where !storage.fetchRequests().isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(storage.fetchRequests().isEmpty)
+
+        sdk.storeKit.fetchUnfinishedResult = [Qonversion.Transaction(id: "refused", productId: "paid", jws: "verified")]
+        await sdk.purchasesManager.processUnfinishedTransactions()
+
+        XCTAssertEqual(sdk.network.recordedRequests("POST", "/v4/users/*/purchases").count, 1)
+        XCTAssertEqual(sdk.storeKit.finishedTransactions.compactMap(\.id), ["refused"])
+        let manager = try XCTUnwrap(sdk.purchasesManager as? PurchasesManager)
+        XCTAssertTrue(manager.deferredPurchasesMulticast.clearBacklog().isEmpty)
+    }
+
     func testAQueuedReportAndTheSameUnfinishedTransactionArePostedOnce() async throws {
         // What initialize() does: the offline replay and the unfinished sweep
         // start concurrently. Both hold the same purchase — the backend must
         // see exactly one POST for it.
         let subMgmt = SdkWorld(userDefaults: TestDefaults.makeIsolated(), launchMode: .subscriptionManagement)
         subMgmt.stubHappyUser()
-        subMgmt.network.stub("POST", "/v4/users/*/purchases", body: #"{"object": "purchase"}"#)
+        let barrier = AsyncStream<Void>.makeStream()
+        subMgmt.network.stub("POST", "/v4/users/*/purchases", body: #"{"object": "purchase", "user_id": "QON_owner"}"#) { _ in
+            var events = barrier.stream.makeAsyncIterator()
+            _ = await events.next()
+        }
         subMgmt.network.stub("GET", "/v4/users/*/entitlements", body: #"{"object": "list", "data": []}"#)
         let transaction = Qonversion.Transaction(id: "tx-dup", originalId: "tx-dup", productId: "com.app.pro", jws: "signed-jws")
         subMgmt.storeKit.fetchUnfinishedResult = [transaction]
@@ -452,9 +481,24 @@ final class IntegrationTests: XCTestCase {
         ))
 
         subMgmt.assembly.replayStoredRequests()
+        defer { barrier.continuation.finish() }
+        for _ in 0..<200 where subMgmt.network.recordedRequests("POST", "/v4/users/*/purchases").isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        _ = try XCTUnwrap(subMgmt.network.recordedRequests("POST", "/v4/users/*/purchases").first)
         await subMgmt.purchasesManager.processUnfinishedTransactions()
-        try? await Task.sleep(nanoseconds: 500_000_000)
-
+        XCTAssertTrue(subMgmt.storeKit.finishedTransactions.isEmpty)
+        barrier.continuation.finish()
+        let storage = subMgmt.assembly.servicesAssembly.miscAssembly.requestsStorage()
+        for _ in 0..<200 where !storage.fetchRequests().isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(storage.fetchRequests().isEmpty)
+        XCTAssertEqual(subMgmt.storeKit.finishedTransactions.compactMap(\.id), ["tx-dup"])
+        let access = TransactionAccess(localStorage: subMgmt.assembly.servicesAssembly.miscAssembly.localStorage())
+        XCTAssertEqual(access.owner(of: "tx-dup"), "QON_owner")
+        let manager = try XCTUnwrap(subMgmt.purchasesManager as? PurchasesManager)
+        XCTAssertEqual(manager.deferredPurchasesMulticast.clearBacklog().map(\.transaction.id), ["tx-dup"])
         XCTAssertEqual(subMgmt.network.recordedRequests("POST", "/v4/users/*/purchases").count, 1,
                        "the replay and the sweep must not both report the same transaction")
     }
