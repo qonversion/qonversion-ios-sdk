@@ -868,14 +868,16 @@ final class MockUserManager: UserManagerInterface {
     var onSwitchToUser: ((String) -> Void)?
 
     var identityUserId: (() -> String)?
+    private var identityRevision = 0
     var identitySnapshot: UserIdentitySnapshot {
-        UserIdentitySnapshot(userId: identityUserId?() ?? user?.id ?? "", revision: 0)
+        UserIdentitySnapshot(userId: identityUserId?() ?? user?.id ?? "", revision: identityRevision)
     }
 
     func switchToUser(with uid: String, from session: UserIdentitySnapshot) async throws {
         guard identitySnapshot == session else { throw CancellationError() }
         switchedToUserIds.append(uid)
         if let error { throw error }
+        identityRevision = session.followingOwner(uid).revision
         onSwitchToUser?(uid)
     }
 
@@ -1059,8 +1061,9 @@ final class MockEntitlementsManager: EntitlementsManagerInterface {
         return localFallbackResult
     }
 
+    var storeEntitlementsResult: [String: Qonversion.Entitlement] = [:]
     func storeEntitlements(for transactions: [Qonversion.Transaction]) async -> [String: Qonversion.Entitlement] {
-        return [:]
+        return storeEntitlementsResult
     }
 
     func invalidateFreshBackendCache() {

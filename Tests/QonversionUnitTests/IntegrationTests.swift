@@ -542,3 +542,96 @@ final class IntegrationTests: XCTestCase {
         XCTAssertNil(result["never_requested"])
     }
 }
+
+// MARK: - StoreKit access across users and launches
+
+extension IntegrationTests {
+
+    private func loadLifetimeCatalog() async throws {
+        world.network.stub("GET", "/v4/products", body: #"{"object":"list","data":[{"id":"lifetime","apple_product_id":"com.example.lifetime"}]}"#)
+        world.network.stub("GET", "/v4/entitlements", body: #"{"object":"list","data":[{"id":"premium","product_ids":["lifetime"]}]}"#)
+        _ = try await world.productsManager.products()
+        await world.productsManager.loadProductPermissions()
+    }
+
+    private func identifySecondAccount() async throws {
+        world.network.stub("GET", "/v4/identities/*", status: 404, body: #"{"error":{"code":"not_found"}}"#)
+        world.network.stub("POST", "/v4/identities", body: #"{"id":"ext","user_id":"QON_account_b"}"#)
+        world.network.stub("GET", "/v4/users/QON_account_b", body: #"{"id":"QON_account_b","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+        let user = try await world.userManager.identify("ext")
+        XCTAssertEqual(user.id, "QON_account_b")
+    }
+
+    func testRefusedRestoreCannotReinstateALocalGrant() async throws {
+        world.stubHappyUser()
+        try await loadLifetimeCatalog()
+        world.network.stub("POST", "/v4/users/*/purchases", status: 422, body: #"{"error":{"code":"purchase_fraud","type":"logical","message":"Refused"}}"#)
+        world.network.stub("GET", "/v4/users/*/entitlements", status: 503)
+        let tx = Qonversion.Transaction(id: "refused", productId: "com.example.lifetime", purchaseDate: Date(), jws: "verified")
+        world.storeKit.restoreResult = [tx]
+        world.storeKit.currentEntitlementsResult = [tx]
+        let previous = try await world.entitlementsManager.entitlements()
+        XCTAssertEqual(previous["premium"]?.active, true)
+
+        let grants = try await world.purchasesManager.restore()
+        XCTAssertEqual(world.network.recordedRequests("POST", "/v4/users/*/purchases").count, 1)
+        XCTAssertNil(grants["premium"])
+
+        let relaunched = SdkWorld(userDefaults: world.userDefaults)
+        relaunched.network.stub("GET", "/v4/users/*/entitlements", status: 503)
+        relaunched.storeKit.currentEntitlementsResult = [tx]
+        let next = await relaunched.entitlementsManager.localFallbackEntitlements(for: [tx])
+        XCTAssertNil(next["premium"])
+    }
+
+    func testOfflineCheckAfterIdentifyExcludesPurchasesOwnedByPreviousAccountAndUnknownPurchases() async throws {
+        world.stubHappyUser()
+        let tx = Qonversion.Transaction(id: "owned-by-A", productId: "com.example.lifetime", purchaseDate: Date(), jws: "verified")
+        world.storeKit.restoreResult = [tx]
+        world.network.stub("POST", "/v4/users/*/purchases", body: #"{"user_id":"\#(world.uid)"}"#)
+        world.network.stub("GET", "/v4/users/*/entitlements", body: #"{"object":"list","data":[{"id":"premium","is_active":true}]}"#)
+        let first = try await world.purchasesManager.restore()
+        XCTAssertEqual(first["premium"]?.active, true)
+        try await identifySecondAccount()
+        try await loadLifetimeCatalog()
+        world.network.stub("GET", "/v4/users/*/entitlements", status: 503)
+        world.storeKit.currentEntitlementsResult = [tx]
+        let second = try await world.entitlementsManager.resolvedEntitlements()
+        XCTAssertEqual(second.source, .localCalculation)
+        XCTAssertNil(second.entitlements["premium"])
+
+        let unknown = Qonversion.Transaction(id: "unknown", productId: tx.productId, purchaseDate: Date(), jws: "verified")
+        let unassigned = await world.entitlementsManager.localFallbackEntitlements(for: [unknown])
+        XCTAssertNil(unassigned["premium"])
+    }
+
+    func testForeignRestoreFallbackDoesNotGrantUnownedSecondProduct() async throws {
+        world.stubHappyUser()
+        let catalog = #"{"object":"list","data":[{"id":"one","apple_product_id":"store.one"},{"id":"two","apple_product_id":"store.two"}]}"#
+        world.network.stub("GET", "/v4/products", body: catalog)
+        world.network.stub("GET", "/v4/entitlements", body: #"{"object":"list","data":[{"id":"one","product_ids":["one"]},{"id":"two","product_ids":["two"]}]}"#)
+        let first = Qonversion.Transaction(id: "t1", productId: "store.one", purchaseDate: Date(timeIntervalSince1970: 2), jws: "one")
+        let second = Qonversion.Transaction(id: "t2", productId: "store.two", purchaseDate: Date(timeIntervalSince1970: 1), jws: "two")
+        world.storeKit.restoreResult = [first, second]
+        world.storeKit.currentEntitlementsResult = [first, second]
+        _ = try await world.productsManager.products()
+        await world.productsManager.loadProductPermissions()
+        let network = world.network
+        let post = "/v4/users/*/purchases"
+        let outgoing = world.uid
+        network.stub("POST", post, body: #"{"user_id":"QON_owner"}"#) { _ in
+            network.stub("POST", post, body: #"{"user_id":"\#(outgoing)"}"#)
+        }
+        network.stub("GET", "/v4/users/QON_owner", body: #"{"id":"QON_owner","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+        let products = world.productsManager
+        network.stub("GET", "/v4/users/QON_owner/entitlements", status: 503) { _ in
+            _ = try? await products.products()
+        }
+        let restored = try await world.purchasesManager.restore()
+        XCTAssertEqual(world.uid, "QON_owner")
+        XCTAssertEqual(world.network.recordedRequests("POST", post).count, 2)
+        XCTAssertEqual(Set(restored.keys), ["one"])
+        let checked = try await world.entitlementsManager.resolvedEntitlements()
+        XCTAssertEqual(Set(checked.entitlements.keys), ["one"])
+    }
+}

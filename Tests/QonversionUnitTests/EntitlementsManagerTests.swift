@@ -109,6 +109,50 @@ final class EntitlementsManagerTests: XCTestCase {
         ]
     }
 
+    func testRejectionAlsoContradictsAnOlderAppStoreCacheWithoutTransactionIds() async throws {
+        setupLocalCalculationContext()
+        service.entitlementsResult = [serverEntitlement(id: "premium"), webEntitlement(id: "web")]
+        _ = try await manager.entitlements()
+        TransactionAccess(localStorage: storage).reject("t1")
+
+        let result = await manager.localFallbackEntitlements(for: facade.currentEntitlementsResult)
+        XCTAssertEqual(Set(result.keys), ["web"])
+    }
+
+    func testRejectionDropsTheLocalGrantWithoutStoreDataAndPreservesIndependentAccess() async throws {
+        setupLocalCalculationContext()
+        service.entitlementsResult = [webEntitlement(id: "web")]
+        _ = try await manager.entitlements()
+        let cached = await manager.localFallbackEntitlements(for: facade.currentEntitlementsResult)
+        XCTAssertEqual(Set(cached.keys), ["premium", "web"])
+
+        TransactionAccess(localStorage: storage).reject("t1")
+        let fresh = try await makeManager().entitlements()
+        XCTAssertEqual(Set(fresh.keys), ["web"])
+        let offline = await makeManager().localFallbackEntitlements(for: [])
+        XCTAssertEqual(Set(offline.keys), ["web"])
+    }
+
+    func testQueuedRestoreDoesNotGrantUnknownPurchaseAfterSwitchButAnAcknowledgementDoes() async {
+        setupLocalCalculationContext()
+        manager.userDidChange()
+        let access = TransactionAccess(localStorage: storage)
+        access.bindIfUnknown("t1", to: uid)
+        let queued = await manager.localFallbackEntitlements(for: facade.currentEntitlementsResult)
+        XCTAssertNil(queued["premium"])
+        access.confirm("t1", ownerId: uid)
+        let accepted = await manager.localFallbackEntitlements(for: facade.currentEntitlementsResult)
+        XCTAssertEqual(accepted["premium"]?.active, true)
+    }
+
+    func testBuyingOfflineAfterSwitchStillGrantsTheCurrentUsersPurchase() async {
+        setupLocalCalculationContext()
+        manager.userDidChange()
+        TransactionAccess(localStorage: storage).bindIfUnknown("t1", to: uid, directPurchase: true)
+        let result = await manager.localFallbackEntitlements(for: facade.currentEntitlementsResult)
+        XCTAssertEqual(result["premium"]?.active, true)
+    }
+
     // MARK: - Network success
 
     func testSuccessReturnsEntitlementsKeyedByIdAndCaches() async throws {

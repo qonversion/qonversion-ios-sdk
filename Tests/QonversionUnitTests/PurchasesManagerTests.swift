@@ -2241,6 +2241,21 @@ final class PurchasesManagerTests: XCTestCase {
                        "a resolved owner must survive a later report failure")
     }
 
+    func testOwnerFallbackRechecksExpirationBeforeServingTheResult() async throws {
+        facade.restoreResult = [makeTransaction(id: "owned")]
+        service.reportedOwnerUserId = "QON_owner"
+        userManager.onSwitchToUser = { [weak config] owner in config?.userId = owner }
+        entitlementsManager.entitlementsSource = .localCalculation
+        entitlementsManager.entitlementsResult = ["unrelated": entitlement(id: "unrelated")]
+        entitlementsManager.storeEntitlementsResult = [
+            "expired": Qonversion.Entitlement(id: "expired", active: true, source: .appStore, expirationDate: .distantPast),
+            "lifetime": entitlement(id: "lifetime")
+        ]
+
+        let restored = try await manager.restore()
+        XCTAssertEqual(Set(restored.keys), ["lifetime"])
+    }
+
     func testRestoreAfterAPartialReportFailureOnlyReturnsTheNewOwnersStoreGrants() async throws {
         try await assertOfflineRestoreOwnership(failSecondReport: true)
     }
@@ -2461,9 +2476,22 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["t1", "t1"], "a failed sync must not latch the once-per-install flag")
     }
 
+    func testHistoricalSyncRetriesAfterARefusedRequestBody() async {
+        facade.historicalDataResult = [makeTransaction(id: "t1")]
+        service.error = malformedBodyError()
+        let first = await manager.syncHistoricalData()
+        XCTAssertFalse(first)
+        XCTAssertFalse(localStorage.bool(forKey: "qonversion.keys.historicalDataSynced"))
+
+        service.error = nil
+        let next = await manager.syncHistoricalData()
+        XCTAssertTrue(next)
+        XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["t1", "t1"])
+    }
+
     func testASyncCompletesWhenTheOnlyFailedReportWasRefusedForGood() async {
         facade.historicalDataResult = [makeTransaction(id: "t1")]
-        service.error = rejectedError()
+        service.error = unacceptablePurchaseError()
 
         let synced = await manager.syncHistoricalData()
 

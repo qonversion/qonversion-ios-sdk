@@ -10,6 +10,11 @@ import Foundation
 struct UserIdentitySnapshot: Equatable, Sendable {
     let userId: String
     let revision: Int
+
+    func followingOwner(_ owner: String?) -> Self {
+        guard let owner, !owner.isEmpty, owner != userId else { return self }
+        return Self(userId: owner, revision: revision + 1)
+    }
 }
 
 /// Owns the user lifecycle: single-flight creation, identity linking, logout.

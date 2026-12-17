@@ -453,6 +453,10 @@ private extension UserManager {
         try ensureSameSession(generation: generation, uid: outgoingUid)
         if let ownerSession, ownerSession != identitySnapshot { throw CancellationError() }
 
+        // An owner switch invalidates pending work just like identify. A
+        // later return to the same UID must not revive the initial session.
+        if ownerSession != nil { identityRevision += 1 }
+        let committedRevision = identityRevision
         internalConfig.userId = uid
         localStorage.set(string: uid, forKey: UserServiceStorageKeys.userIdKey.rawValue)
         if let identityExternalId {
@@ -469,7 +473,7 @@ private extension UserManager {
 
         let user: Qonversion.User = try await userService.user()
         try ensureSameSession(generation: generation, uid: uid)
-        if let ownerSession, ownerSession.revision != identityRevision { throw CancellationError() }
+        if ownerSession != nil, committedRevision != identityRevision { throw CancellationError() }
 
         cachedUser = user
         persist(user)

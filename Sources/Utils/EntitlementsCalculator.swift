@@ -93,7 +93,8 @@ enum EntitlementsCalculator {
         products: [Qonversion.Product],
         mapping: [String: [String]],
         gracePeriodExpirations: [String: Date] = [:],
-        now: Date = Date()
+        now: Date = Date(),
+        onGrant: (_ permissionId: String, _ transactionId: String?) -> Void = { _, _ in }
     ) -> [String: Qonversion.Entitlement] {
         var productsByStoreId: [String: Qonversion.Product] = [:]
         for product in products where !product.storeId.isEmpty {
@@ -129,6 +130,7 @@ enum EntitlementsCalculator {
                 if let existing = result[permissionId], !outlasts(entitlement, existing) { continue }
 
                 result[permissionId] = entitlement
+                onGrant(permissionId, transaction.id)
             }
         }
 
@@ -180,18 +182,15 @@ enum EntitlementsCalculator {
     /// expires later.
     static func merge(
         _ calculated: [String: Qonversion.Entitlement],
-        into existing: [String: Qonversion.Entitlement]
+        into existing: [String: Qonversion.Entitlement],
+        onReplacement: (_ permissionId: String) -> Void = { _ in }
     ) -> [String: Qonversion.Entitlement] {
         var result: [String: Qonversion.Entitlement] = existing
 
         for entitlement in calculated.values {
-            guard let current = result[entitlement.id] else {
-                result[entitlement.id] = entitlement
-                continue
-            }
-            if !current.active || outlasts(entitlement, current) {
-                result[entitlement.id] = entitlement
-            }
+            if let current = result[entitlement.id], current.active, !outlasts(entitlement, current) { continue }
+            result[entitlement.id] = entitlement
+            onReplacement(entitlement.id)
         }
 
         return result

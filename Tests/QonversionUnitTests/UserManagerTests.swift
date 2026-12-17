@@ -501,6 +501,24 @@ final class UserManagerTests: XCTestCase {
         XCTAssertEqual(storage.string(forKey: identityStorageKey), "external_1")
     }
 
+    func testReturningToTheOriginalOwnerDoesNotReviveAnOldRestoreSession() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        let original = await manager.identitySnapshot
+        service.userResult = try makeUser(id: ownerUid)
+        try await manager.switchToUser(with: ownerUid, from: original)
+        service.userResult = try makeUser(id: anonUid)
+        try await manager.switchToUser(with: anonUid, from: manager.identitySnapshot)
+
+        do {
+            try await manager.switchToUser(with: ownerUid, from: original)
+            XCTFail("Returning to the initial UID must not make an old report current")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .cancelled)
+        }
+        XCTAssertEqual(config.userId, anonUid)
+    }
+
     func testRestoreOwnerCannotReplaceAnIdentityLinkedWhileItsReportWasInFlight() async throws {
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
