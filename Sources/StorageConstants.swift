@@ -32,6 +32,7 @@ enum SDKStorageKeys {
         "qonversion.keys.purchaseAssociations",
         "qonversion.keys.surfacedTransactions",
         "qonversion.keys.rejectedTransactions",
+        TransactionAccess.storageKey,
         "qonversion.keys.historicalDataSynced",
         "qonversion.keys.crashReports",
         InternalConstants.storagePrefix.rawValue + "device"

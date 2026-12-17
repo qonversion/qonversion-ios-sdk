@@ -392,3 +392,61 @@ private extension EntitlementsManager {
         return true
     }
 }
+
+/// StoreKit lists purchases for an Apple account, which may be shared by
+/// several SDK users. Keep the last attribution across UID changes and launches.
+/// Project changes erase the journal together with the other SDK storage keys.
+struct TransactionAccess {
+    static let storageKey = "qonversion.keys.transactionAccess"
+    private static let lock = NSLock()
+    let localStorage: LocalStorageInterface
+
+    struct State: Codable {
+        var owners: [String: String] = [:]
+        var denials: Set<String> = []
+        var userChanged = false
+    }
+
+    private func read() -> State {
+        (try? localStorage.object(forKey: Self.storageKey, dataType: State.self)) ?? State()
+    }
+
+    func snapshot() -> State {
+        Self.lock.withLock { read() }
+    }
+
+    func owner(of transactionId: String) -> String? {
+        snapshot().owners[transactionId]
+    }
+
+    private func update(_ change: (inout State) -> Void) {
+        Self.lock.withLock {
+            var state = read()
+            change(&state)
+            try? localStorage.set(state, forKey: Self.storageKey)
+        }
+    }
+
+    func bindIfUnknown(_ transactionId: String, to userId: String) {
+        update { state in
+            if state.owners[transactionId] == nil {
+                state.owners[transactionId] = userId
+            }
+        }
+    }
+
+    func confirm(_ transactionId: String, ownerId: String) {
+        update { state in
+            state.owners[transactionId] = ownerId
+            state.denials.remove(transactionId)
+        }
+    }
+
+    func reject(_ transactionId: String) {
+        update { $0.denials.insert(transactionId) }
+    }
+
+    func userDidChange() {
+        update { $0.userChanged = true }
+    }
+}

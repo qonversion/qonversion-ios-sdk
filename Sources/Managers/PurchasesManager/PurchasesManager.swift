@@ -207,10 +207,28 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         return storedRejectedTransactions().contains(transactionId)
     }
 
-    private func recordRejectedTransaction(_ transactionId: String) {
+    private var transactionAccess: TransactionAccess {
+        TransactionAccess(localStorage: localStorage)
+    }
+
+    private func recordTransactionOwner(_ transactionId: String, ownerId: String, reportedBy userId: String) {
+        rejectedLock.lock()
+        defer { rejectedLock.unlock() }
+        guard userId == userIdProvider.getUserId() else { return }
+
+        transactionAccess.confirm(transactionId, ownerId: ownerId.isEmpty ? userId : ownerId)
+        let rejected = storedRejectedTransactions()
+        if rejected.contains(transactionId) {
+            try? localStorage.set(rejected.filter { $0 != transactionId }, forKey: Constants.rejectedTransactionsKey.rawValue)
+        }
+    }
+
+    private func recordRejectedTransaction(_ transactionId: String, userId: String) {
         rejectedLock.lock()
         defer { rejectedLock.unlock() }
 
+        guard userId == userIdProvider.getUserId() else { return }
+        transactionAccess.reject(transactionId)
         var rejected: [String] = storedRejectedTransactions()
         guard !rejected.contains(transactionId) else { return }
 
@@ -386,7 +404,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             // built is not that: it clears with the next client version, so
             // the purchase must survive it.
             if error.isUnacceptablePurchase, let id: String = transaction.id {
-                recordRejectedTransaction(id)
+                recordRejectedTransaction(id, userId: userId)
                 if launchModeProvider.launchMode == .subscriptionManagement {
                     await storeKitFacade.finish(transaction)
                 }
@@ -528,7 +546,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                         // finishes what this set holds, and a refusal of the
                         // body the SDK built clears with the next version.
                         if error.isUnacceptablePurchase, let id: String = transaction.id {
-                            recordRejectedTransaction(id)
+                            recordRejectedTransaction(id, userId: userId)
                         }
                         continue
                     }
@@ -715,7 +733,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                 // every launch, while a body the SDK built wrong is not — that
                 // one stays reportable, so the host may retry it.
                 if error.isUnacceptablePurchase, let id: String = transaction.id {
-                    recordRejectedTransaction(id)
+                    recordRejectedTransaction(id, userId: userId)
                 } else {
                     allReported = false
                 }
@@ -963,7 +981,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                 // refusal of the body the SDK built is not that: it clears
                 // with the next client version, so the purchase must survive.
                 if error.isUnacceptablePurchase, let id: String = transaction.id {
-                    recordRejectedTransaction(id)
+                    recordRejectedTransaction(id, userId: reportUserId)
                     if launchModeProvider.launchMode == .subscriptionManagement {
                         await storeKitFacade.finish(transaction)
                     }
