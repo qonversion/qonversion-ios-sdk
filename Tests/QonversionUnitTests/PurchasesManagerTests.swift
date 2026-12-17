@@ -2043,6 +2043,29 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(received.map(\.transaction.id), ["unheard-1"], "a purchase nobody heard must not be lost")
     }
 
+    func testCancellationDuringAccountRefreshDoesNotAcknowledgeThePurchase() async throws {
+        let subscription = manager.deferredPurchases()
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "unread")]
+        await manager.processUnfinishedTransactions()
+
+        config.userId = "new"
+        manager.userDidChange()
+        let resolving = TestGate()
+        entitlementsManager.onResolve = { await resolving.wait() }
+        let read = Task {
+            var iterator = subscription.makeAsyncIterator()
+            return await iterator.next()
+        }
+        try await requireCheckpoint(resolving.entered)
+        read.cancel()
+        await resolving.open()
+        let result = await read.value
+        XCTAssertNil(result)
+        XCTAssertEqual(manager.deferredPurchasesMulticast.subscriberCount, 0)
+        let surfaced = try localStorage.object(forKey: "qonversion.keys.surfacedTransactions", dataType: [String].self)
+        XCTAssertFalse(surfaced?.contains("unread") == true)
+    }
+
     func testSubscriptionCanCancelWhileInitializationIsPending() async throws {
         let initialization = TestGate()
         let stream: AsyncStream<Int> = awaitingStream {

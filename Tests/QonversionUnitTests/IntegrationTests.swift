@@ -586,6 +586,69 @@ final class IntegrationTests: XCTestCase {
                        "the replay and the sweep must not both report the same transaction")
     }
 
+    func testRelaunchRedeliversOnlyUnreadDeferredPurchases() async throws {
+        let defaults = world.userDefaults
+
+        func launch() -> SdkWorld {
+            let sdk = SdkWorld(userDefaults: defaults, launchMode: .analytics)
+            sdk.stubHappyUser()
+            sdk.network.stub("POST", "/v4/users/*/purchases")
+            sdk.network.stub("GET", "/v4/users/*/entitlements", body: #"{"object":"list","data":[]}"#)
+            return sdk
+        }
+
+        func sweep(_ sdk: SdkWorld, _ ids: [String]) async {
+            sdk.storeKit.fetchUnfinishedResult = ids.map {
+                Qonversion.Transaction(id: $0, productId: "paid", jws: "verified")
+            }
+            await sdk.purchasesManager.processUnfinishedTransactions()
+            XCTAssertTrue(sdk.storeKit.finishedTransactions.isEmpty)
+        }
+
+        func read(_ stream: AsyncStream<Qonversion.DeferredPurchase>, through marker: String? = nil) async throws -> [String] {
+            let done = XCTestExpectation(description: "read through \(marker ?? "the first purchase")")
+            let reader = Task {
+                var ids: [String] = []
+                for await purchase in stream {
+                    if let id = purchase.transaction.id { ids.append(id) }
+                    if marker == nil || purchase.transaction.id == marker { break }
+                }
+                done.fulfill()
+                return ids
+            }
+            defer { reader.cancel() }
+            try await requireCheckpoint(done)
+            return await reader.value
+        }
+
+        // The first stream takes the backlog and a live value but never iterates.
+        do {
+            let first = launch()
+            await sweep(first, ["waiting"])
+            let parked = first.purchasesManager.deferredPurchases()
+            await sweep(first, ["waiting", "live"])
+            withExtendedLifetime(parked) {}
+        }
+
+        // A fresh marker makes a missing or unexpected replay observable without
+        // waiting for an empty stream. Read just one event before exiting again.
+        do {
+            let second = launch()
+            let parked = second.purchasesManager.deferredPurchases()
+            let active = second.purchasesManager.deferredPurchases()
+            await sweep(second, ["waiting", "live", "marker"])
+            let ids = try await read(active)
+            XCTAssertEqual(ids, ["waiting"])
+            withExtendedLifetime(parked) {}
+        }
+
+        let third = launch()
+        let stream = third.purchasesManager.deferredPurchases()
+        await sweep(third, ["waiting", "live", "marker", "end"])
+        let ids = try await read(stream, through: "end")
+        XCTAssertEqual(ids, ["live", "marker", "end"])
+    }
+
     // MARK: - 9. restore owner switch cascades through the graph (A6 cluster #7)
 
     func testExistingStreamsRefreshBufferedApprovalsAndSkipOldAccessAfterIdentify() async throws {

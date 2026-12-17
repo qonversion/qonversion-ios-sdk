@@ -269,19 +269,15 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     private let entitlementsMulticast = AsyncMulticast<SessionValue<[String: Qonversion.Entitlement]>>(backlog: .replayed)
 
     func deferredPurchases() -> AsyncStream<Qonversion.DeferredPurchase> {
-        // An event enqueued here is marked as heard and will not be replayed.
-        // Keep it until the subscriber reads it, including a full launch sweep.
-        let source = deferredPurchasesMulticast.stream(bufferingPolicy: .unbounded)
-        // Subscribe immediately, but check identity on each pull. Forwarding
-        // eagerly into another buffer would reintroduce the stale snapshot.
-        return AsyncStream(unfolding: { [weak self] in
-            var iterator = source.makeAsyncIterator()
-            guard let event = await iterator.next(), let self else { return nil }
+        // Reserve the entire launch sweep immediately. Only acknowledge each
+        // purchase when the reader can receive it with current access.
+        deferredPurchasesMulticast.stream(bufferingPolicy: .unbounded) { [weak self] event in
+            guard let self else { return nil }
             if event.session == self.reportsGate.currentSession { return event.value }
             // The subscription already owns the event. Refresh only its
             // access state, without broadcasting the purchase a second time.
             return await self.currentDeferredPurchase(event.value.transaction)?.value
-        })
+        }
     }
 
     /// The entitlements-only projection of the deferred purchases, plus the

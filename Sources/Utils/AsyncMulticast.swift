@@ -49,12 +49,30 @@ final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
     /// session.
     static var defaultBacklogLifetime: TimeInterval { 300 }
 
-    private struct BacklogEntry {
+    // Every copy of a broadcast or replay shares one acknowledgement.
+    // @unchecked: the lock protects the hook until the first reader takes it.
+    private final class Delivery: @unchecked Sendable {
+        private let lock = NSLock()
+        private var hook: (@Sendable () -> Void)?
+
+        init(_ hook: @escaping @Sendable () -> Void) {
+            self.hook = hook
+        }
+
+        func acknowledge() {
+            let action = lock.withLock {
+                defer { hook = nil }
+                return hook
+            }
+            // Caller code may take locks or touch storage of its own.
+            action?()
+        }
+    }
+
+    private struct Entry: Sendable {
         let element: Element
         let addedAt: Date
-        // Cleared once it has run: a replayed value must not report a second
-        // delivery.
-        var onDelivery: (@Sendable () -> Void)?
+        let delivery: Delivery?
     }
 
     let backlog: MulticastBacklog
@@ -62,8 +80,8 @@ final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
     private let backlogLimit: Int?
     private let now: @Sendable () -> Date
     private let lock = NSLock()
-    private var continuations: [UUID: AsyncStream<Element>.Continuation] = [:]
-    private var backlogEntries: [BacklogEntry] = []
+    private var continuations: [UUID: AsyncStream<Entry>.Continuation] = [:]
+    private var backlogEntries: [Entry] = []
 
     init(
         backlog: MulticastBacklog = .dropped,
@@ -89,49 +107,52 @@ final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
     }
 
     func stream(bufferingPolicy: AsyncStream<Element>.Continuation.BufferingPolicy = .bufferingNewest(AsyncMulticast<Element>.subscriberBufferSize)) -> AsyncStream<Element> {
-        return AsyncStream(bufferingPolicy: bufferingPolicy) { [weak self] continuation in
-            guard let self else {
-                continuation.finish()
-                return
-            }
-            let id = UUID()
-            self.register(id: id, continuation: continuation)
-
-            continuation.onTermination = { [weak self] _ in
-                self?.unregister(id: id)
-            }
-        }
+        stream(bufferingPolicy: bufferingPolicy) { $0 }
     }
 
-    /// Broadcasts to every subscriber listening right now; with none, the
-    /// backlog policy decides what happens to the value. `onDelivery` runs
-    /// once, when the value first reaches a subscriber — never for a value
-    /// that expires or is evicted before that.
+    /// Subscribe immediately, but acknowledge only what next() returns. A
+    /// projection can suspend (e.g. to refresh access after an account switch)
+    /// or end the stream without delivering the buffered value.
+    func stream<Output: Sendable>(
+        bufferingPolicy: AsyncStream<Element>.Continuation.BufferingPolicy,
+        transform: @escaping @Sendable (Element) async -> Output?
+    ) -> AsyncStream<Output> {
+        let policy: AsyncStream<Entry>.Continuation.BufferingPolicy
+        switch bufferingPolicy {
+        case .unbounded: policy = .unbounded
+        case .bufferingNewest(let limit): policy = .bufferingNewest(limit)
+        case .bufferingOldest(let limit): policy = .bufferingOldest(limit)
+        @unknown default: policy = .unbounded
+        }
+        let (source, continuation) = AsyncStream<Entry>.makeStream(bufferingPolicy: policy)
+        let id = UUID()
+        continuation.onTermination = { [weak self] _ in self?.unregister(id: id) }
+        register(id: id, continuation: continuation)
+
+        return AsyncStream(unfolding: {
+            var iterator = source.makeAsyncIterator()
+            guard let entry = await iterator.next(), !Task.isCancelled,
+                  let output = await transform(entry.element), !Task.isCancelled else { return nil }
+            entry.delivery?.acknowledge()
+            return output
+        }, onCancel: { continuation.finish() })
+    }
+
+    /// Broadcasts to every current subscriber. The first successful read runs
+    /// onDelivery once, even if several subscribers read the same value.
     func yield(_ element: Element, onDelivery: (@Sendable () -> Void)? = nil) {
         lock.lock()
+        defer { lock.unlock() }
         pruneBacklogLocked()
-        let active: [AsyncStream<Element>.Continuation] = Array(continuations.values)
-        let isDelivered: Bool = !active.isEmpty
-        let addedAt: Date = now()
-
-        switch backlog {
-        case .dropped:
-            break
-        case .replayed:
-            let hook: (@Sendable () -> Void)? = isDelivered ? nil : onDelivery
-            let entry = BacklogEntry(element: element, addedAt: addedAt, onDelivery: hook)
+        let entry = Entry(element: element, addedAt: now(), delivery: onDelivery.map(Delivery.init))
+        if backlog == .replayed || (backlog == .deliveredOnce && continuations.isEmpty) {
             appendBacklogLocked(entry)
-        case .deliveredOnce:
-            if !isDelivered {
-                let entry = BacklogEntry(element: element, addedAt: addedAt, onDelivery: onDelivery)
-                appendBacklogLocked(entry)
-            }
         }
-        lock.unlock()
 
-        active.forEach { $0.yield(element) }
-        if isDelivered {
-            onDelivery?()
+        // Serialize the nonblocking enqueues so concurrent producers agree on
+        // the order across subscribers. No delivery hook runs on this path.
+        for continuation in continuations.values {
+            continuation.yield(entry)
         }
     }
 
@@ -157,38 +178,18 @@ final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
     /// it outside would let a value yielded concurrently reach this subscriber
     /// BEFORE the backlog it is supposed to follow — the host would see the
     /// launch purchase after the live one.
-    private func register(id: UUID, continuation: AsyncStream<Element>.Continuation) {
+    private func register(id: UUID, continuation: AsyncStream<Entry>.Continuation) {
         lock.lock()
+        defer { lock.unlock() }
         continuations[id] = continuation
         pruneBacklogLocked()
 
-        var hooks: [@Sendable () -> Void] = []
-        switch backlog {
-        case .dropped:
-            break
-        case .replayed:
-            for index in backlogEntries.indices {
-                continuation.yield(backlogEntries[index].element)
-                if let hook = backlogEntries[index].onDelivery {
-                    hooks.append(hook)
-                    backlogEntries[index].onDelivery = nil
-                }
-            }
-        case .deliveredOnce:
-            let handedOver: [BacklogEntry] = backlogEntries
-            backlogEntries.removeAll()
-            handedOver.forEach { entry in
-                continuation.yield(entry.element)
-                if let hook = entry.onDelivery {
-                    hooks.append(hook)
-                }
-            }
+        for entry in backlogEntries {
+            continuation.yield(entry)
         }
-        lock.unlock()
-
-        // Outside the lock: a delivery hook is caller code and may take locks
-        // or touch storage of its own.
-        hooks.forEach { $0() }
+        if backlog == .deliveredOnce {
+            backlogEntries.removeAll()
+        }
     }
 
     private func unregister(id: UUID) {
@@ -197,7 +198,7 @@ final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func appendBacklogLocked(_ entry: BacklogEntry) {
+    private func appendBacklogLocked(_ entry: Entry) {
         backlogEntries.append(entry)
         if let backlogLimit, backlogEntries.count > backlogLimit {
             backlogEntries.removeFirst(backlogEntries.count - backlogLimit)
