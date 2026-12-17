@@ -709,6 +709,15 @@ private extension StoreKitSessionTests {
             return .broken("the Qonversion.storekit resource is missing from the test bundle.")
         }
 
+        #if SWIFT_PACKAGE && os(macOS)
+        // The standalone xctest process has no application identity for the
+        // StoreKit service. Some Xcode versions abort inside NSXPCConnection
+        // instead of throwing an error when it attempts to create a session.
+        if Bundle.main.bundleURL.pathExtension != "app" {
+            return .unavailable("the macOS test process has no application host.")
+        }
+        #endif
+
         let session: SKTestSession
         do {
             session = try SKTestSession(contentsOf: url)
