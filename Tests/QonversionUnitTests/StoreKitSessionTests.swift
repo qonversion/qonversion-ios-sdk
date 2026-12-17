@@ -260,6 +260,19 @@ final class StoreKitSessionTests: XCTestCase {
 
     func testPurchaseReportsTheSignedJwsAndFinishesTheTransaction() async throws {
         try requireStoreKit()
+        // Start the StoreKit updates listener just as Qonversion.initialize does.
+        world.purchasesManager.startObservingTransactions()
+        let facade: StoreKitFacade = world.storeKitFacade
+        world.network.stub("POST", "/v4/users/*/purchases", body: #"{"object":"purchase"}"#) { request in
+            guard let id = Self.reportedTransactionId(in: request) else {
+                return XCTFail("The purchase report must contain its store transaction ID.")
+            }
+            // Until this callback returns the backend has not acknowledged the report.
+            await self.waitUntilAsync("the reported transaction is unfinished before the backend acknowledges it") {
+                let pending = await facade.unfinishedTransactions()
+                return pending.contains { $0.id == id }
+            }
+        }
 
         let monthly: Qonversion.Product = try await loadProduct(QonversionIds.monthly)
 
@@ -283,13 +296,12 @@ final class StoreKitSessionTests: XCTestCase {
         XCTAssertEqual(storeData["transaction_id"] as? String, transactionId)
         XCTAssertEqual(storeData["product_id"] as? String, StoreIds.monthly)
 
-        // In subscription-management mode purchase() finishes strictly after
-        // the backend answered 200, so by the time it returns the transaction
-        // is already gone from the unfinished set — no polling, an absence that
-        // appears late would be indistinguishable from an absence that was
-        // never there.
-        let unfinished: [Qonversion.Transaction] = await world.storeKitFacade.unfinishedTransactions()
-        XCTAssertFalse(unfinished.contains { $0.id == transactionId }, "a reported purchase must be finished with the store")
+        // StoreKit can publish the updated unfinished set after finish() returns.
+        await waitUntilAsync("the acknowledged transaction disappears from StoreKit's unfinished set") {
+            let pending = await facade.unfinishedTransactions()
+            return !pending.contains { $0.id == transactionId }
+        }
+        facade.stopObservingTransactionUpdates()
 
         // Negative control on the launch mode: Analytics hands the transaction
         // lifecycle to the host app, so a REPORTED purchase must still be left
@@ -469,9 +481,12 @@ final class StoreKitSessionTests: XCTestCase {
         // backend unreachable the SDK must still report the purchase locally.
         let transportError: URLError = URLError(.notConnectedToInternet)
         world.network.stub("GET", "/v4/users/*/entitlements", transportError: transportError)
-        let entitlements: [String: Qonversion.Entitlement] = try await world.entitlementsManager.entitlements()
-
-        let premium: Qonversion.Entitlement = try XCTUnwrap(entitlements[QonversionIds.premium], "the real store entitlement must survive the backend outage")
+        // The purchase cached a successful empty response. Exercise the first
+        // check after its five-minute freshness window, without sleeping.
+        world.entitlementsManager.invalidateFreshBackendCache()
+        let resolution = try await world.entitlementsManager.resolvedEntitlements()
+        XCTAssertEqual(resolution.source, .localCalculation)
+        let premium: Qonversion.Entitlement = try XCTUnwrap(resolution.entitlements[QonversionIds.premium], "the real store entitlement must survive the backend outage")
         XCTAssertTrue(premium.active)
         XCTAssertEqual(premium.productId, QonversionIds.monthly)
     }
@@ -647,11 +662,13 @@ private extension StoreKitSessionTests {
     /// The purchase report of the given store transaction id, if the stub
     /// recorded one.
     static func report(for transactionId: String, in requests: [URLRequest]) -> URLRequest? {
-        return requests.first { request in
-            let body: [String: Any]? = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-            let storeData: [String: Any]? = body?["store_data"] as? [String: Any]
-            return storeData?["transaction_id"] as? String == transactionId
-        }
+        return requests.first { reportedTransactionId(in: $0) == transactionId }
+    }
+
+    static func reportedTransactionId(in request: URLRequest) -> String? {
+        let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let storeData = body?["store_data"] as? [String: Any]
+        return storeData?["transaction_id"] as? String
     }
 
     /// The decoded payload segment of a signed transaction — the identity of

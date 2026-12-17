@@ -28,6 +28,7 @@ final class StubNetworkProvider: NetworkProviderInterface, @unchecked Sendable {
         var status: Int
         var body: String
         var transportError: Error?
+        let beforeResponse: ((URLRequest) async -> Void)?
     }
 
     /// Segment-exact path matching: "*" matches one segment, counts must be
@@ -43,12 +44,12 @@ final class StubNetworkProvider: NetworkProviderInterface, @unchecked Sendable {
     private var rules: [Rule] = []
     private(set) var requests: [URLRequest] = []
 
-    func stub(_ method: String, _ pathPattern: String, status: Int = 200, body: String = "{}", transportError: Error? = nil) {
+    func stub(_ method: String, _ pathPattern: String, status: Int = 200, body: String = "{}", transportError: Error? = nil, beforeResponse: ((URLRequest) async -> Void)? = nil) {
         lock.lock()
         defer { lock.unlock() }
         // Re-stubbing a route replaces the previous rule.
         rules.removeAll { $0.method == method && $0.pathPattern == pathPattern }
-        rules.append(Rule(method: method, pathPattern: pathPattern, status: status, body: body, transportError: transportError))
+        rules.append(Rule(method: method, pathPattern: pathPattern, status: status, body: body, transportError: transportError, beforeResponse: beforeResponse))
     }
 
     func recordedRequests(_ method: String, _ pathPattern: String) -> [URLRequest] {
@@ -74,6 +75,7 @@ final class StubNetworkProvider: NetworkProviderInterface, @unchecked Sendable {
         guard let rule else {
             throw URLError(.unsupportedURL)
         }
+        await rule.beforeResponse?(request)
         if let transportError = rule.transportError {
             throw transportError
         }
