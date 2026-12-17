@@ -86,14 +86,8 @@ final class QonversionAssembly {
         // host handed it, so every migration below reads and cleans both.
         let hostDefaults: UserDefaults = miscAssembly.userDefaults
 
-        // The previous SDK generation's offline purchase queue cannot be
-        // replayed against v4; the unfinished-transaction sweep covers it.
-        let legacyPurchasesQueueMigration = LegacyPurchasesQueueMigration(hostDefaults: hostDefaults)
-        legacyPurchasesQueueMigration.run()
-
-        // ...but its entitlements cache and product mapping CAN be carried
-        // over, and must be: without them an upgrading user who opens the app
-        // offline has no access until the first successful request.
+        // A 6.x Analytics host may have finished a transaction before sending
+        // its report. Keep archived purchase requests until reconciled.
         let legacyEntitlementsMigration = LegacyEntitlementsMigration(
             localStorage: miscAssembly.localStorage(),
             logger: miscAssembly.loggerWrapper(),

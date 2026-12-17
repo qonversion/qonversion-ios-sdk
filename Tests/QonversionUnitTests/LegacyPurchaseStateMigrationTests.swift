@@ -244,15 +244,21 @@ final class LegacyMigrationHostDefaultsTests: XCTestCase {
         super.tearDown()
     }
 
-    func testTheQueueMigrationCleansTheHostProvidedDefaults() {
-        legacyDefaults.set(Data([0x01]), forKey: legacyQueueKey)
-        hostDefaults.set(Data([0x01]), forKey: legacyQueueKey)
+    func testRepeatedSDKLaunchesPreserveUnreconciledPurchaseArchives() throws {
+        let suite = try XCTUnwrap(UserDefaults(suiteName: "qonversion.localstorage.main"))
+        let previous = suite.object(forKey: legacyQueueKey)
+        defer { suite.set(previous, forKey: legacyQueueKey) }
+        let queuedReport = URLRequest(url: try XCTUnwrap(URL(string: "https://example.com/v1/user/purchase")))
+        let suiteArchive = try NSKeyedArchiver.archivedData(withRootObject: ["123": queuedReport], requiringSecureCoding: false)
+        let hostArchive = try NSKeyedArchiver.archivedData(withRootObject: ["456": queuedReport], requiringSecureCoding: false)
+        suite.set(suiteArchive, forKey: legacyQueueKey)
+        hostDefaults.set(hostArchive, forKey: legacyQueueKey)
 
-        let migration = LegacyPurchasesQueueMigration(legacyDefaults: legacyDefaults, hostDefaults: hostDefaults)
-        migration.run()
-
-        XCTAssertNil(legacyDefaults.object(forKey: legacyQueueKey))
-        XCTAssertNil(hostDefaults.object(forKey: legacyQueueKey), "an app-group copy of a dead queue would never be reclaimed")
+        for _ in 0..<2 {
+            _ = QonversionAssembly(apiKey: "test-key", userDefaults: hostDefaults, launchMode: .analytics)
+            XCTAssertEqual(suite.data(forKey: legacyQueueKey), suiteArchive)
+            XCTAssertEqual(hostDefaults.data(forKey: legacyQueueKey), hostArchive)
+        }
     }
 
     func testTheEntitlementsMigrationReadsTheHostProvidedDefaultsFirst() throws {

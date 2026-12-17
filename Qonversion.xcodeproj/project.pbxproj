@@ -41,7 +41,6 @@
 		C400000000000000000000B1 /* ListEnvelope.swift in Sources */ = {isa = PBXBuildFile; fileRef = C400000000000000000000A1 /* ListEnvelope.swift */; };
 		C100000000000000000000B1 /* AsyncMulticast.swift in Sources */ = {isa = PBXBuildFile; fileRef = C100000000000000000000A1 /* AsyncMulticast.swift */; };
 		D300000000000000000000B1 /* JSONDecoding.swift in Sources */ = {isa = PBXBuildFile; fileRef = D300000000000000000000A1 /* JSONDecoding.swift */; };
-		D400000000000000000000B1 /* LegacyPurchasesQueueMigration.swift in Sources */ = {isa = PBXBuildFile; fileRef = D400000000000000000000A1 /* LegacyPurchasesQueueMigration.swift */; };
 		D500000000000000000000B1 /* LegacyEntitlementsMigration.swift in Sources */ = {isa = PBXBuildFile; fileRef = D500000000000000000000A1 /* LegacyEntitlementsMigration.swift */; };
 		DA00000000000000000000B1 /* ApiKeyChangeCleaner.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA00000000000000000000A1 /* ApiKeyChangeCleaner.swift */; };
 		D600000000000000000000B1 /* CrashReport.swift in Sources */ = {isa = PBXBuildFile; fileRef = D600000000000000000000A1 /* CrashReport.swift */; };
@@ -304,7 +303,6 @@
 		C400000000000000000000A1 /* ListEnvelope.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ListEnvelope.swift; sourceTree = "<group>"; };
 		C100000000000000000000A1 /* AsyncMulticast.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = AsyncMulticast.swift; sourceTree = "<group>"; };
 		D300000000000000000000A1 /* JSONDecoding.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = JSONDecoding.swift; sourceTree = "<group>"; };
-		D400000000000000000000A1 /* LegacyPurchasesQueueMigration.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = LegacyPurchasesQueueMigration.swift; sourceTree = "<group>"; };
 		D500000000000000000000A1 /* LegacyEntitlementsMigration.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = LegacyEntitlementsMigration.swift; sourceTree = "<group>"; };
 		DA00000000000000000000A1 /* ApiKeyChangeCleaner.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ApiKeyChangeCleaner.swift; sourceTree = "<group>"; };
 		D600000000000000000000A1 /* CrashReport.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = CrashReport.swift; sourceTree = "<group>"; };
@@ -792,7 +790,6 @@
 				70CD92CC2BC6E22B0039D65C /* LocalStorage.swift */,
 				F100000000000000000000A1 /* DefaultSuiteMigration.swift */,
 				F100000000000000000000A2 /* QonversionDefaults.swift */,
-				D400000000000000000000A1 /* LegacyPurchasesQueueMigration.swift */,
 				D500000000000000000000A1 /* LegacyEntitlementsMigration.swift */,
 				D5PS00000000000000000A1 /* LegacyPurchaseStateMigration.swift */,
 				DA00000000000000000000A1 /* ApiKeyChangeCleaner.swift */,
@@ -1286,7 +1283,6 @@
 				C400000000000000000000B1 /* ListEnvelope.swift in Sources */,
 				C100000000000000000000B1 /* AsyncMulticast.swift in Sources */,
 				D300000000000000000000B1 /* JSONDecoding.swift in Sources */,
-				D400000000000000000000B1 /* LegacyPurchasesQueueMigration.swift in Sources */,
 				D500000000000000000000B1 /* LegacyEntitlementsMigration.swift in Sources */,
 				DA00000000000000000000B1 /* ApiKeyChangeCleaner.swift in Sources */,
 				D600000000000000000000B1 /* CrashReport.swift in Sources */,

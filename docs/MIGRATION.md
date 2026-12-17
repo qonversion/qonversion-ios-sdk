@@ -9,10 +9,8 @@ what powers the offline local entitlement calculation, so a user who updates
 the app and opens it without a network keeps their access instead of losing it
 until the first successful request. The old keys are consumed once read.
 
-The one thing that is NOT carried over is the previous SDK's offline purchase
-queue: those requests target the previous API and cannot be replayed. Nothing
-is lost — that SDK never finished a transaction whose report had failed, so the
-unfinished-transaction sweep re-reports them in v4 form.
+The previous SDK's offline purchase reports remain archived during the
+upgrade. See [Offline purchase queue](#offline-purchase-queue-of-the-objective-c-sdk).
 
 ## Requirements
 
@@ -392,13 +390,9 @@ The Web2App redemption flow is not part of this SDK yet. If you rely on it, stay
 
 ## Offline purchase queue of the Objective-C SDK
 
-The previous SDK kept failed purchase reports in its own UserDefaults suite as
-archived `NSURLRequest`s. Those requests target the previous API, so they
-cannot be replayed against v4, and the transaction ids they are keyed by are
-not enough to rebuild a v4 report. The SDK therefore drops that key on the
-first launch.
-
-No purchase is lost by this: the Objective-C SDK never finished a transaction
-whose report had failed, so those purchases are still unfinished in StoreKit
-and the SDK re-reports them on the first launch (and `syncHistoricalData()`
-covers the rest of the history once per install).
+Version 6.x archived failed purchase reports in its own UserDefaults suite
+and mirrored them to the host's custom defaults when configured. Version 7
+preserves those archives. Their requests use the 6.x purchase API and are
+not replayed against v4. The SDK reports unfinished StoreKit transactions
+at launch. In Analytics mode, the host may already have finished a purchase;
+its archived report remains available for reconciliation.
