@@ -121,7 +121,7 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
         // StoreKit can fail after a refresh has changed the ID pairs. Reuse
         // subscription periods from the enriched copy only for the same catalog.
         if let catalog, !catalog.isEmpty {
-            if loaded.elementsEqual(catalog, by: { $0.qonversionId == $1.qonversionId && $0.storeId == $1.storeId }) {
+            if sameCatalog(loaded, catalog) {
                 return loaded
             }
             reportProductsWithoutStoreId(catalog)
@@ -288,7 +288,7 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
                 logger.warning("Products request failed, using the catalog of the last successful load: " + error.message)
                 reportProductsWithoutStoreId(persistedProducts)
 
-                return await enriched(persistedProducts)
+                return await enriched(persistedProducts, generation: generation)
             }
 
             guard let fallbackProducts: [Qonversion.Product] = fallbackService.obtainFallbackData()?.products, !fallbackProducts.isEmpty else {
@@ -297,7 +297,7 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
             logger.warning("Products request failed, using the bundled fallback file: " + error.message)
             reportProductsWithoutStoreId(fallbackProducts)
 
-            return await enriched(fallbackProducts)
+            return await enriched(fallbackProducts, generation: generation)
         }
 
         reportProductsWithoutStoreId(products)
@@ -314,9 +314,9 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
         } catch {
             // Answered but deliberately NOT cached: caching the unenriched
             // catalog would make a transient store outage last the session.
-            logger.error("Store products could not be loaded, returning the catalog unenriched: " + error.message)
+            logger.error("Store products could not be loaded: " + error.message)
 
-            return products
+            return matchingEnrichment(for: products, generation: generation)
         }
     }
 
@@ -477,15 +477,25 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
         lastProductsLoadedAt = nil
     }
 
-    /// Best-effort StoreKit enrichment that never fails: on a store error the
-    /// unenriched products are returned as-is.
-    private func enriched(_ products: [Qonversion.Product]) async -> [Qonversion.Product] {
+    /// If StoreKit is offline, reuse enrichment from this storefront for matching product IDs.
+    private func enriched(_ products: [Qonversion.Product], generation: Int) async -> [Qonversion.Product] {
         do {
             return try await storeEnriched(products)
         } catch {
             logger.error(error.localizedDescription)
-            return products
+            return matchingEnrichment(for: products, generation: generation)
         }
+    }
+
+    private func matchingEnrichment(for catalog: [Qonversion.Product], generation: Int) -> [Qonversion.Product] {
+        lock.withLock {
+            guard generation == cacheGeneration, sameCatalog(_loadedProducts, catalog) else { return catalog }
+            return _loadedProducts
+        }
+    }
+
+    private func sameCatalog(_ lhs: [Qonversion.Product], _ rhs: [Qonversion.Product]) -> Bool {
+        lhs.elementsEqual(rhs) { $0.qonversionId == $1.qonversionId && $0.storeId == $1.storeId }
     }
 
     private func storeEnriched(_ products: [Qonversion.Product]) async throws -> [Qonversion.Product] {

@@ -208,6 +208,20 @@ final class ProductsManagerTests: XCTestCase {
         XCTAssertEqual(result.first?.qonversionId, "q_main")
     }
 
+    func testOfflineRefreshRetainsMatchingStoreEnrichmentAfterExpiry() async throws {
+        var enriched = makeProduct()
+        enriched.subscription = .init(subscriptionGroupId: "cached-group", subscriptionPeriod: .init(unit: .month, value: 1))
+        manager.loadedProducts = [enriched]
+        try localStorage.set([makeProduct()], forKey: productsKey)
+        clock.advance(60)
+        productsService.error = MockError.stubbed
+        storeKitFacade.productsError = MockError.stubbed
+
+        let result = try await manager.products()
+        XCTAssertEqual(result.first?.subscription?.subscriptionGroupId, "cached-group")
+        XCTAssertEqual(storeKitFacade.requestedProductIds.count, 1)
+    }
+
     func testCatalogAndPermissionsExpireAtTheSameElapsedTimeBoundary() async throws {
         productsService.productsResult = [makeProduct(qonversionId: "old")]
         productsService.productPermissionsResult = ["old": ["premium"]]
@@ -272,7 +286,8 @@ final class ProductsManagerTests: XCTestCase {
     }
 
     func testFailedRefreshCannotReturnPricesFromThePreviousStorefront() async throws {
-        manager.loadedProducts = [makeProduct()]
+        productsService.productsResult = [makeProduct()]
+        _ = try await manager.products()
         clock.advance(60)
         manager.startObservingStorefrontChanges()
         try await requireCacheCheckpoint { self.storeKitFacade.hasStorefrontSubscriber }
