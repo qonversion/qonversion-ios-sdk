@@ -123,8 +123,8 @@ extension UserService {
     private func prepareUserId() {
         if !localStorage.bool(forKey: LegacyDefaults.migrationCompleteKey) {
             migrateLegacyUser()
-            // The account and cache migrations run once in this host suite.
-            // A project-key change must not adopt a different suite's user later.
+            // Account adoption stays closed even when a cache write failed.
+            // The assembly retries those entries only for their recorded owner.
             localStorage.set(bool: true, forKey: LegacyDefaults.migrationCompleteKey)
         }
         let userId: String = localStorage.string(forKey: UserServiceStorageKeys.userIdKey.rawValue) ?? generateUserId()

@@ -137,6 +137,39 @@ final class LegacyPurchaseStateMigrationTests: XCTestCase {
         XCTAssertNil(legacyDefaults.object(forKey: legacyHistoricalKey))
     }
 
+    func testRelaunchRetriesPurchaseContextOnlyForTheOriginalProjectAndUid() throws {
+        let suite = try XCTUnwrap(UserDefaults(suiteName: LegacyDefaults.suiteName))
+        suite.removePersistentDomain(forName: LegacyDefaults.suiteName)
+        defer { suite.removePersistentDomain(forName: LegacyDefaults.suiteName) }
+        let uidKey = UserServiceStorageKeys.userIdKey.rawValue
+        let options = LegacyArchivedPurchaseOptions(quantity: 1, contextKeys: ["offer"], screenUid: "paywall")
+        let archive = try legacyArchive(of: ["pro": options])
+        targetDefaults.set("buyer", forKey: LegacyDefaults.userIdKey)
+        targetDefaults.set(archive, forKey: legacyOptionsKey)
+        targetDefaults.droppedKey = associationsKey
+        _ = QonversionAssembly(apiKey: "project", userDefaults: targetDefaults)
+        XCTAssertEqual(targetDefaults.string(forKey: uidKey), "buyer")
+        XCTAssertNil(targetDefaults.string(forKey: LegacyDefaults.userIdKey))
+        XCTAssertTrue(try storedAssociations().isEmpty)
+        XCTAssertEqual(targetDefaults.data(forKey: legacyOptionsKey), archive)
+
+        targetDefaults.droppedKey = nil
+        _ = QonversionAssembly(apiKey: "other", userDefaults: targetDefaults)
+        XCTAssertNotEqual(targetDefaults.string(forKey: uidKey), "buyer")
+        targetDefaults.set("buyer", forKey: uidKey)
+        _ = QonversionAssembly(apiKey: "other", userDefaults: targetDefaults)
+        XCTAssertTrue(try storedAssociations().isEmpty)
+        XCTAssertEqual(targetDefaults.data(forKey: legacyOptionsKey), archive)
+
+        _ = QonversionAssembly(apiKey: "project", userDefaults: targetDefaults)
+        XCTAssertTrue(try storedAssociations().isEmpty)
+        targetDefaults.set("buyer", forKey: uidKey)
+        _ = QonversionAssembly(apiKey: "project", userDefaults: targetDefaults)
+        XCTAssertEqual(try storedAssociations()["pro"]?.contextKeys, ["offer"])
+        XCTAssertEqual(try storedAssociations()["pro"]?.screenUid, "paywall")
+        XCTAssertNil(targetDefaults.data(forKey: legacyOptionsKey))
+    }
+
     func testLegacyPurchaseOptionsBecomePurchaseAssociations() throws {
         // The ObjC SDK removed the entry only after a SUCCESSFUL report, so
         // whatever is left belongs to a transaction it never finished — the one

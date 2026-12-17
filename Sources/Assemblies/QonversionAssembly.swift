@@ -90,7 +90,7 @@ final class QonversionAssembly {
             logger: miscAssembly.loggerWrapper(),
             hostDefaults: hostDefaults
         )
-        legacyEntitlementsMigration.run()
+        legacyEntitlementsMigration.run(apiKey: apiKey)
 
         // Same launch, and before that sweep runs: the purchase context of an
         // unfinished transaction, and the flag that keeps syncHistoricalData()
@@ -100,7 +100,7 @@ final class QonversionAssembly {
             logger: miscAssembly.loggerWrapper(),
             hostDefaults: hostDefaults
         )
-        legacyPurchaseStateMigration.run()
+        legacyPurchaseStateMigration.run(apiKey: apiKey)
 
         // Cache migrations compare both legacy uids before the user service
         // consumes them and adopts the preferred account into InternalConfig.

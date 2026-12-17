@@ -76,23 +76,22 @@ struct LegacyEntitlementsMigration {
     }
 
     @discardableResult
-    func run() -> Outcome {
-        let legacySources = LegacyDefaults.readableSources(host: hostDefaults, suite: legacyDefaults)
-        guard !legacySources.isEmpty else { return Outcome() }
-
+    func run(apiKey: String? = nil) -> Outcome {
+        let migration = LegacyDefaults.CacheMigration(host: hostDefaults, suite: legacyDefaults, apiKey: apiKey)
         var outcome = Outcome()
         do {
-            try migrateProductPermissions(from: legacySources, into: &outcome)
-            LegacyDefaults.remove(LegacyKeys.productsPermissionsRelation.rawValue, from: legacySources)
+            try migration.consume(LegacyKeys.productsPermissionsRelation.rawValue) { sources in
+                try migrateProductPermissions(from: sources, into: &outcome)
+            }
         } catch {
             logger.warning("Failed to store the migrated product mappings: " + error.message)
         }
 
         do {
-            try migrateEntitlements(from: legacySources, into: &outcome)
-            LegacyDefaults.remove(LegacyKeys.entitlements.rawValue, from: legacySources)
-            LegacyDefaults.remove(LegacyKeys.entitlementsTimestamp.rawValue, from: legacySources)
-            LegacyDefaults.remove(LegacyKeys.entitlementsTransferred.rawValue, from: legacySources)
+            let metadata = [LegacyKeys.entitlementsTimestamp.rawValue, LegacyKeys.entitlementsTransferred.rawValue]
+            try migration.consume(LegacyKeys.entitlements.rawValue, metadata: metadata) { sources in
+                try migrateEntitlements(from: sources, into: &outcome)
+            }
         } catch {
             logger.warning("Failed to store the migrated entitlements: " + error.message)
         }

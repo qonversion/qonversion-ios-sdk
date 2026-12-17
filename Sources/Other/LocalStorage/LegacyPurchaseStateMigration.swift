@@ -3,6 +3,7 @@
 //  Qonversion
 //
 
+import CryptoKit
 import Foundation
 
 /// Carries the previous SDK generation's purchase bookkeeping into this one.
@@ -66,19 +67,21 @@ struct LegacyPurchaseStateMigration {
     }
 
     @discardableResult
-    func run() -> Outcome {
+    func run(apiKey: String? = nil) -> Outcome {
+        let migration = LegacyDefaults.CacheMigration(host: hostDefaults, suite: legacyDefaults, apiKey: apiKey)
         var outcome = Outcome()
-        let sources = LegacyDefaults.readableSources(host: hostDefaults, suite: legacyDefaults)
         do {
-            try migratePurchaseOptions(from: sources, into: &outcome)
-            LegacyDefaults.remove(LegacyKeys.purchaseOptions.rawValue, from: sources)
+            try migration.consume(LegacyKeys.purchaseOptions.rawValue) { sources in
+                try migratePurchaseOptions(from: sources, into: &outcome)
+            }
         } catch {
             logger.warning("Failed to store the migrated purchase contexts: " + error.message)
         }
 
         do {
-            try migrateHistoricalDataFlag(from: sources, into: &outcome)
-            LegacyDefaults.remove(LegacyKeys.historicalDataSynced.rawValue, from: sources)
+            try migration.consume(LegacyKeys.historicalDataSynced.rawValue) { sources in
+                try migrateHistoricalDataFlag(from: sources, into: &outcome)
+            }
         } catch {
             logger.warning("Failed to store the historical sync flag: " + error.message)
         }
@@ -213,11 +216,101 @@ enum LegacyDefaults {
         return suite
     }
 
-    static func readableSources(host: UserDefaults?, suite: UserDefaults?) -> [UserDefaults] {
-        guard host?.bool(forKey: migrationCompleteKey) != true else { return [] }
-        let hostUid = host?.string(forKey: userIdKey) ?? host?.string(forKey: UserServiceStorageKeys.userIdKey.rawValue)
-        let mirror = matchingMirror(for: hostUid, suite: suite)
-        return [host, mirror].compactMap { $0 }
+    /// Account adoption is one-shot. Each failed cache group can retry only
+    /// for the project and UID that owned it before UserService consumed the
+    /// legacy identity. The logout destination may be a different UID.
+    struct CacheMigration {
+        private let host: UserDefaults?
+        private let mirror: UserDefaults?
+        private let apiKey: String?
+        private let uid: String?
+        private let completed: Bool
+
+        init(host: UserDefaults?, suite: UserDefaults?, apiKey: String?) {
+            self.host = host
+            self.apiKey = apiKey
+            completed = host?.bool(forKey: migrationCompleteKey) == true
+            let currentUid = host?.string(forKey: UserServiceStorageKeys.userIdKey.rawValue)
+            if completed {
+                uid = currentUid
+                mirror = matchingMirror(for: currentUid, suite: suite)
+            } else {
+                let hostUid = host?.string(forKey: userIdKey)
+                mirror = matchingMirror(for: hostUid ?? currentUid, suite: suite)
+                uid = [hostUid, mirror?.string(forKey: userIdKey), currentUid].compactMap { $0 }.first { !$0.isEmpty }
+            }
+        }
+
+        func consume(_ key: String, metadata: [String] = [], write: ([UserDefaults]) throws -> Void) rethrows {
+            let pendingKey = "qonversion.keys.legacyRetry." + key
+            let keys = [key] + metadata
+            let sources = readableSources(pendingKey: pendingKey, keys: keys)
+            guard !sources.isEmpty else { return }
+            // Metadata alone cannot complete a retry while the mirror that
+            // supplied the archive is unavailable or belongs to another UID.
+            if completed && !sources.contains(where: { $0.object(forKey: key) != nil }) { return }
+
+            do {
+                try write(sources)
+            } catch {
+                if !completed { recordFailure(pendingKey: pendingKey, keys: keys, sources: sources) }
+                throw error
+            }
+
+            for key in keys { remove(key, from: sources) }
+            if completed {
+                if let mirror, sources.contains(where: { $0 === mirror }) {
+                    mirror.removeObject(forKey: pendingKey)
+                }
+                host?.removeObject(forKey: pendingKey)
+            }
+        }
+
+        private func readableSources(pendingKey: String, keys: [String]) -> [UserDefaults] {
+            if !completed {
+                // A failed mirror can outlive its legacy UID. A fresh host
+                // must neither adopt that orphaned entry nor remove it.
+                return [host, mirror].compactMap { $0 }.filter { $0.object(forKey: pendingKey) == nil }
+            }
+
+            guard let host, let apiKey, let uid,
+                  let pending = host.dictionary(forKey: pendingKey) as? [String: String],
+                  pending["project"] == apiKey, pending["uid"] == uid else { return [] }
+
+            var sources: [UserDefaults] = []
+            if let digest = pending["host"] {
+                guard fingerprint(host, keys: keys) == digest else { return [] }
+                sources.append(host)
+            }
+            if let digest = pending["mirror"], let mirror,
+               mirror.string(forKey: pendingKey) == digest, fingerprint(mirror, keys: keys) == digest {
+                sources.append(mirror)
+            }
+            return sources
+        }
+
+        private func recordFailure(pendingKey: String, keys: [String], sources: [UserDefaults]) {
+            guard let host, sources.contains(where: { $0 === host }),
+                  let apiKey, !apiKey.isEmpty, let uid else { return }
+            var pending = ["project": apiKey, "uid": uid]
+            pending["host"] = fingerprint(host, keys: keys)
+            if let mirror, sources.contains(where: { $0 === mirror }),
+               let digest = fingerprint(mirror, keys: keys) {
+                pending["mirror"] = digest
+                mirror.set(digest, forKey: pendingKey)
+            }
+            host.set(pending, forKey: pendingKey)
+        }
+
+        // Match the exact retained archive and metadata even if the shared
+        // suite has since been repopulated without a UID.
+        private func fingerprint(_ defaults: UserDefaults, keys: [String]) -> String? {
+            let values = keys.map { defaults.object(forKey: $0) }
+            guard values.contains(where: { $0 != nil }),
+                  let data = try? PropertyListSerialization.data(fromPropertyList: values.map { $0 ?? "" }, format: .binary, options: 0)
+            else { return nil }
+            return Data(SHA256.hash(data: data)).base64EncodedString()
+        }
     }
 
     static func data(forKey key: String, in sources: [UserDefaults]) -> Data? {

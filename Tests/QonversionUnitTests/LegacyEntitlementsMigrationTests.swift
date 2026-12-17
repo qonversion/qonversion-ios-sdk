@@ -404,6 +404,111 @@ final class LegacyEntitlementsMigrationTests: XCTestCase {
 
     // MARK: - the migrated data is actually usable
 
+    func testSameUidRelaunchRecoversDroppedEntitlementsAndRetiresBothCopies() throws {
+        let archive = try legacyArchive(of: ["vip": LegacyArchivedEntitlement(entitlementID: "vip")])
+        let sources: [UserDefaults] = [targetDefaults, legacyDefaults]
+        for source in sources {
+            source.set("buyer", forKey: LegacyDefaults.userIdKey)
+            source.set(archive, forKey: legacyEntitlementsKey)
+            source.set(123.5, forKey: legacyTimestampKey)
+        }
+        targetDefaults.droppedKey = entitlementsKey
+        _ = QonversionAssembly(apiKey: "project", userDefaults: targetDefaults)
+        XCTAssertNil(targetDefaults.data(forKey: entitlementsKey))
+        for source in sources {
+            XCTAssertNil(source.string(forKey: LegacyDefaults.userIdKey))
+            XCTAssertEqual(source.data(forKey: legacyEntitlementsKey), archive)
+        }
+
+        targetDefaults.droppedKey = nil
+        _ = QonversionAssembly(apiKey: "project", userDefaults: targetDefaults)
+        XCTAssertEqual(targetDefaults.string(forKey: UserServiceStorageKeys.userIdKey.rawValue), "buyer")
+        let grants = try storage.object(forKey: entitlementsKey, dataType: [String: Qonversion.Entitlement].self)
+        XCTAssertEqual(grants?["vip"]?.active, true)
+        XCTAssertEqual(storage.double(forKey: backendTimestampKey), 123.5)
+        for source in sources {
+            XCTAssertNil(source.data(forKey: legacyEntitlementsKey))
+            XCTAssertNil(source.object(forKey: legacyTimestampKey))
+        }
+    }
+
+    func testRelaunchRetriesOnlyTheFailedHostCacheForItsIdentifiedUser() async throws {
+        let uidKey = UserServiceStorageKeys.userIdKey.rawValue
+        let archive = try legacyArchive(of: ["vip": LegacyArchivedEntitlement(entitlementID: "vip")])
+        targetDefaults.set("buyer", forKey: LegacyDefaults.userIdKey)
+        targetDefaults.set("anonymous", forKey: "com.qonversion.keys.originalUserID")
+        targetDefaults.set("linked", forKey: "com.qonversion.keys.identityUserID")
+        targetDefaults.set(archive, forKey: legacyEntitlementsKey)
+        targetDefaults.set(123.5, forKey: legacyTimestampKey)
+        legacyDefaults.set("anonymous", forKey: LegacyDefaults.userIdKey)
+        legacyDefaults.set("stale", forKey: "com.qonversion.keys.identityUserID")
+        legacyDefaults.set(try legacyArchive(of: ["other": ["stale"]]), forKey: legacyRelationKey)
+        targetDefaults.droppedKey = backendTimestampKey
+
+        let first = QonversionAssembly(apiKey: "project", userDefaults: targetDefaults)
+        XCTAssertEqual(targetDefaults.string(forKey: uidKey), "buyer")
+        XCTAssertNil(targetDefaults.string(forKey: LegacyDefaults.userIdKey))
+        XCTAssertTrue(targetDefaults.bool(forKey: LegacyDefaults.migrationCompleteKey))
+        XCTAssertNil(targetDefaults.data(forKey: entitlementsKey))
+        XCTAssertEqual(targetDefaults.data(forKey: legacyEntitlementsKey), archive)
+
+        await first.userManager().logout()
+        targetDefaults.droppedKey = nil
+        _ = QonversionAssembly(apiKey: "project", userDefaults: targetDefaults)
+        XCTAssertEqual(targetDefaults.string(forKey: uidKey), "anonymous")
+        XCTAssertNil(targetDefaults.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue))
+        XCTAssertNil(targetDefaults.data(forKey: entitlementsKey))
+        XCTAssertNil(targetDefaults.data(forKey: productPermissionsKey))
+        XCTAssertEqual(targetDefaults.data(forKey: legacyEntitlementsKey), archive)
+
+        // A later identify has restored the buyer before the next launch.
+        targetDefaults.set("buyer", forKey: uidKey)
+        targetDefaults.set(try legacyArchive(of: ["new": ["unrelated"]]), forKey: legacyRelationKey)
+        _ = QonversionAssembly(apiKey: "project", userDefaults: targetDefaults)
+        let grants = try storage.object(forKey: entitlementsKey, dataType: [String: Qonversion.Entitlement].self)
+        XCTAssertEqual(grants?["vip"]?.active, true)
+        XCTAssertEqual(storage.double(forKey: backendTimestampKey), 123.5)
+        XCTAssertEqual(storage.double(forKey: entitlementsTimestampKey), 123.5)
+        XCTAssertNil(targetDefaults.data(forKey: legacyEntitlementsKey))
+        XCTAssertNil(targetDefaults.object(forKey: legacyTimestampKey))
+        XCTAssertNil(targetDefaults.data(forKey: productPermissionsKey))
+        XCTAssertNotNil(legacyDefaults.data(forKey: legacyRelationKey))
+
+        targetDefaults.removeObject(forKey: entitlementsKey)
+        targetDefaults.set(archive, forKey: legacyEntitlementsKey)
+        _ = QonversionAssembly(apiKey: "project", userDefaults: targetDefaults)
+        XCTAssertNil(targetDefaults.data(forKey: entitlementsKey))
+    }
+
+    func testRelaunchRecoversMirrorMappingWithoutExposingItToAnotherHost() throws {
+        let archive = try legacyArchive(of: ["pro": ["vip"]])
+        legacyDefaults.set("buyer", forKey: LegacyDefaults.userIdKey)
+        legacyDefaults.set(archive, forKey: legacyRelationKey)
+        targetDefaults.droppedKey = productPermissionsKey
+        _ = QonversionAssembly(apiKey: "project", userDefaults: targetDefaults)
+        XCTAssertNil(targetDefaults.data(forKey: productPermissionsKey))
+        XCTAssertNil(legacyDefaults.string(forKey: LegacyDefaults.userIdKey))
+        XCTAssertEqual(legacyDefaults.data(forKey: legacyRelationKey), archive)
+
+        let otherHost = TestDefaults.makeIsolated()
+        _ = QonversionAssembly(apiKey: "other", userDefaults: otherHost)
+        XCTAssertNil(otherHost.data(forKey: productPermissionsKey))
+        XCTAssertEqual(legacyDefaults.data(forKey: legacyRelationKey), archive)
+
+        targetDefaults.droppedKey = nil
+        let replacement = try legacyArchive(of: ["foreign": ["other"]])
+        legacyDefaults.set(replacement, forKey: legacyRelationKey)
+        _ = QonversionAssembly(apiKey: "project", userDefaults: targetDefaults)
+        XCTAssertNil(targetDefaults.data(forKey: productPermissionsKey))
+        XCTAssertEqual(legacyDefaults.data(forKey: legacyRelationKey), replacement)
+
+        legacyDefaults.set(archive, forKey: legacyRelationKey)
+        _ = QonversionAssembly(apiKey: "project", userDefaults: targetDefaults)
+        let mapping = try storage.object(forKey: productPermissionsKey, dataType: [String: [String]].self)
+        XCTAssertEqual(mapping, ["pro": ["vip"]])
+        XCTAssertNil(legacyDefaults.data(forKey: legacyRelationKey))
+    }
+
     func testUpgradeKeepsTheHostAccountAndSameUidLogoutClearsItsGrants() async throws {
         let uidKey = "com.qonversion.keys.storedUserID"
         let originalKey = "com.qonversion.keys.originalUserID"
