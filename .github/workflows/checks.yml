@@ -29,7 +29,12 @@ jobs:
   # target is compiled with QONVERSION_REQUIRE_STOREKIT and the script fails
   # unless every declared test ran and passed. No credentials, no backend.
   storekit:
-    runs-on: macos-latest
+    # FB22237318: iOS 26.5 rejects StoreKit configuration from xcodebuild.
+    # Pin this simulator lane independently of the SDK build jobs.
+    runs-on: macos-26
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+      STOREKIT_DESTINATION: platform=iOS Simulator,name=iPhone 17 Pro,OS=26.2
     timeout-minutes: 30
 
     steps:

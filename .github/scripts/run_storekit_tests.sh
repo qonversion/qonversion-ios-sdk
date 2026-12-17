@@ -14,6 +14,7 @@
 # Usage (from anywhere in the repository, on macOS with Xcode 16+):
 #   .github/scripts/run_storekit_tests.sh
 # Optional: STOREKIT_SIMULATOR_UDID=<udid> to pin a simulator,
+#           STOREKIT_DESTINATION=<xcodebuild destination> to select a runtime,
 #           STOREKIT_RESULT_BUNDLE=<path> to move the .xcresult.
 set -euo pipefail
 
@@ -23,8 +24,12 @@ EXPECTED_TEST_COUNT=9
 SOURCE=Tests/QonversionUnitTests/StoreKitSessionTests.swift
 RESULT_BUNDLE="${STOREKIT_RESULT_BUNDLE:-build/StoreKitTests.xcresult}"
 
-UDID="${STOREKIT_SIMULATOR_UDID:-$(python3 .github/scripts/storekit_lane.py pick-simulator)}"
-echo "Simulator: ${UDID}"
+destination="${STOREKIT_DESTINATION:-}"
+if [[ -z "$destination" ]]; then
+  udid="${STOREKIT_SIMULATOR_UDID:-$(python3 .github/scripts/storekit_lane.py pick-simulator)}"
+  destination="platform=iOS Simulator,id=$udid"
+fi
+echo "StoreKit test destination: $destination"
 
 if [[ -e "$RESULT_BUNDLE" ]]; then
   echo "Result bundle already exists at $RESULT_BUNDLE. Choose a new STOREKIT_RESULT_BUNDLE path." >&2
@@ -36,7 +41,7 @@ set +e
 xcodebuild test \
   -project Qonversion.xcodeproj \
   -scheme QonversionStoreKitTests \
-  -destination "platform=iOS Simulator,id=${UDID}" \
+  -destination "$destination" \
   -test-timeouts-enabled YES -maximum-test-execution-time-allowance 60 \
   -parallel-testing-enabled NO \
   -only-testing:QonversionStoreKitTests/StoreKitSessionTests \
