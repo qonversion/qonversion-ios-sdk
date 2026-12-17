@@ -16,6 +16,9 @@ extension Qonversion {
         
         /// The unique Qonversion product identifier.
         public let qonversionId: String
+
+        @available(*, unavailable, renamed: "qonversionId")
+        public var qonversionID: String { qonversionId }
         
         /// The AppStore product identifier.
         public let storeId: String
@@ -58,6 +61,9 @@ extension Qonversion {
 
         // The original StoreKit 2 product.
         public var storeProduct: StoreKit.Product? { _storeProduct as? StoreKit.Product }
+
+        @available(*, unavailable, message: "Use storeProduct and migrate SKProduct members to StoreKit.Product, or read displayName, displayPrice and price directly.")
+        public var skProduct: SKProduct? { nil }
         
         /// The format style to use when formatting subscription periods for the subscription.
         ///

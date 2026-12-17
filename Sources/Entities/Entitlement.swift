@@ -17,6 +17,9 @@ extension Qonversion {
         /// Note: active == true does not mean the subscription will renew.
         public let active: Bool
 
+        @available(*, unavailable, renamed: "active")
+        public var isActive: Bool { active }
+
         /// Source of the purchase via which the entitlement was activated.
         public let source: Qonversion.Entitlement.Source
 

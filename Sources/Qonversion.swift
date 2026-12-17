@@ -735,3 +735,46 @@ public final class Qonversion: @unchecked Sendable {
 
     private init() { }
 }
+
+// MARK: - Migration from SDK 6.x
+
+extension Qonversion {
+    // The defaulted Void argument lets the legacy call coexist with the shared property.
+    @available(*, unavailable, renamed: "getter:Qonversion.shared()")
+    public static func shared(_: Void = ()) -> Qonversion { shared }
+
+    @available(*, unavailable, renamed: "initialize(with:)")
+    @discardableResult
+    public static func initWithConfig(_ configuration: Configuration) -> Qonversion {
+        initialize(with: configuration)
+    }
+
+    @available(*, unavailable, message: "Remove this conformance and iterate Qonversion.shared.deferredPurchases with for await.")
+    public protocol DeferredPurchasesListener: NSObjectProtocol {}
+
+    @available(*, unavailable, message: "Remove this conformance and iterate Qonversion.shared.entitlementsUpdates with for await.")
+    public protocol EntitlementsUpdateListener: NSObjectProtocol {}
+
+    @available(*, unavailable, message: "Remove this conformance and iterate Qonversion.shared.promoPurchaseIntents with for await.")
+    public protocol PromoPurchasesDelegate: NSObjectProtocol {}
+
+    @available(*, unavailable, message: "Iterate Qonversion.shared.deferredPurchases with for await.")
+    public func setDeferredPurchasesListener(_ listener: DeferredPurchasesListener) {}
+
+    @available(*, unavailable, message: "Iterate Qonversion.shared.entitlementsUpdates with for await.")
+    public func setEntitlementsUpdateListener(_ listener: EntitlementsUpdateListener) {}
+
+    @available(*, unavailable, message: "Iterate Qonversion.shared.promoPurchaseIntents with for await.")
+    public func setPromoPurchasesDelegate(_ delegate: PromoPurchasesDelegate) {}
+}
+
+extension Qonversion.Configuration {
+    @available(*, unavailable, message: "After initialization, iterate Qonversion.shared.deferredPurchases with for await.")
+    public func setDeferredPurchasesListener(_ listener: Qonversion.DeferredPurchasesListener) {}
+
+    @available(*, unavailable, message: "After initialization, iterate Qonversion.shared.entitlementsUpdates with for await.")
+    public func setEntitlementsUpdateListener(_ listener: Qonversion.EntitlementsUpdateListener) {}
+
+    @available(*, unavailable, message: "After initialization, iterate Qonversion.shared.promoPurchaseIntents with for await.")
+    public func setPromoPurchasesDelegate(_ delegate: Qonversion.PromoPurchasesDelegate) {}
+}
