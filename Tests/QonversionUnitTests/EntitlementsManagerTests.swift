@@ -185,6 +185,8 @@ final class EntitlementsManagerTests: XCTestCase {
         let brokenJournal = try await makeManager().entitlements()
         XCTAssertEqual(Set(brokenJournal.keys), ["web"])
         access.reject("t1")
+        // Earlier Swift caches kept the transaction IDs in a separate index.
+        try storage.set(cached, forKey: "qonversion.keys.entitlements")
         try storage.set(["old", "format"], forKey: TransactionAccess.localGrantsKey)
         let brokenSources = try await makeManager().entitlements()
         XCTAssertEqual(Set(brokenSources.keys), ["web"])
@@ -222,6 +224,58 @@ final class EntitlementsManagerTests: XCTestCase {
         XCTAssertEqual(Set(fresh.keys), ["web"])
         let offline = await makeManager().localFallbackEntitlements(for: [])
         XCTAssertEqual(Set(offline.keys), ["web"])
+    }
+
+    func testInterruptedLocalReplacementKeepsTheOriginalTransactionForDenial() async throws {
+        setupLocalCalculationContext()
+        service.entitlementsResult = [webEntitlement(id: "web")]
+        _ = try await manager.entitlements()
+        let cached = await manager.localFallbackEntitlements(for: facade.currentEntitlementsResult)
+        XCTAssertEqual(Set(cached.keys), ["premium", "web"])
+        let original = try XCTUnwrap(storage.data(forKey: "qonversion.keys.entitlements"))
+
+        // A longer purchase wins the merge. Force JSONEncoder to fail at the
+        // grant write, leaving only the preceding writes in storage.
+        let replacement = Qonversion.Transaction(
+            id: "t2", productId: "com.app.pro", purchaseDate: Date(timeIntervalSince1970: .infinity)
+        )
+        let merged = await manager.localFallbackEntitlements(for: [replacement])
+        XCTAssertEqual(merged["premium"]?.startedDate, replacement.purchaseDate)
+        XCTAssertEqual(storage.data(forKey: "qonversion.keys.entitlements"), original)
+
+        TransactionAccess(localStorage: storage).reject("t1")
+        let fresh = try await makeManager().entitlements()
+        XCTAssertEqual(service.entitlementsCalls.count, 1)
+        XCTAssertEqual(Set(fresh.keys), ["web"])
+        let offline = await makeManager().localFallbackEntitlements(for: [])
+        XCTAssertEqual(Set(offline.keys), ["web"])
+    }
+
+    func testInterruptedBackendReplacementPreservesOldSwiftSourcesUntilSuccess() async throws {
+        let key = "qonversion.keys.entitlements"
+        let old = ["premium": serverEntitlement(id: "premium"), "web": webEntitlement(id: "web")]
+        try storage.set(old, forKey: key)
+        try storage.set(["premium": "t1"], forKey: TransactionAccess.localGrantsKey)
+        storage.set(double: Date().timeIntervalSince1970, forKey: "qonversion.keys.entitlementsTimestamp")
+        let original = try XCTUnwrap(storage.data(forKey: key))
+
+        service.entitlementsResult = [Qonversion.Entitlement(
+            id: "new", active: true, source: .appStore, expirationDate: Date(timeIntervalSince1970: .infinity)
+        )]
+        _ = try await manager.entitlements()
+        XCTAssertEqual(storage.data(forKey: key), original)
+        TransactionAccess(localStorage: storage).reject("t1")
+        let offline = await makeManager().localFallbackEntitlements(for: [])
+        XCTAssertEqual(Set(offline.keys), ["web"])
+
+        // A complete backend answer owns the same permission independently.
+        service.entitlementsResult = [serverEntitlement(id: "premium")]
+        _ = try await makeManager().entitlements()
+        let fresh = try await makeManager().entitlements()
+        XCTAssertEqual(service.entitlementsCalls.count, 2)
+        XCTAssertEqual(Set(fresh.keys), ["premium"])
+        let relaunched = await makeManager().localFallbackEntitlements(for: [])
+        XCTAssertEqual(Set(relaunched.keys), ["premium"])
     }
 
     func testQueuedRestoreDoesNotGrantUnknownPurchaseAfterSwitchButAnAcknowledgementDoes() async {
