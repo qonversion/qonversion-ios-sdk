@@ -46,26 +46,19 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
 
     private let backgroundNotificationName: Notification.Name
 
-    /// Reads the AdServices attribution token. Throwing means "not right now"
-    /// — the caller retries; nil means this platform has no token to give.
+    /// Nil means this platform has no attribution token.
     typealias AttributionTokenReader = @Sendable () throws -> String?
+    typealias AttributionScheduler = @Sendable (TimeInterval, @escaping @Sendable () async -> Void) -> Void
 
-    /// When and how often the attribution token is read. ObjC parity: the read
-    /// happens off the caller's thread, a moment after launch, and a transient
-    /// AdServices failure costs a retry rather than the token.
-    struct AppleSearchAdsSchedule: Sendable {
-        let initialDelay: TimeInterval
-        let retryDelay: TimeInterval
-        let maxAttempts: Int
-
-        static let production = AppleSearchAdsSchedule(initialDelay: 5, retryDelay: 5, maxAttempts: 3)
-    }
+    private static let attributionAttemptDelays: [TimeInterval] = [5, 30, 120, 600]
+    private static let unconditionalAttributionDelay: TimeInterval = 360
 
     /// The characters the production value contract refuses.
     private static let forbiddenValueCharacters = CharacterSet(charactersIn: "\n\r\"'")
 
     private let attributionTokenReader: AttributionTokenReader
-    private let appleSearchAdsSchedule: AppleSearchAdsSchedule
+    private let scheduleAttribution: AttributionScheduler
+    private var unconditionalAttributionScheduled = false
 
     /// Kept so the observer can be removed: a token-less registration lives
     /// as long as the process does, even after the manager is gone.
@@ -92,10 +85,10 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
         notificationCenter: NotificationCenter = .default,
         backgroundNotificationName: Notification.Name = UserPropertiesManager.backgroundNotificationName,
         attributionTokenReader: @escaping AttributionTokenReader = UserPropertiesManager.adServicesAttributionToken,
-        appleSearchAdsSchedule: AppleSearchAdsSchedule = .production
+        scheduleAttribution: @escaping AttributionScheduler = UserPropertiesManager.scheduleAttributionAfterDelay
     ) {
         self.attributionTokenReader = attributionTokenReader
-        self.appleSearchAdsSchedule = appleSearchAdsSchedule
+        self.scheduleAttribution = scheduleAttribution
         self.requestProcessor = requestProcessor
         self.propertiesStorage = propertiesStorage
         self.delayCalculator = delayCalculator
@@ -204,17 +197,35 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
     }
 
     func collectAppleSearchAdsAttribution() {
-        let read: AttributionTokenReader = attributionTokenReader
-        let schedule: AppleSearchAdsSchedule = appleSearchAdsSchedule
+        scheduleAttributionAttempt(index: 0)
 
-        // The SDK documents this call for didFinishLaunchingWithOptions, so it
-        // returns at once: the AdServices read is blocking, goes to the
-        // network, and would otherwise stall the launch on the caller's thread.
-        Task { [weak self] in
-            await self?.collectAppleSearchAdsToken(reading: read, on: schedule)
+        stateLock.lock()
+        let needsUnconditionalAttempt = !unconditionalAttributionScheduled
+        unconditionalAttributionScheduled = true
+        stateLock.unlock()
+
+        if needsUnconditionalAttempt {
+            scheduleAttribution(Self.unconditionalAttributionDelay) { [weak self] in
+                _ = await self?.attributionAttemptNeedsRetry()
+            }
         }
     }
-    
+
+    @Sendable
+    private static func scheduleAttributionAfterDelay(_ delay: TimeInterval, action: @escaping @Sendable () async -> Void) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
+            Task { await action() }
+        }
+    }
+
+    private func scheduleAttributionAttempt(index: Int) {
+        guard Self.attributionAttemptDelays.indices.contains(index) else { return }
+        scheduleAttribution(Self.attributionAttemptDelays[index]) { [weak self] in
+            guard let self, await self.attributionAttemptNeedsRetry() else { return }
+            self.scheduleAttributionAttempt(index: index + 1)
+        }
+    }
+
     func userProperties() async throws -> Qonversion.UserProperties {
         try await userManager.obtainUser()
 
@@ -469,27 +480,37 @@ extension UserPropertiesManager: UserChangedObserver {
 
 extension UserPropertiesManager {
 
-    /// Waits out the schedule's delay, then reads the token, retrying a
-    /// transient AdServices failure up to the attempt budget. ObjC parity:
-    /// the token is not available the instant the app launches.
-    func collectAppleSearchAdsToken(reading read: @escaping AttributionTokenReader, on schedule: AppleSearchAdsSchedule) async {
-        var delay: TimeInterval = schedule.initialDelay
-        for _ in 0..<max(schedule.maxAttempts, 1) {
-            if delay > 0 {
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+    private func attributionAttemptNeedsRetry() async -> Bool {
+        let requestedAt = Date().timeIntervalSince1970
+        let token: String
+        do {
+            guard let value = try await readAttributionToken(attributionTokenReader) else {
+                logger.warning(LoggerInfoMessages.unableToCollectAppleSearchAdsAttribution.rawValue)
+                return false
             }
-            guard !Task.isCancelled else { return }
+            guard !value.isEmpty else { return true }
+            token = value
+        } catch {
+            logger.error("\(LoggerInfoMessages.failedToCollectAppleSearchAdsAttribution.rawValue) \(error)")
+            // AAAttribution's networkError and internalError are transient.
+            let code = (error as NSError).code
+            return code == 1 || code == 2
+        }
 
-            let requestedAt: TimeInterval = Date().timeIntervalSince1970
-            do {
-                guard let token: String = try await readAttributionToken(read), !token.isEmpty else {
-                    return logger.warning(LoggerInfoMessages.unableToCollectAppleSearchAdsAttribution.rawValue)
-                }
-
-                return processRequest(with: token, requestedAt: requestedAt)
-            } catch {
-                logger.error("\(LoggerInfoMessages.failedToCollectAppleSearchAdsAttribution.rawValue) \(error)")
-                delay = schedule.retryDelay
+        do {
+            try await sendAppleSearchAdsToken(token, requestedAt: requestedAt)
+            logger.info(LoggerInfoMessages.appleSearchAdsAttributionRequestSucceeded.rawValue)
+            return false
+        } catch {
+            logger.error("\(LoggerInfoMessages.appleSearchAdsAttributionRequestFailed.rawValue) \(error)")
+            guard let requestError = error as? QonversionError,
+                  requestError.type == .networkConnectionFailed,
+                  let transportError = requestError.error as? URLError else { return false }
+            switch transportError.code {
+            case .notConnectedToInternet, .callIsActive, .networkConnectionLost, .dataNotAllowed, .timedOut:
+                return true
+            default:
+                return false
             }
         }
     }
@@ -508,18 +529,6 @@ extension UserPropertiesManager {
         }
     }
 
-    func processRequest(with token: String, requestedAt: TimeInterval = Date().timeIntervalSince1970) {
-        Task { [weak self] in
-            guard let self else { return }
-            do {
-                try await self.sendAppleSearchAdsToken(token, requestedAt: requestedAt)
-                self.logger.info(LoggerInfoMessages.appleSearchAdsAttributionRequestSucceeded.rawValue)
-            } catch {
-                self.logger.error("\(LoggerInfoMessages.appleSearchAdsAttributionRequestFailed.rawValue) \(error)")
-            }
-        }
-    }
-
     /// `requested_at` must be the moment the token was obtained: the backend
     /// matches it against the attribution window.
     func sendAppleSearchAdsToken(_ token: String, requestedAt: TimeInterval = Date().timeIntervalSince1970) async throws {
@@ -532,11 +541,8 @@ extension UserPropertiesManager {
         do {
             try await userManager.obtainUser()
         } catch {
-            // The request is sent anyway. An offline launch is exactly the
-            // attribution window ASA exists for, the token is minted once per
-            // install and is never re-readable, and the only durable place it
-            // can wait is the offline replay queue — which RequestProcessor
-            // fills from requests it could not deliver.
+            // The attribution request can still be submitted for the persisted
+            // uid and queued for replay if the transport remains unavailable.
             logger.warning("Failed to obtain user before sending the Apple Search Ads token: " + error.message)
         }
 

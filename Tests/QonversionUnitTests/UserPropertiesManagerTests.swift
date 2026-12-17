@@ -530,15 +530,11 @@ final class UserPropertiesManagerTests: XCTestCase {
         private let lock = NSLock()
         private var count = 0
         private var onMainThread = 0
-        var expectation: XCTestExpectation?
-
         func record() {
             lock.lock()
+            defer { lock.unlock() }
             count += 1
             if Thread.isMainThread { onMainThread += 1 }
-            let fulfilment: XCTestExpectation? = expectation
-            lock.unlock()
-            fulfilment?.fulfill()
         }
 
         var reads: Int {
@@ -554,8 +550,33 @@ final class UserPropertiesManagerTests: XCTestCase {
         }
     }
 
+    private final class AttributionSchedule: @unchecked Sendable {
+        typealias Action = @Sendable () async -> Void
+        private let lock = NSLock()
+        private var entries: [(delay: TimeInterval, action: Action)] = []
+
+        var delays: [TimeInterval] {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries.map(\.delay)
+        }
+
+        func schedule(_ delay: TimeInterval, action: @escaping Action) {
+            lock.lock()
+            defer { lock.unlock() }
+            entries.append((delay, action))
+        }
+
+        func take(_ delay: TimeInterval) throws -> Action {
+            lock.lock()
+            defer { lock.unlock() }
+            let index = try XCTUnwrap(entries.firstIndex { $0.delay == delay })
+            return entries.remove(at: index).action
+        }
+    }
+
     private func makeAppleSearchAdsManager(
-        schedule: UserPropertiesManager.AppleSearchAdsSchedule,
+        schedule: AttributionSchedule,
         reader: @escaping UserPropertiesManager.AttributionTokenReader
     ) -> UserPropertiesManager {
         UserPropertiesManager(
@@ -567,66 +588,90 @@ final class UserPropertiesManagerTests: XCTestCase {
             integrationsInfoCollector: integrationsCollector,
             logger: LoggerWrapper(),
             attributionTokenReader: reader,
-            appleSearchAdsSchedule: schedule
+            scheduleAttribution: { delay, action in schedule.schedule(delay, action: action) }
         )
     }
 
-    func testTheAttributionTokenIsReadOffTheCallersThreadAfterADelay() {
-        // The SDK documents this call for application(_:didFinishLaunchingWithOptions:).
-        // AdServices goes to the network, so reading it on that thread stalls
-        // the launch for as long as the request takes to time out.
+    func testAttributionReadsOffMainAndMakesOneDelayedAttemptEvenAfterSuccess() async throws {
         let recorder = AttributionReadRecorder()
-        recorder.expectation = expectation(description: "the attribution token is read")
-        let schedule = UserPropertiesManager.AppleSearchAdsSchedule(initialDelay: 0.05, retryDelay: 0.05, maxAttempts: 3)
-        let asaManager: UserPropertiesManager = makeAppleSearchAdsManager(schedule: schedule) {
+        let schedule = AttributionSchedule()
+        let manager = makeAppleSearchAdsManager(schedule: schedule) {
             recorder.record()
-            return "attribution-token"
+            return "token-\(recorder.reads)"
         }
-        requestProcessor.results = [EmptyApiResponse()]
+        requestProcessor.results = [EmptyApiResponse(), EmptyApiResponse()]
 
-        asaManager.collectAppleSearchAdsAttribution()
+        DispatchQueue.concurrentPerform(iterations: 4) { _ in manager.collectAppleSearchAdsAttribution() }
+        XCTAssertEqual(recorder.reads, 0)
+        XCTAssertEqual(schedule.delays.sorted(), [5, 5, 5, 5, 360])
 
-        XCTAssertEqual(recorder.reads, 0, "the caller must not pay for the read")
-        wait(for: [recorder.expectation!], timeout: 5)
+        try await schedule.take(5)()
+        try await schedule.take(360)()
         XCTAssertEqual(recorder.mainThreadReads, 0)
+        XCTAssertEqual(attributionRequestTokens(), ["token-1", "token-2"])
+        XCTAssertEqual(schedule.delays, [5, 5, 5])
     }
 
-    func testATransientAttributionFailureIsRetried() async throws {
-        // Right after a launch AdServices commonly answers with a network
-        // error; a single attempt loses a token that is minted once per install.
+    func testAttributionRetriesTransientTokenErrorsAndEmptyTokensWithinTheLadder() async throws {
         let recorder = AttributionReadRecorder()
-        let schedule = UserPropertiesManager.AppleSearchAdsSchedule(initialDelay: 0, retryDelay: 0, maxAttempts: 3)
-        let asaManager: UserPropertiesManager = makeAppleSearchAdsManager(schedule: schedule) {
+        let schedule = AttributionSchedule()
+        let manager = makeAppleSearchAdsManager(schedule: schedule) {
             recorder.record()
-            guard recorder.reads > 2 else { throw MockError.stubbed }
-            return "attribution-token"
+            switch recorder.reads {
+            case 1: throw NSError(domain: "AdServices", code: 1)
+            case 2: throw NSError(domain: "AdServices", code: 2)
+            default: return ""
+            }
         }
-        requestProcessor.results = [EmptyApiResponse()]
+        manager.collectAppleSearchAdsAttribution()
 
-        asaManager.collectAppleSearchAdsAttribution()
-
-        await waitUntil { self.requestProcessor.processedRequests.count == 1 }
-        XCTAssertEqual(recorder.reads, 3)
-        guard case let .appleSearchAds(_, _, body, _) = try XCTUnwrap(requestProcessor.processedRequests.first) else {
-            return XCTFail("Expected an .appleSearchAds request")
+        for delay: TimeInterval in [5, 30, 120, 600, 360] {
+            try await schedule.take(delay)()
         }
-        XCTAssertEqual(body["token"] as? String, "attribution-token")
-    }
-
-    func testTheAttributionReadStopsAtItsAttemptBudget() async {
-        let recorder = AttributionReadRecorder()
-        let schedule = UserPropertiesManager.AppleSearchAdsSchedule(initialDelay: 0, retryDelay: 0, maxAttempts: 3)
-        let asaManager: UserPropertiesManager = makeAppleSearchAdsManager(schedule: schedule) {
-            recorder.record()
-            throw MockError.stubbed
-        }
-
-        asaManager.collectAppleSearchAdsAttribution()
-
-        await waitUntil { recorder.reads >= 3 }
-        try? await Task.sleep(nanoseconds: 200_000_000)
-        XCTAssertEqual(recorder.reads, 3, "an unbounded retry loop would keep polling AdServices for the whole session")
+        XCTAssertTrue(schedule.delays.isEmpty)
+        XCTAssertEqual(recorder.reads, 5)
         XCTAssertTrue(requestProcessor.processedRequests.isEmpty)
+    }
+
+    func testAttributionDoesNotRetryUnavailablePlatformsOrPermanentReadErrors() async throws {
+        let recorder = AttributionReadRecorder()
+        let schedule = AttributionSchedule()
+        let manager = makeAppleSearchAdsManager(schedule: schedule) {
+            recorder.record()
+            if recorder.reads == 1 { throw NSError(domain: "AdServices", code: 3) }
+            return nil
+        }
+        manager.collectAppleSearchAdsAttribution()
+        manager.collectAppleSearchAdsAttribution()
+
+        try await schedule.take(5)()
+        try await schedule.take(5)()
+        XCTAssertEqual(schedule.delays, [360])
+        XCTAssertTrue(requestProcessor.processedRequests.isEmpty)
+    }
+
+    func testAttributionReadsANewTokenAfterTransportFailureAndStopsAfterServerRefusal() async throws {
+        let recorder = AttributionReadRecorder()
+        let schedule = AttributionSchedule()
+        let manager = makeAppleSearchAdsManager(schedule: schedule) {
+            recorder.record()
+            return "token-\(recorder.reads)"
+        }
+        requestProcessor.results = [QonversionError(type: .networkConnectionFailed, error: URLError(.timedOut)),
+                                    QonversionError(type: .invalidRequest)]
+        manager.collectAppleSearchAdsAttribution()
+
+        try await schedule.take(5)()
+        try await schedule.take(30)()
+        XCTAssertEqual(attributionRequestTokens(), ["token-1", "token-2"])
+        XCTAssertEqual(schedule.delays, [360])
+    }
+
+    private func attributionRequestTokens() -> [String] {
+        requestProcessor.processedRequests.compactMap { request in
+            guard case let .appleSearchAds(_, _, body, _) = request else { return nil }
+            return body["token"] as? String
+        }
     }
 
     func testAppleSearchAdsTokenIsSentAfterTheUserGateAndAcceptsAnEmptyAcknowledgement() async throws {
@@ -651,7 +696,7 @@ final class UserPropertiesManagerTests: XCTestCase {
         // An offline launch is exactly the attribution window ASA exists for.
         // The queue that survives it is filled by RequestProcessor from the
         // requests it could not deliver — a request never built never gets
-        // there, and the token cannot be read a second time.
+        // there.
         userManager.error = MockError.stubbed
         requestProcessor.results = [EmptyApiResponse()]
 
