@@ -161,11 +161,11 @@ enum EntitlementsCalculator {
         return result
     }
 
-    /// Whether the candidate grants access at least as long as the current
-    /// one: a nil expiration is a lifetime grant and outlasts any date.
+    /// Whether the candidate lasts strictly longer. Two lifetime grants expire
+    /// at the same time, so the existing entitlement keeps its billing history.
     static func outlasts(_ candidate: Qonversion.Entitlement, _ current: Qonversion.Entitlement) -> Bool {
         switch (candidate.expirationDate, current.expirationDate) {
-        case (nil, _):
+        case (nil, .some):
             return true
         case (_, nil):
             return false

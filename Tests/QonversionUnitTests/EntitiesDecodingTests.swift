@@ -451,6 +451,16 @@ final class EntitiesDecodingTests: XCTestCase {
         XCTAssertEqual(transaction.type, .trialStarted)
     }
 
+    func testAMalformedHistoryRowPreservesTheOtherEntitlementTransactions() throws {
+        let json = #"""
+        {"id":"premium","is_active":true,"store_transactions":[
+            {"transaction_id":"first"}, null, {"transaction_id":"last"}
+        ]}
+        """#
+        let entitlement = try decode(Qonversion.Entitlement.self, json)
+        XCTAssertEqual(entitlement.transactions.map(\.transactionId), ["first", "last"])
+    }
+
     func testStoreTransactionDecodesTheRealWireVocabulary() throws {
         // The exact strings the backend writes into store_transactions.
         let types: [(wire: String, expected: Qonversion.Entitlement.StoreTransaction.TransactionType)] = [

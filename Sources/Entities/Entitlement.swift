@@ -365,7 +365,11 @@ extension Qonversion {
             firstPurchaseDate = container.decodeTolerantDate(forKey: .firstPurchase)
             lastPurchaseDate = container.decodeTolerantDate(forKey: .lastPurchase)
             autoRenewDisableDate = container.decodeTolerantDate(forKey: .autoRenewDisable)
-            transactions = (try? container.decodeIfPresent([StoreTransaction].self, forKey: .storeTransactions)) ?? []
+            if var history = try? container.nestedUnkeyedContainer(forKey: .storeTransactions) {
+                transactions = (try? LossyArray.decode(StoreTransaction.self, from: &history)) ?? []
+            } else {
+                transactions = []
+            }
         }
 
         public func encode(to encoder: Encoder) throws {

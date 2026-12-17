@@ -181,7 +181,8 @@ final class LegacyEntitlementsMigrationTests: XCTestCase {
             "a": LegacyArchivedEntitlement(entitlementID: "a", isActive: true, renewState: -1, source: -1),
             "b": LegacyArchivedEntitlement(entitlementID: "b", isActive: true, renewState: 0, source: 1),
             "c": LegacyArchivedEntitlement(entitlementID: "c", isActive: true, renewState: 1, source: 2),
-            "d": LegacyArchivedEntitlement(entitlementID: "d", isActive: false, renewState: 3, source: 4)
+            "d": LegacyArchivedEntitlement(entitlementID: "d", isActive: false, renewState: 3, source: 4),
+            "e": LegacyArchivedEntitlement(entitlementID: "e", isActive: true, source: 5)
         ]
         legacyDefaults.set(try legacyArchive(of: root), forKey: legacyEntitlementsKey)
 
@@ -199,6 +200,7 @@ final class LegacyEntitlementsMigrationTests: XCTestCase {
         XCTAssertEqual(migrated["d"]?.source, .manual)
         XCTAssertEqual(migrated["d"]?.renewState, .billingIssue)
         XCTAssertEqual(migrated["d"]?.active, false)
+        XCTAssertEqual(migrated["e"]?.source, .paddle)
     }
 
     func testAnEntitlementWithoutItsOwnIdTakesTheDictionaryKey() throws {

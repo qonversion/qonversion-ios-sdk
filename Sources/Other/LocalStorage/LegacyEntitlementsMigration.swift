@@ -309,7 +309,7 @@ final class LegacyArchivedEntitlement: NSObject, NSCoding {
     }
 
     /// QONEntitlementSource: unknown -1, appStore 1, playStore 2, stripe 3,
-    /// manual 4 (there is no 0).
+    /// manual 4, Paddle 5 (there is no 0).
     static func source(from raw: Int) -> Qonversion.Entitlement.Source {
         switch raw {
         case 1:
@@ -320,6 +320,8 @@ final class LegacyArchivedEntitlement: NSObject, NSCoding {
             return .stripe
         case 4:
             return .manual
+        case 5:
+            return .paddle
         default:
             return .unknown
         }
