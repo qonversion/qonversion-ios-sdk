@@ -478,7 +478,7 @@ final class UserManagerTests: XCTestCase {
         _ = try await manager.identify("external_1")
         service.userResult = try makeUser(id: ownerUid)
 
-        try await manager.switchToUser(with: ownerUid)
+        try await manager.switchToUser(with: ownerUid, from: manager.identitySnapshot)
 
         XCTAssertNil(storage.string(forKey: identityStorageKey),
                      "the previous user's identity must not survive a switch that did not carry one")
@@ -492,13 +492,77 @@ final class UserManagerTests: XCTestCase {
         _ = try await manager.obtainUser()
         _ = try await manager.identify("external_1")
         service.userResult = try makeUser(id: ownerUid)
-        try await manager.switchToUser(with: ownerUid)
+        try await manager.switchToUser(with: ownerUid, from: manager.identitySnapshot)
 
         _ = try await manager.identify("external_1")
 
         XCTAssertEqual(service.identityCalls.count, 2, "the identify must reach the backend, not answer from the previous user's identity")
         XCTAssertEqual(service.createIdentityCalls.last?.userId, ownerUid, "the external id must be linked to the user the switch landed on")
         XCTAssertEqual(storage.string(forKey: identityStorageKey), "external_1")
+    }
+
+    func testRestoreOwnerCannotReplaceAnIdentityLinkedWhileItsReportWasInFlight() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        let reportedUnder = await manager.identitySnapshot
+        _ = try await manager.identify("host-account")
+
+        do {
+            try await manager.switchToUser(with: ownerUid, from: reportedUnder)
+            XCTFail("The owner was resolved for a session that the host has since identified")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .cancelled)
+        }
+        XCTAssertEqual(config.userId, anonUid)
+        XCTAssertEqual(storage.string(forKey: identityStorageKey), "host-account")
+    }
+
+    func testIdentityLinkedDuringOwnerSwitchHandoffKeepsTheHostAccount() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        let reportedUnder = await manager.identitySnapshot
+        let gate = AsyncGate()
+        let handoff = SuspendingUserChangeObserver(gate: gate)
+        notifier.add(observer: handoff)
+
+        async let ownerSwitch: Void = manager.switchToUser(with: ownerUid, from: reportedUnder)
+        await waitUntil { handoff.didStart }
+        _ = try? await manager.identify("host-account")
+        await gate.open()
+
+        do {
+            try await ownerSwitch
+            XCTFail("An older owner switch must not undo the host's identify")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .cancelled)
+        }
+        XCTAssertEqual(config.userId, anonUid)
+        XCTAssertEqual(storage.string(forKey: identityStorageKey), "host-account")
+    }
+
+    func testOwnerFetchFinishingAfterIdentifyPreservesTheNewIdentityRecord() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        let reportedUnder = await manager.identitySnapshot
+        let gate = AsyncGate()
+        service.userResult = try makeUser(id: ownerUid)
+        service.onUser = { await gate.wait() }
+
+        async let ownerSwitch: Void = manager.switchToUser(with: ownerUid, from: reportedUnder)
+        await waitUntil { self.service.userCallsCount == 1 }
+        service.createUserResult = try makeUser(id: ownerUid)
+        let identified = try? await manager.identify("host-account")
+        XCTAssertEqual(identified?.identityId, "host-account")
+        await gate.open()
+
+        do {
+            try await ownerSwitch
+            XCTFail("The older user response must not overwrite the new identity")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .cancelled)
+        }
+        let persisted = try storage.object(forKey: userStorageKey, dataType: Qonversion.User.self)
+        XCTAssertEqual(persisted?.identityId, "host-account")
     }
 
     func testUserInfoRacingLogoutDoesNotAnswerWithThePreviousIdentitysUser() async throws {

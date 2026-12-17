@@ -47,6 +47,7 @@ final class PurchasesManagerTests: XCTestCase {
         entitlements: EntitlementsManagerInterface? = nil
     ) -> PurchasesManager {
         config.launchMode = launchMode
+        userManager.identityUserId = { [config = self.config!] in config.userId }
         return PurchasesManager(
             purchasesService: service,
             storeKitFacade: facade,

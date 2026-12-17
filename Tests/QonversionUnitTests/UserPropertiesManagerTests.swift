@@ -827,7 +827,8 @@ private final class GatedUserManager: UserManagerInterface, @unchecked Sendable 
 
     func awaitUserStability() async throws {}
 
-    func switchToUser(with uid: String) async throws {}
+    var identitySnapshot: UserIdentitySnapshot { UserIdentitySnapshot(userId: user?.id ?? "", revision: 0) }
+    func switchToUser(with uid: String, from session: UserIdentitySnapshot) async throws {}
 
     func userInfo() async throws -> Qonversion.User {
         throw MockError.noStub

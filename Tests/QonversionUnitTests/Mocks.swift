@@ -861,7 +861,13 @@ final class MockUserManager: UserManagerInterface {
     private(set) var switchedToUserIds: [String] = []
     var onSwitchToUser: ((String) -> Void)?
 
-    func switchToUser(with uid: String) async throws {
+    var identityUserId: (() -> String)?
+    var identitySnapshot: UserIdentitySnapshot {
+        UserIdentitySnapshot(userId: identityUserId?() ?? user?.id ?? "", revision: 0)
+    }
+
+    func switchToUser(with uid: String, from session: UserIdentitySnapshot) async throws {
+        guard identitySnapshot == session else { throw CancellationError() }
         switchedToUserIds.append(uid)
         if let error { throw error }
         onSwitchToUser?(uid)

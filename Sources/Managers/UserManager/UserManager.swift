@@ -37,6 +37,13 @@ actor UserManager: UserManagerInterface {
     /// after the bump belongs to the previous session and must not touch
     /// the state of the new one.
     private var sessionGeneration = 0
+    // A restore report must yield to host identity changes, including one
+    // that links an external id without changing the Qonversion uid.
+    private var identityRevision = 0
+
+    var identitySnapshot: UserIdentitySnapshot {
+        UserIdentitySnapshot(userId: internalConfig.userId, revision: identityRevision)
+    }
 
     fileprivate struct PipelineOutcome: Sendable {
         let user: Qonversion.User
@@ -98,6 +105,7 @@ actor UserManager: UserManagerInterface {
             }
         }
 
+        identityRevision += 1
         let flightId = UUID()
         // The branch decision and the pending-identity registration happen
         // synchronously in THIS actor turn: a pipeline started by a concurrent
@@ -141,6 +149,7 @@ actor UserManager: UserManagerInterface {
         // pending) at logout time must never settle afterwards — even when
         // the uid has not moved yet, which is exactly the first-identify case.
         sessionGeneration += 1
+        identityRevision += 1
         pipeline?.cancel()
         pipeline = nil
         pendingIdentityExternalId = nil
@@ -182,11 +191,11 @@ actor UserManager: UserManagerInterface {
         userChangesNotifier.notifyUserChanged()
     }
 
-    func switchToUser(with uid: String) async throws {
-        guard uid != internalConfig.userId else { return }
-
+    func switchToUser(with uid: String, from session: UserIdentitySnapshot) async throws {
         do {
-            try await switchUser(to: uid)
+            guard session == identitySnapshot, identifyInFlight == nil else { throw CancellationError() }
+            guard uid != internalConfig.userId else { return }
+            try await switchUser(to: uid, ownerSession: session)
         } catch {
             throw error.classifiedForPublicAPI
         }
@@ -435,15 +444,15 @@ private extension UserManager {
     /// Switches the SDK to another Qonversion user (identity owner). The
     /// identity that caused the switch is persisted WITH the uid: a throwing
     /// user fetch must not leave the new uid stored without its identity.
-    func switchUser(to uid: String, identityExternalId: String? = nil) async throws {
+    func switchUser(to uid: String, identityExternalId: String? = nil, ownerSession: UserIdentitySnapshot? = nil) async throws {
         let generation: Int = sessionGeneration
+        let outgoingUid = internalConfig.userId
 
         // Data queued under the outgoing uid leaves before the swap; the
         // request path reads the uid at send time, so afterwards it is too late.
         await userChangesNotifier.notifyUserWillChange()
-        // A logout landed while the flush was running: the switch belongs to
-        // the session the host just ended.
-        guard generation == sessionGeneration else { throw CancellationError() }
+        try ensureSameSession(generation: generation, uid: outgoingUid)
+        if let ownerSession, ownerSession != identitySnapshot { throw CancellationError() }
 
         internalConfig.userId = uid
         localStorage.set(string: uid, forKey: UserServiceStorageKeys.userIdKey.rawValue)
@@ -460,9 +469,8 @@ private extension UserManager {
         userChangesNotifier.notifyUserChanged()
 
         let user: Qonversion.User = try await userService.user()
-        // A logout landed while the user was loading: caching it now would
-        // resurrect the session the host just ended.
-        guard generation == sessionGeneration else { throw CancellationError() }
+        try ensureSameSession(generation: generation, uid: uid)
+        if let ownerSession, ownerSession.revision != identityRevision { throw CancellationError() }
 
         cachedUser = user
         persist(user)

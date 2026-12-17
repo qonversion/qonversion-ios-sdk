@@ -492,7 +492,8 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         // AppStore.sync() opens is a window in which a concurrent logout/identify
         // may move the uid — reporting under the pre-sync snapshot would echo a
         // uid the SDK has already left and resurrect that session.
-        let userId: String = userIdProvider.getUserId()
+        let reportSession = await userManager.identitySnapshot
+        let userId = reportSession.userId
 
         // Production rule: only the latest transaction per product participates.
         // The revocations stay in: the offline calculation below must see the
@@ -544,7 +545,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             let owned = latest.filter { ownerByProduct[$0.productId] == resolvedOwnerUserId }
             ownerFallback = await entitlementsManager.storeEntitlements(for: owned)
         }
-        await switchToOwnerIfNeeded(resolvedOwnerUserId, reportedUnder: userId)
+        await switchToOwnerIfNeeded(resolvedOwnerUserId, reportedUnder: reportSession)
 
         if let reportFailure, !reportFailure.allowsLocalEntitlementsFallback {
             throw QonversionError(type: .restoreFailed, message: nil, error: reportFailure)
@@ -592,21 +593,19 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     /// backend resolves the owner and the SDK follows it (production parity).
     /// Host-initiated paths only: an automatic report never moves the uid, no
     /// matter who the backend resolved the purchase to.
-    private func switchToOwnerIfNeeded(_ ownerUserId: String?, reportedUnder reportUserId: String) async {
-        // An empty owner id would wipe the session (ObjC guards result.uid.length).
-        guard let ownerUserId, !ownerUserId.isEmpty else { return }
-
-        let currentUserId: String = userIdProvider.getUserId()
-        guard ownerUserId != currentUserId else { return }
-        // The host moved the user while the reports were in flight; identify()
-        // does not bump the session generation, so nothing else would stop this
-        // switch from overriding a decision the host made later.
-        guard currentUserId == reportUserId else { return }
+    @discardableResult
+    private func switchToOwnerIfNeeded(_ ownerUserId: String?, reportedUnder session: UserIdentitySnapshot) async -> Bool {
+        guard let ownerUserId, !ownerUserId.isEmpty, ownerUserId != session.userId else { return true }
 
         do {
-            try await userManager.switchToUser(with: ownerUserId)
+            try await userManager.switchToUser(with: ownerUserId, from: session)
+            return true
+        } catch where error.isCancellation {
+            return false
         } catch {
             logger.error("Failed to switch to the transactions owner: " + error.message)
+            // Loading the owner can fail after its uid was already committed.
+            return userIdProvider.getUserId() == ownerUserId
         }
     }
 
@@ -797,7 +796,8 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             return false
         }
 
-        let userId = userIdProvider.getUserId()
+        let reportSession = await userManager.identitySnapshot
+        let userId = reportSession.userId
 
         // A revocation is not a purchase, and it must not take its product's
         // slot away from the transaction that paid for it.
@@ -831,9 +831,10 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
 
         // The uid moved while the reports were in flight — the owner switch and
         // the install-global flag belong to the session that started this run.
-        guard userIdProvider.getUserId() == userId else { return false }
+        guard await userManager.identitySnapshot == reportSession else { return false }
 
-        await switchToOwnerIfNeeded(resolvedOwnerUserId, reportedUnder: userId)
+        guard await switchToOwnerIfNeeded(resolvedOwnerUserId, reportedUnder: reportSession) else { return false }
+        guard await userManager.identitySnapshot.revision == reportSession.revision else { return false }
 
         // The store sync reached the backend: the next answer must not come
         // from the window opened before it.

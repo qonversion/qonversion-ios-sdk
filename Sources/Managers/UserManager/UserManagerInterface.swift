@@ -5,6 +5,13 @@
 
 import Foundation
 
+/// The account a purchase report was sent under. An identify can link a new
+/// external identity while keeping the same Qonversion uid.
+struct UserIdentitySnapshot: Equatable, Sendable {
+    let userId: String
+    let revision: Int
+}
+
 /// Owns the user lifecycle: single-flight creation, identity linking, logout.
 ///
 /// `obtainUser()` is the gate every data-sending flow (properties, purchases,
@@ -41,7 +48,9 @@ protocol UserManagerInterface {
 
     /// Switches the SDK to another Qonversion user (e.g. the resolved owner
     /// of restored transactions) and invalidates the user-scoped caches.
-    func switchToUser(with uid: String) async throws
+    func switchToUser(with uid: String, from session: UserIdentitySnapshot) async throws
+
+    var identitySnapshot: UserIdentitySnapshot { get async }
 
     /// Returns up-to-date info about the current user from the backend.
     func userInfo() async throws -> Qonversion.User
