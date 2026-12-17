@@ -35,11 +35,15 @@ jobs:
         run: |
           : "${QON_CONTRACT_BASE_URL:?Configure the staging gateway URL}"
           : "${QON_CONTRACT_API_KEY:?Configure the staging fixture project key}"
-          swift test --filter QonversionContractTests --xunit-output contract-results.xml
-          python3 - <<'PYTHON'
-          import xml.etree.ElementTree as ET
-          cases = ET.parse("contract-results.xml").findall(".//testcase")
-          if not cases or any(case.find("skipped") is not None for case in cases):
+          set -o pipefail
+          swift test --filter QonversionContractTests 2>&1 | tee "$RUNNER_TEMP/contract-tests.log"
+          python3 - "$RUNNER_TEMP/contract-tests.log" <<'PYTHON'
+          from pathlib import Path
+          import re
+          import sys
+          log = Path(sys.argv[1]).read_text()
+          passed = re.findall(r"^Test Case .* passed \(", log, re.MULTILINE)
+          if not passed or re.search(r"^Test Case .* skipped \(", log, re.MULTILINE):
               raise SystemExit("Expected the staging contract suite to execute without skips")
-          print(f"Executed {len(cases)} staging contract tests")
+          print(f"Passed {len(passed)} staging contract tests")
           PYTHON
