@@ -502,12 +502,15 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         let reportable: [Qonversion.Transaction] = EntitlementsCalculator.latestTransactionsPerProduct(restored.filter { $0.revocationDate == nil })
 
         var resolvedOwnerUserId: String?
+        var ownerByProduct: [String: String] = [:]
+        var reportFailure: Error?
         do {
             for transaction in reportable {
                 do {
                     let ownerUserId: String? = try await reportHostInitiated(transaction, userId: userId, trigger: .restore)
                     if let ownerUserId, !ownerUserId.isEmpty, ownerUserId != userId {
                         resolvedOwnerUserId = ownerUserId
+                        ownerByProduct[transaction.productId] = ownerUserId
                     }
                 } catch {
                     // A verdict on one transaction is not a verdict on the
@@ -528,34 +531,34 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                 }
             }
         } catch {
-            // The local catalog is only intact before the switch — a user change
-            // wipes it, so compute the fallback while the products still exist.
-            let fallback: [String: Qonversion.Entitlement]? = error.allowsLocalEntitlementsFallback ? await entitlementsManager.localFallbackEntitlements(for: latest) : nil
-            // A later report failing cannot discard an owner an earlier report
-            // already resolved — the switch happens before the error becomes a
-            // result (ObjC follows the owner the moment the backend names it).
-            await switchToOwnerIfNeeded(resolvedOwnerUserId, reportedUnder: userId)
-            if let fallback {
-                return fallback
-            }
-            throw QonversionError(type: .restoreFailed, message: nil, error: error)
+            reportFailure = error
         }
 
-        // Capture the local fallback before the switch wipes the catalog; only a
-        // resolved owner switches, so without one this stays nil and costs nothing.
-        let preSwitchFallback: [String: Qonversion.Entitlement]? = resolvedOwnerUserId == nil ? nil : await entitlementsManager.localFallbackEntitlements(for: latest)
+        // A user switch clears the catalog. Only transactions the backend
+        // assigned to this owner can carry grants across it. Cached grants
+        // (including manual and Stripe access) belong to the outgoing uid.
+        var ownerFallback: [String: Qonversion.Entitlement]?
+        if let resolvedOwnerUserId, reportFailure?.allowsLocalEntitlementsFallback != false {
+            let owned = latest.filter { ownerByProduct[$0.productId] == resolvedOwnerUserId }
+            ownerFallback = await entitlementsManager.storeEntitlements(for: owned)
+        }
         await switchToOwnerIfNeeded(resolvedOwnerUserId, reportedUnder: userId)
 
-        // The store sync reached the backend: the answer restore() returns
-        // must not come from the window opened before it.
-        entitlementsManager.invalidateFreshBackendCache()
-
-        if let fetched: [String: Qonversion.Entitlement] = try? await entitlementsManager.entitlements() {
-            return fetched
+        if let reportFailure, !reportFailure.allowsLocalEntitlementsFallback {
+            throw QonversionError(type: .restoreFailed, message: nil, error: reportFailure)
         }
-        if let preSwitchFallback {
-            return preSwitchFallback
+        if reportFailure == nil {
+            entitlementsManager.invalidateFreshBackendCache()
+            if let fetched = try? await entitlementsManager.entitlements() {
+                return fetched
+            }
         }
+        // An identify during the reports or owner switch may have selected a
+        // third user. Only that user's own entitlements may reach the caller.
+        guard userIdProvider.getUserId() == (resolvedOwnerUserId ?? userId) else {
+            return try await entitlementsManager.entitlements()
+        }
+        if let ownerFallback { return ownerFallback }
         return await entitlementsManager.localFallbackEntitlements(for: latest)
     }
 

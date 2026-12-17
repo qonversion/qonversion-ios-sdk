@@ -1036,6 +1036,10 @@ final class MockEntitlementsManager: EntitlementsManagerInterface {
         return localFallbackResult
     }
 
+    func storeEntitlements(for transactions: [Qonversion.Transaction]) async -> [String: Qonversion.Entitlement] {
+        return [:]
+    }
+
     func invalidateFreshBackendCache() {
         calls.append(.invalidateFreshBackendCache)
     }

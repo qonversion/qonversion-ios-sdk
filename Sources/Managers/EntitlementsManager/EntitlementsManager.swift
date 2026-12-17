@@ -70,6 +70,11 @@ final class EntitlementsManager: EntitlementsManagerInterface, @unchecked Sendab
         return localFallbackEntitlements(for: transactions, context: context, generation: generation) ?? [:]
     }
 
+    func storeEntitlements(for transactions: [Qonversion.Transaction]) async -> [String: Qonversion.Entitlement] {
+        let context = await localCalculationContext(for: transactions, includeCachedRevocations: false)
+        return storeEntitlements(for: transactions, products: productsDataSource.cachedProducts(), context: context)
+    }
+
     func entitlements() async throws -> [String: Qonversion.Entitlement] {
         return try await resolvedEntitlements().entitlements
     }
@@ -245,7 +250,7 @@ private extension EntitlementsManager {
         let revokedTransactions: [Qonversion.Transaction]
     }
 
-    func localCalculationContext(for transactions: [Qonversion.Transaction]) async -> LocalCalculationContext {
+    func localCalculationContext(for transactions: [Qonversion.Transaction], includeCachedRevocations: Bool = true) async -> LocalCalculationContext {
         // Loaded on demand: a launch that failed to fetch the mapping (or never
         // tried, as Analytics mode used to) must not leave the offline
         // calculation dead for the rest of the session.
@@ -263,13 +268,26 @@ private extension EntitlementsManager {
 
         // A refund can only contradict an entitlement that was persisted before
         // it; with an empty cache there is nothing to correct.
-        let hasCachedEntitlements: Bool = storedEntitlements()?.isEmpty == false
+        let hasCachedEntitlements: Bool = includeCachedRevocations && storedEntitlements()?.isEmpty == false
         let revokedTransactions: [Qonversion.Transaction] = hasCachedEntitlements ? await storeKitFacade.revokedTransactions() : []
 
         return LocalCalculationContext(
             mapping: mapping,
             gracePeriodExpirations: gracePeriodExpirations,
             revokedTransactions: revokedTransactions
+        )
+    }
+
+    func storeEntitlements(
+        for transactions: [Qonversion.Transaction],
+        products: [Qonversion.Product],
+        context: LocalCalculationContext
+    ) -> [String: Qonversion.Entitlement] {
+        return EntitlementsCalculator.calculate(
+            transactions: transactions,
+            products: products,
+            mapping: context.mapping,
+            gracePeriodExpirations: context.gracePeriodExpirations
         )
     }
 
@@ -281,12 +299,7 @@ private extension EntitlementsManager {
         generation: Int
     ) -> [String: Qonversion.Entitlement]? {
         let products: [Qonversion.Product] = productsDataSource.cachedProducts()
-        let calculated = EntitlementsCalculator.calculate(
-            transactions: transactions,
-            products: products,
-            mapping: context.mapping,
-            gracePeriodExpirations: context.gracePeriodExpirations
-        )
+        let calculated = storeEntitlements(for: transactions, products: products, context: context)
         // The local calculation cannot express a refund — it just stops
         // producing the entitlement — so a copy persisted before the refund
         // would survive the merge and keep a refunded user premium offline.

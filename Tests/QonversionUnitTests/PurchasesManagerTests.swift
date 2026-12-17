@@ -2204,6 +2204,55 @@ final class PurchasesManagerTests: XCTestCase {
                        "a resolved owner must survive a later report failure")
     }
 
+    func testRestoreAfterAPartialReportFailureOnlyReturnsTheNewOwnersStoreGrants() async throws {
+        try await assertOfflineRestoreOwnership(failSecondReport: true)
+    }
+
+    func testRestoreAfterAnEntitlementsFetchFailureOnlyReturnsTheNewOwnersStoreGrants() async throws {
+        try await assertOfflineRestoreOwnership(failSecondReport: false)
+    }
+
+    private func assertOfflineRestoreOwnership(failSecondReport: Bool) async throws {
+        let backend = MockEntitlementsService()
+        let products = MockProductsManager()
+        products.cachedProductsResult = [makeProduct(), Qonversion.Product(qonversionId: "other", storeId: "com.app.other")]
+        products.cachedMapping = ["pro": ["premium"], "other": ["other-access"]]
+        let realEntitlements = EntitlementsManager(
+            entitlementsService: backend, storeKitFacade: facade, productsDataSource: products,
+            userManager: userManager, userIdProvider: config, localStorage: localStorage,
+            cacheLifetime: Qonversion.EntitlementsCacheLifetime.month.seconds, logger: LoggerWrapper()
+        )
+        manager = makeManager(entitlements: realEntitlements)
+        backend.entitlementsResult = [Qonversion.Entitlement(id: "staff", active: true, source: .manual),
+                                      Qonversion.Entitlement(id: "web", active: true, source: .stripe)]
+        let original = try await realEntitlements.entitlements()
+        XCTAssertEqual(Set(original.keys), ["staff", "web"])
+        backend.error = QonversionError(type: .internal)
+
+        facade.restoreResult = [makeTransaction(id: "owned", purchaseDate: Date(timeIntervalSince1970: 2)),
+                                makeTransaction(id: "other", productId: "com.app.other", purchaseDate: Date(timeIntervalSince1970: 1))]
+        service.reportedOwnerUserId = "QON_owner"
+        service.onSend = { [weak service, weak config] in
+            guard service?.sentTransactions.last?.transaction.id == "other" else { return }
+            if failSecondReport {
+                service?.error = QonversionError(type: .internal)
+            } else {
+                service?.reportedOwnerUserId = config?.userId
+            }
+        }
+        userManager.onSwitchToUser = { [weak config] owner in
+            config?.userId = owner
+            realEntitlements.userDidChange()
+            products.cachedProductsResult = []
+            products.cachedMapping = nil
+        }
+
+        let restored = try await manager.restore()
+
+        XCTAssertEqual(config.userId, "QON_owner")
+        XCTAssertEqual(Set(restored.keys), ["premium"])
+    }
+
     func testAnEchoAfterAForeignOwnerDoesNotCancelTheSwitch() async throws {
         // The backend resolves t1 to another user, while t2 is the caller's own
         // purchase and comes back as an echo of the reporting uid. An echo is
