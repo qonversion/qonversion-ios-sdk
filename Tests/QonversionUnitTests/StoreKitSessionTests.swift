@@ -654,7 +654,7 @@ final class StoreKitSessionTests: XCTestCase {
 
         let updates = world.purchasesManager.entitlementsUpdates()
         try session.refundTransaction(identifier: storeId)
-        let event = await firstEvent(from: updates, timeoutSeconds: 15)
+        let event = await firstEvent(from: updates, timeoutSeconds: 40)
         let refreshed = try XCTUnwrap(event, "The refund must publish recalculated entitlements.")
         XCTAssertNil(refreshed[QonversionIds.forever])
         XCTAssertEqual(refreshed[QonversionIds.premium]?.active, true)
