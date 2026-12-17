@@ -213,8 +213,8 @@ private extension EntitlementsManager {
 
         let access = transactionAccess.snapshot()
         let userId = userIdProvider.getUserId()
-        let sources = localGrantSources()
-        return stored.filter { access.allows($0.value, localSource: sources[$0.key], userId: userId) }
+        let sources = transactionAccess.localGrantSources()
+        return stored.filter { access.allows($0.value, localSources: sources, userId: userId) }
     }
 }
 
@@ -334,11 +334,11 @@ private extension EntitlementsManager {
         let excludedStoreIds = Set(excluded.map(\.productId))
         let excludedProducts = Set(products.filter { excludedStoreIds.contains($0.storeId) }.map(\.qonversionId))
         let excludedPermissions = Set(excludedProducts.flatMap { context.mapping[$0] ?? [] })
-        var sources = localGrantSources()
+        let cachedSources = transactionAccess.localGrantSources()
         let uncontradicted = (storedEntitlements() ?? [:]).filter { id, grant in
-            guard !revokedIds.contains(id), access.allows(grant, localSource: sources[id], userId: userId) else { return false }
+            guard !revokedIds.contains(id), access.allows(grant, localSources: cachedSources, userId: userId) else { return false }
             guard grant.source == .appStore || grant.source == .unknown,
-                  sources[id] == nil, grant.transactions.isEmpty else { return true }
+                  cachedSources?[id] == nil, grant.transactions.isEmpty else { return true }
             if let product = grant.productId { return !excludedProducts.contains(product) }
             return !excludedPermissions.contains(id)
         }
@@ -349,17 +349,13 @@ private extension EntitlementsManager {
         // A re-purchase comes back through `calculated`, which merges on top.
         // Preserve the transaction ID only while this particular local grant
         // wins the merge. It must not be attributed to an independent grant.
-        sources = sources.filter { uncontradicted[$0.key] != nil }
+        var sources = (cachedSources ?? [:]).filter { uncontradicted[$0.key] != nil }
         let merged = EntitlementsCalculator.merge(calculated, into: uncontradicted) { id in
             sources[id] = calculatedSources[id]
         }
         guard persist(merged, ifGenerationIs: generation, isBackendAnswer: false, localSources: sources) else { return nil }
 
         return (servable(merged), !excluded.isEmpty)
-    }
-
-    func localGrantSources() -> [String: String] {
-        (try? localStorage.object(forKey: TransactionAccess.localGrantsKey, dataType: [String: String].self)) ?? [:]
     }
 
     /// The persisted entitlements, as they were written. Honors the configured
@@ -468,9 +464,15 @@ struct TransactionAccess {
             return !userChanged
         }
 
-        func allows(_ grant: Qonversion.Entitlement, localSource: String?, userId: String) -> Bool {
+        func allows(_ grant: Qonversion.Entitlement, localSources: [String: String]?, userId: String) -> Bool {
             guard grant.source == .appStore || grant.source == .unknown else { return true }
-            if let localSource { return !excludes(localSource, userId: userId) }
+            // A damaged index cannot establish which cached grants came from
+            // StoreKit. Only independent sources can be reused in that case.
+            guard let localSources else { return false }
+            if let id = localSources[grant.id] {
+                guard !excludes(id, userId: userId) else { return false }
+                return !userChanged || (owners[id] == userId && !queued.contains(id))
+            }
             let ids = grant.transactions.compactMap(\.transactionId)
             return ids.isEmpty || ids.contains { !excludes($0, userId: userId) }
         }
@@ -490,10 +492,35 @@ struct TransactionAccess {
         }
     }
 
+    /// Only a missing value represents a clean install. LocalStorage also
+    /// returns nil for old, non-Data defaults, so distinguish those explicitly.
+    private func stored<T: Decodable>(_ type: T.Type, forKey key: String) throws -> T? {
+        if let value = try localStorage.object(forKey: key, dataType: type) { return value }
+        guard localStorage.string(forKey: key) == nil,
+              localStorage.array(forKey: key) == nil,
+              localStorage.dictionary(forKey: key) == nil else {
+            throw QonversionError(type: .storageDeserializationFailed)
+        }
+        return nil
+    }
+
+    /// Empty for a missing legacy index, nil for an unreadable one.
+    func localGrantSources() -> [String: String]? {
+        do { return try stored([String: String].self, forKey: Self.localGrantsKey) ?? [:] }
+        catch { return nil }
+    }
+
     private func read() -> State {
-        if let stored = try? localStorage.object(forKey: Self.storageKey, dataType: State.self) { return stored }
+        var unreadable = false
+        do {
+            if let state = try stored(State.self, forKey: Self.storageKey) { return state }
+        } catch {
+            // The journal may have held a switch, a refusal or another owner.
+            // Preserve this restriction on the next successful journal write.
+            unreadable = true
+        }
         let previous = try? localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self)
-        return State(denials: Set(previous ?? []), recent: previous ?? [])
+        return State(denials: Set(previous ?? []), userChanged: unreadable, recent: previous ?? [])
     }
 
     func snapshot() -> State {

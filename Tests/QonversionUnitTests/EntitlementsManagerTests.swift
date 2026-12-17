@@ -109,6 +109,57 @@ final class EntitlementsManagerTests: XCTestCase {
         ]
     }
 
+    func testUnreadableJournalAfterUserSwitchCannotGrantUnknownPurchases() async throws {
+        setupLocalCalculationContext()
+        let access = TransactionAccess(localStorage: storage)
+        access.confirm("t1", ownerId: "previous")
+        manager.userDidChange()
+        try storage.set(["owners": ["t1": "previous"]], forKey: TransactionAccess.storageKey)
+
+        let incompatible = await makeManager().localFallbackEntitlements(for: facade.currentEntitlementsResult)
+        XCTAssertNil(incompatible["premium"])
+        storage.set(string: "damaged", forKey: TransactionAccess.storageKey)
+        let damaged = await makeManager().localFallbackEntitlements(for: facade.currentEntitlementsResult)
+        XCTAssertNil(damaged["premium"])
+
+        // Rewriting the journal must not silently restore first-install trust.
+        access.confirm("other", ownerId: uid)
+        let unrelated = await makeManager().localFallbackEntitlements(for: facade.currentEntitlementsResult)
+        XCTAssertNil(unrelated["premium"])
+        access.confirm("t1", ownerId: uid)
+        let confirmed = await makeManager().localFallbackEntitlements(for: facade.currentEntitlementsResult)
+        XCTAssertEqual(confirmed["premium"]?.active, true)
+    }
+
+    func testUnreadableJournalAndSourcesCannotRestoreCachedLocalAccess() async throws {
+        setupLocalCalculationContext()
+        manager.userDidChange()
+        let access = TransactionAccess(localStorage: storage)
+        access.confirm("t1", ownerId: uid)
+        service.entitlementsResult = [webEntitlement(id: "web")]
+        _ = try await manager.entitlements()
+        let cached = await manager.localFallbackEntitlements(for: facade.currentEntitlementsResult)
+        XCTAssertEqual(Set(cached.keys), ["premium", "web"])
+
+        try storage.set("bad data", forKey: TransactionAccess.storageKey)
+        let brokenJournal = try await makeManager().entitlements()
+        XCTAssertEqual(Set(brokenJournal.keys), ["web"])
+        access.reject("t1")
+        try storage.set(["old", "format"], forKey: TransactionAccess.localGrantsKey)
+        let brokenSources = try await makeManager().entitlements()
+        XCTAssertEqual(Set(brokenSources.keys), ["web"])
+        let offline = await makeManager().localFallbackEntitlements(for: [])
+        XCTAssertEqual(Set(offline.keys), ["web"])
+    }
+
+    func testMissingJournalOnCleanInstallStillAllowsOfflineCalculation() async {
+        setupLocalCalculationContext()
+        let first = await manager.localFallbackEntitlements(for: facade.currentEntitlementsResult)
+        XCTAssertEqual(first["premium"]?.active, true)
+        let relaunched = await makeManager().localFallbackEntitlements(for: [])
+        XCTAssertEqual(relaunched["premium"]?.active, true)
+    }
+
     func testRejectionAlsoContradictsAnOlderAppStoreCacheWithoutTransactionIds() async throws {
         setupLocalCalculationContext()
         service.entitlementsResult = [serverEntitlement(id: "premium"), webEntitlement(id: "web")]
