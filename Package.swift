@@ -11,6 +11,9 @@ let package = Package(
     products: [
         .library(
             name: "Qonversion",
+            targets: ["Qonversion", "QonversionIDFA"]),
+        .library(
+            name: "QonversionNoIdfa",
             targets: ["Qonversion"]),
         .library(
             name: "NoCodes",
@@ -20,13 +23,16 @@ let package = Package(
         .target(
             name: "Qonversion",
             path: "Sources",
-            exclude: ["NoCodes"],
+            exclude: ["NoCodes", "QonversionIDFA"],
             resources: [
                 .copy("PrivacyInfo.xcprivacy")
             ],
             swiftSettings: [
                 .enableUpcomingFeature("StrictConcurrency")
             ]),
+        .target(
+            name: "QonversionIDFA",
+            path: "Sources/QonversionIDFA"),
         .target(
             name: "NoCodes",
             dependencies: ["Qonversion"],

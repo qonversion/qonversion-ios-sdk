@@ -400,18 +400,12 @@ Qonversion.shared.collectAdvertisingId()
 
 ### IDFA and the Kids Category
 
-**The SDK never links `AdSupport`,** the advertising *identifier* framework. Nothing in the binary references it, so adding Qonversion does not make your app look like it collects the IDFA. Apps for the Kids Category, and any app that declares no tracking, can integrate the SDK as is — there is nothing to disable and nothing to configure.
+Choose one core product when adding the package:
 
-(The SDK does link `AdServices`, which is a different framework: it is what `collectAppleSearchAdsAttribution()` uses to read the Apple Search Ads attribution token, and it carries no advertising identifier.)
+- `Qonversion` includes the advertising identifier provider. Call `collectAdvertisingId()` after the user grants tracking permission.
+- `QonversionNoIdfa` omits the provider and its AdSupport linkage. Choose this product for Kids Category apps. Your code still imports `Qonversion`.
 
-If you *do* want the advertising identifier collected, link `AdSupport` in your own app target:
-
-- **Xcode:** target → *General* → *Frameworks, Libraries, and Embedded Content* → **+** → `AdSupport.framework`.
-- **Swift Package Manager:** add `.linkedFramework("AdSupport")` to your target's `linkerSettings`.
-
-The SDK detects the framework at run time and reads the identifier through it, exactly as before. Nothing else changes: `collectAdvertisingId()` keeps the same signature, the identifier still respects App Tracking Transparency, and when the user has not granted the permission the SDK reports no identifier at all.
-
-> Migrating from the Objective-C SDK? The `Qonversion/NoIdfa` subspec is gone and no longer needed — it was the opt-*out*; not linking the framework is now the default, and linking it is the opt-*in*.
+Add the optional `NoCodes` product alongside either choice. Apple Search Ads attribution uses AdServices and works with both products.
 
 ### Remote config
 
@@ -435,7 +429,7 @@ Link purchases to the experiment that drove them by passing the same context key
 
 No-Codes screens are paywalls and onboarding flows designed in the Qonversion Dashboard and delivered to the app without a release. The feature is iOS-only: the library resolves on the other platforms so a multi-platform package can depend on it unconditionally, but it exposes no entry point there.
 
-They ship as a separate `NoCodes` library in the same package — add it to your app target next to `Qonversion`:
+They ship as a separate `NoCodes` library in the same package. Add it to your app target alongside your chosen core product.
 
 ```swift
 .product(name: "NoCodes", package: "qonversion-ios-sdk")

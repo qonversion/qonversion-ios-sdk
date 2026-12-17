@@ -62,8 +62,7 @@ final class IntegrationsInfoCollectorTests: XCTestCase {
     }
 
     // The rule, in one line: the anonymous id is collected exactly when no
-    // usable IDFA exists — tracking denied, or the host app not linking the
-    // advertising identifier framework at all.
+    // usable IDFA exists, including denied tracking and the NoIdfa product.
 
     func testFacebookAnonymousIdIsResolvedWithoutAUsableIdfa() {
         deviceInfoCollector.advertisingIdValue = nil

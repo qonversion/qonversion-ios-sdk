@@ -93,9 +93,7 @@ final class DeviceInfoCollector: DeviceInfoCollectorInterface {
         return headerDeviceInfo
     }
 
-    /// Nil unless the host app links Apple's advertising framework itself and
-    /// the user authorised tracking — see `AdvertisingIdReader` for why the SDK
-    /// never links it.
+    /// Returns nil for Kids Mode and when tracking is not authorised.
     func advertisingId() -> String? {
         return advertisingIdReader.advertisingId()
     }
