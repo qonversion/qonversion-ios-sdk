@@ -261,7 +261,9 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     // Buffered until the first subscriber — an intent arriving at app start
     // must not be lost, and acting on the same one twice would purchase twice.
     // Internal for the test that asserts the deadline it must NOT have.
-    let promoIntentsMulticast = AsyncMulticast<Qonversion.PromoPurchaseIntent>(backlog: .deliveredOnce, backlogLifetime: .infinity)
+    let promoIntentsMulticast = AsyncMulticast<Qonversion.PromoPurchaseIntent>(
+        backlog: .deliveredOnce, backlogLifetime: .infinity, backlogLimit: nil
+    )
 
     // Snapshots, not events: a host that re-subscribes may read the latest
     // access state again. The single access-state channel — a revocation
@@ -288,7 +290,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         // rather than hang `for await` forever.
         return AsyncStream { $0.finish() }
         #else
-        return promoIntentsMulticast.stream()
+        return promoIntentsMulticast.stream(bufferingPolicy: .unbounded)
         #endif
     }
 

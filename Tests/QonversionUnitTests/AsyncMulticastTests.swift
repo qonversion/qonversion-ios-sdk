@@ -37,6 +37,28 @@ final class AsyncMulticastTests: XCTestCase {
         }
     }
 
+    func testUnboundedSubscriberReceivesTheFullDeliveredOnceBacklog() async {
+        let events = AsyncMulticast<Int>(backlog: .deliveredOnce, backlogLimit: nil)
+        let values = Array(0...AsyncMulticast<Int>.subscriberBufferSize)
+        for value in values { events.yield(value) }
+
+        let subscriber = collect(events.stream(bufferingPolicy: .unbounded))
+        await waitUntil { await subscriber.received.count == values.count }
+        let received = await subscriber.received
+        XCTAssertEqual(received, values)
+    }
+
+    func testSubscriberMayLimitItsOwnBuffer() async {
+        let events = AsyncMulticast<Int>()
+        let stream = events.stream(bufferingPolicy: .bufferingNewest(1))
+        events.yield(1)
+        events.yield(2)
+
+        var iterator = stream.makeAsyncIterator()
+        let value = await iterator.next()
+        XCTAssertEqual(value, 2)
+    }
+
     // MARK: - fan-out
 
     func testEverySubscriberGetsEveryLiveValue() async {
