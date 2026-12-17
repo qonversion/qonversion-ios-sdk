@@ -9,7 +9,7 @@ concurrency:
 
 jobs:
   spm:
-    runs-on: macos-latest
+    runs-on: ${{ vars.CI_RUNNER_LIGHT_MACOS || (startsWith(vars.CI_RUNNER_LIGHT, 'macos-') && vars.CI_RUNNER_LIGHT) || 'macos-latest' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -18,7 +18,7 @@ jobs:
           swift build
 
   tests:
-    runs-on: macos-latest
+    runs-on: ${{ vars.CI_RUNNER_LIGHT_MACOS || (startsWith(vars.CI_RUNNER_LIGHT, 'macos-') && vars.CI_RUNNER_LIGHT) || 'macos-latest' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -43,9 +43,21 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Check whether StoreKit inputs changed
+        id: changes
+        run: |
+          if git diff --quiet HEAD^1 HEAD -- . ':(exclude,glob)**/*.md'; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: StoreKit lane self-test
+        if: steps.changes.outputs.run == 'true'
         run: python3 .github/scripts/test_storekit_lane.py
       - name: StoreKit session tests (app-hosted, iOS simulator)
+        if: steps.changes.outputs.run == 'true'
         run: .github/scripts/run_storekit_tests.sh
       - name: Upload the result bundle
         if: failure()
@@ -56,7 +68,7 @@ jobs:
 
   # Build the iOS SDK and sample with the source lists from the Xcode project.
   xcode:
-    runs-on: macos-latest
+    runs-on: ${{ vars.CI_RUNNER_LIGHT_MACOS || (startsWith(vars.CI_RUNNER_LIGHT, 'macos-') && vars.CI_RUNNER_LIGHT) || 'macos-latest' }}
 
     strategy:
       # Every scheme reports on its own, so one broken target does not hide
