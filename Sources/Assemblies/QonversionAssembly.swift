@@ -79,11 +79,8 @@ final class QonversionAssembly {
             crashReportsStorage().clear()
         }
 
-        // Resolves the anonymous user id (persisted or generated) into InternalConfig.
-        _ = servicesAssembly.userService()
-
-        // The previous SDK generation mirrored every blob into the defaults the
-        // host handed it, so every migration below reads and cleans both.
+        // Version 6 mirrored each value into the host's configured defaults.
+        // Matching copies can fill gaps in the preferred account's cache.
         let hostDefaults: UserDefaults = miscAssembly.userDefaults
 
         // A 6.x Analytics host may have finished a transaction before sending
@@ -104,6 +101,10 @@ final class QonversionAssembly {
             hostDefaults: hostDefaults
         )
         legacyPurchaseStateMigration.run()
+
+        // Cache migrations compare both legacy uids before the user service
+        // consumes them and adopts the preferred account into InternalConfig.
+        _ = servicesAssembly.userService()
     }
 
     /// Registers every user-scoped cache with the user gate in a FIXED order,

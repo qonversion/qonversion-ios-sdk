@@ -276,6 +276,68 @@ final class LegacyEntitlementsMigrationTests: XCTestCase {
 
     // MARK: - the migrated data is actually usable
 
+    func testUpgradeKeepsTheHostAccountAndSameUidLogoutClearsItsGrants() async throws {
+        let uidKey = "com.qonversion.keys.storedUserID"
+        let originalKey = "com.qonversion.keys.originalUserID"
+        let externalKey = "com.qonversion.keys.identityUserID"
+        let now = Date().timeIntervalSince1970
+        for (defaults, uid, identity, grant) in [
+            (targetDefaults!, "QON_host", "host-account", "host-access"),
+            (legacyDefaults!, "QON_mirror", "mirror-account", "mirror-access")
+        ] {
+            defaults.set(uid, forKey: uidKey)
+            defaults.set(uid, forKey: originalKey)
+            defaults.set(identity, forKey: externalKey)
+            let root: NSDictionary = [grant: LegacyArchivedEntitlement(entitlementID: grant, isActive: true, source: 2)]
+            defaults.set(try legacyArchive(of: root), forKey: legacyEntitlementsKey)
+            defaults.set(now, forKey: legacyTimestampKey)
+        }
+
+        let assembly = QonversionAssembly(apiKey: "test", userDefaults: targetDefaults)
+        assembly.registerUserChangeObservers()
+        XCTAssertEqual(targetDefaults.string(forKey: UserServiceStorageKeys.userIdKey.rawValue), "QON_host")
+        XCTAssertEqual(targetDefaults.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue), "host-account")
+        let entitlements = try await assembly.entitlementsManager().entitlements()
+        XCTAssertEqual(Set(entitlements.keys), ["host-access"])
+
+        await assembly.userManager().logout()
+
+        XCTAssertEqual(targetDefaults.string(forKey: UserServiceStorageKeys.userIdKey.rawValue), "QON_host")
+        XCTAssertNil(targetDefaults.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue))
+        XCTAssertNil(targetDefaults.data(forKey: entitlementsKey))
+        XCTAssertEqual(legacyDefaults.string(forKey: externalKey), "mirror-account")
+        XCTAssertNil(targetDefaults.string(forKey: externalKey))
+    }
+
+    func testAnUpgradeDoesNotFillAnEmptyHostAccountWithAnotherAccountsGrantsOrIdentity() throws {
+        targetDefaults.set("QON_host", forKey: "com.qonversion.keys.storedUserID")
+        legacyDefaults.set("QON_mirror", forKey: "com.qonversion.keys.storedUserID")
+        legacyDefaults.set("QON_mirror_original", forKey: "com.qonversion.keys.originalUserID")
+        legacyDefaults.set("mirror-account", forKey: "com.qonversion.keys.identityUserID")
+        let root: NSDictionary = ["vip": LegacyArchivedEntitlement(entitlementID: "vip", isActive: true, source: 2)]
+        legacyDefaults.set(try legacyArchive(of: root), forKey: legacyEntitlementsKey)
+        legacyDefaults.set(Date().timeIntervalSince1970, forKey: legacyTimestampKey)
+
+        // Exercise the first launch and the already-migrated installation.
+        for _ in 0..<2 {
+            _ = QonversionAssembly(apiKey: "test", userDefaults: targetDefaults)
+            XCTAssertEqual(targetDefaults.string(forKey: UserServiceStorageKeys.userIdKey.rawValue), "QON_host")
+            XCTAssertEqual(targetDefaults.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue), "QON_host")
+            XCTAssertNil(targetDefaults.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue))
+            XCTAssertNil(targetDefaults.data(forKey: entitlementsKey))
+        }
+
+        _ = QonversionAssembly(apiKey: "another-project", userDefaults: targetDefaults)
+        XCTAssertNotEqual(targetDefaults.string(forKey: UserServiceStorageKeys.userIdKey.rawValue), "QON_mirror")
+        XCTAssertNil(targetDefaults.data(forKey: entitlementsKey))
+
+        let otherHost = TestDefaults.makeIsolated()
+        _ = QonversionAssembly(apiKey: "test", userDefaults: otherHost)
+        XCTAssertEqual(otherHost.string(forKey: UserServiceStorageKeys.userIdKey.rawValue), "QON_mirror")
+        XCTAssertEqual(otherHost.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue), "mirror-account")
+        XCTAssertNotNil(otherHost.data(forKey: entitlementsKey))
+    }
+
     func testTheMigratedCacheIsServedByTheEntitlementsManager() async throws {
         let expires = Date().addingTimeInterval(3600)
         let root: NSDictionary = [

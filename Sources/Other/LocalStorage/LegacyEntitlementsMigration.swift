@@ -43,7 +43,6 @@ struct LegacyEntitlementsMigration {
     }
 
     private enum LegacyKeys: String {
-        case suiteName = "qonversion.localstorage.main"
         case entitlements = "com.qonversion.keys.entitlements"
         case entitlementsTimestamp = "com.qonversion.keys.permissions.timestamp"
         case productsPermissionsRelation = "com.qonversion.keys.products.permissions.relation"
@@ -68,7 +67,7 @@ struct LegacyEntitlementsMigration {
     init(
         localStorage: LocalStorageInterface,
         logger: LoggerWrapper,
-        legacyDefaults: UserDefaults? = UserDefaults(suiteName: LegacyEntitlementsMigration.legacySuiteName),
+        legacyDefaults: UserDefaults? = UserDefaults(suiteName: LegacyDefaults.suiteName),
         hostDefaults: UserDefaults? = nil
     ) {
         self.localStorage = localStorage
@@ -77,17 +76,9 @@ struct LegacyEntitlementsMigration {
         self.hostDefaults = hostDefaults
     }
 
-    static var legacySuiteName: String { LegacyKeys.suiteName.rawValue }
-
-    /// The host-provided defaults first, mirroring `QNUserDefaultsStorage`,
-    /// which wrote every blob to both and read the custom one first.
-    private var sources: [UserDefaults] {
-        return [hostDefaults, legacyDefaults].compactMap { $0 }
-    }
-
     @discardableResult
     func run() -> Outcome {
-        let legacySources: [UserDefaults] = sources
+        let legacySources = LegacyDefaults.readableSources(host: hostDefaults, suite: legacyDefaults)
         guard !legacySources.isEmpty else { return Outcome() }
 
         var outcome = Outcome()

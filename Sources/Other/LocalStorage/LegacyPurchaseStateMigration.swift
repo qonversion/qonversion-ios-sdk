@@ -37,7 +37,6 @@ struct LegacyPurchaseStateMigration {
     }
 
     private enum LegacyKeys: String {
-        case suiteName = "qonversion.localstorage.main"
         case purchaseOptions = "com.qonversion.keys.purchases.options"
         case historicalDataSynced = "isHistoricalDataSynced"
     }
@@ -58,7 +57,7 @@ struct LegacyPurchaseStateMigration {
     init(
         localStorage: LocalStorageInterface,
         logger: LoggerWrapper,
-        legacyDefaults: UserDefaults? = UserDefaults(suiteName: LegacyPurchaseStateMigration.legacySuiteName),
+        legacyDefaults: UserDefaults? = UserDefaults(suiteName: LegacyDefaults.suiteName),
         hostDefaults: UserDefaults? = nil
     ) {
         self.localStorage = localStorage
@@ -67,13 +66,12 @@ struct LegacyPurchaseStateMigration {
         self.hostDefaults = hostDefaults
     }
 
-    static var legacySuiteName: String { LegacyKeys.suiteName.rawValue }
-
     @discardableResult
     func run() -> Outcome {
         var outcome = Outcome()
-        migratePurchaseOptions(into: &outcome)
-        migrateHistoricalDataFlag(into: &outcome)
+        let sources = LegacyDefaults.readableSources(host: hostDefaults, suite: legacyDefaults)
+        migratePurchaseOptions(from: sources, into: &outcome)
+        migrateHistoricalDataFlag(from: sources, into: &outcome)
 
         LegacyDefaults.remove(LegacyKeys.purchaseOptions.rawValue, from: sources)
         LegacyDefaults.remove(LegacyKeys.historicalDataSynced.rawValue, from: sources)
@@ -87,13 +85,7 @@ struct LegacyPurchaseStateMigration {
 
     // MARK: - Private
 
-    /// The host-provided defaults first, mirroring `QNUserDefaultsStorage`,
-    /// which wrote every blob to both and read the custom one first.
-    private var sources: [UserDefaults] {
-        return [hostDefaults, legacyDefaults].compactMap { $0 }
-    }
-
-    private func migratePurchaseOptions(into outcome: inout Outcome) {
+    private func migratePurchaseOptions(from sources: [UserDefaults], into outcome: inout Outcome) {
         guard let data: Data = LegacyDefaults.data(forKey: LegacyKeys.purchaseOptions.rawValue, in: sources) else { return }
 
         let mappings: [String: AnyClass] = ["QONPurchaseOptions": LegacyArchivedPurchaseOptions.self]
@@ -123,7 +115,7 @@ struct LegacyPurchaseStateMigration {
         }
     }
 
-    private func migrateHistoricalDataFlag(into outcome: inout Outcome) {
+    private func migrateHistoricalDataFlag(from sources: [UserDefaults], into outcome: inout Outcome) {
         guard !localStorage.bool(forKey: TargetKeys.historicalDataSynced.rawValue) else { return }
         guard LegacyDefaults.bool(forKey: LegacyKeys.historicalDataSynced.rawValue, in: sources) else { return }
 
@@ -179,6 +171,27 @@ final class LegacyArchivedPurchaseOptions: NSObject, NSCoding {
 /// host-provided `customUserDefaults`, and read the custom one first. Every
 /// migration therefore has to look in, and clean, both.
 enum LegacyDefaults {
+
+    static let suiteName = "qonversion.localstorage.main"
+    static let userIdKey = "com.qonversion.keys.storedUserID"
+    static let migrationCompleteKey = "qonversion.keys.legacyAccountMigrated"
+
+    /// The 6.x host defaults have priority. A mirror naming another account
+    /// cannot fill in missing values for this one.
+    static func matchingMirror(for hostUid: String?, suite: UserDefaults?) -> UserDefaults? {
+        if let hostUid, !hostUid.isEmpty,
+           let suiteUid = suite?.string(forKey: userIdKey), !suiteUid.isEmpty, suiteUid != hostUid {
+            return nil
+        }
+        return suite
+    }
+
+    static func readableSources(host: UserDefaults?, suite: UserDefaults?) -> [UserDefaults] {
+        guard host?.bool(forKey: migrationCompleteKey) != true else { return [] }
+        let hostUid = host?.string(forKey: userIdKey) ?? host?.string(forKey: UserServiceStorageKeys.userIdKey.rawValue)
+        let mirror = matchingMirror(for: hostUid, suite: suite)
+        return [host, mirror].compactMap { $0 }
+    }
 
     static func data(forKey key: String, in sources: [UserDefaults]) -> Data? {
         for source in sources {

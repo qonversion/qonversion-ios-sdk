@@ -7,7 +7,6 @@ import Foundation
 
 fileprivate enum Constants: String {
     case userKey = "qonversion.keys.user"
-    case identityKey = "qonversion.keys.identityExternalId"
 }
 
 /// The user lifecycle gate. An actor: all state transitions are serialized,
@@ -81,7 +80,7 @@ actor UserManager: UserManagerInterface {
         // an identify on every launch must not cost two requests.
         if identifyInFlight == nil,
            let user: Qonversion.User = existingUser(),
-           localStorage.string(forKey: Constants.identityKey.rawValue) == externalId {
+           localStorage.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue) == externalId {
             return user
         }
 
@@ -156,8 +155,8 @@ actor UserManager: UserManagerInterface {
         identifyInFlight?.task.cancel()
         identifyInFlight = nil
 
-        let linkedIdentity: String? = localStorage.string(forKey: Constants.identityKey.rawValue)
-        localStorage.removeObject(forKey: Constants.identityKey.rawValue)
+        let linkedIdentity: String? = localStorage.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)
+        localStorage.removeObject(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)
 
         // The uid only moved if the identity turned out to belong to another
         // Qonversion user; the far more common first identify keeps it.
@@ -383,7 +382,7 @@ private extension UserManager {
             }
         }
 
-        localStorage.set(string: externalId, forKey: Constants.identityKey.rawValue)
+        localStorage.set(string: externalId, forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)
         let user: Qonversion.User = try linkedUser(identityExternalId: externalId)
         // The uid did not move, but the identity is now attached: cached
         // evaluations (remote configs) may no longer match the server-side
@@ -457,11 +456,11 @@ private extension UserManager {
         internalConfig.userId = uid
         localStorage.set(string: uid, forKey: UserServiceStorageKeys.userIdKey.rawValue)
         if let identityExternalId {
-            localStorage.set(string: identityExternalId, forKey: Constants.identityKey.rawValue)
+            localStorage.set(string: identityExternalId, forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)
         } else {
             // A switch with no identity of its own (restore following the owner):
             // the new user is not linked to the previous user's external id.
-            localStorage.removeObject(forKey: Constants.identityKey.rawValue)
+            localStorage.removeObject(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)
         }
 
         // The cleared caches belong to the previous user — clear right after
