@@ -605,6 +605,71 @@ final class PurchasesManagerTests: XCTestCase {
 
     // MARK: - restore
 
+    private func makeRestoreEntitlements(_ backend: MockEntitlementsService) -> EntitlementsManager {
+        EntitlementsManager(
+            entitlementsService: backend, storeKitFacade: facade, productsDataSource: MockProductsManager(),
+            userManager: userManager, userIdProvider: config, localStorage: localStorage,
+            cacheLifetime: Qonversion.EntitlementsCacheLifetime.month.seconds, logger: LoggerWrapper()
+        )
+    }
+
+    func testEmptyStoreRestorePropagatesTheEntitlementsFailureWithoutEvidenceOfAccess() async throws {
+        let backend = MockEntitlementsService()
+        backend.error = QonversionError(type: .entitlementsLoadingFailed, error: URLError(.notConnectedToInternet))
+        manager = makeManager(entitlements: makeRestoreEntitlements(backend))
+        facade.restoreResult = []
+
+        do {
+            _ = try await manager.restore()
+            XCTFail("An empty App Store history cannot rule out server-side grants")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .entitlementsLoadingFailed)
+            XCTAssertEqual((error.error as? URLError)?.code, .notConnectedToInternet)
+        }
+        XCTAssertEqual(backend.entitlementsCalls, [uid])
+        XCTAssertTrue(service.sentTransactions.isEmpty)
+    }
+
+    func testEmptyStoreRestoreAcceptsAnEmptyBackendAnswerWhileItIsFresh() async throws {
+        let backend = MockEntitlementsService()
+        let resolver = makeRestoreEntitlements(backend)
+        manager = makeManager(entitlements: resolver)
+        facade.restoreResult = []
+
+        let online = try await manager.restore()
+        XCTAssertTrue(online.isEmpty)
+        backend.error = QonversionError(type: .entitlementsLoadingFailed)
+        let fresh = try await manager.restore()
+        XCTAssertTrue(fresh.isEmpty)
+        XCTAssertEqual(backend.entitlementsCalls, [uid])
+
+        resolver.invalidateFreshBackendCache()
+        do {
+            _ = try await manager.restore()
+            XCTFail("An old empty cache cannot answer an offline restore")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .entitlementsLoadingFailed)
+        }
+        XCTAssertEqual(backend.entitlementsCalls, [uid, uid])
+    }
+
+    func testEmptyStoreRestoreStillServesCachedWebAccessDuringAnOutage() async throws {
+        let backend = MockEntitlementsService()
+        backend.entitlementsResult = [Qonversion.Entitlement(id: "web", active: true, source: .stripe)]
+        let resolver = makeRestoreEntitlements(backend)
+        manager = makeManager(entitlements: resolver)
+        facade.restoreResult = []
+        _ = try await resolver.entitlements()
+        resolver.invalidateFreshBackendCache()
+        backend.error = QonversionError(type: .entitlementsLoadingFailed)
+
+        let restored = try await manager.restore()
+
+        XCTAssertEqual(backend.entitlementsCalls, [uid, uid])
+        XCTAssertEqual(restored["web"]?.active, true)
+        XCTAssertEqual(restored["web"]?.source, .stripe)
+    }
+
     func testRestoreReportsLatestTransactionPerProductAndReturnsEntitlements() async throws {
         let older = makeTransaction(id: "old", purchaseDate: Date(timeIntervalSince1970: 1_600_000_000))
         let newer = makeTransaction(id: "new", purchaseDate: Date(timeIntervalSince1970: 1_700_000_000))

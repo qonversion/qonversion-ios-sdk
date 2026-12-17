@@ -512,6 +512,13 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             throw StoreKitPurchaseOutcome.storeError(error, fallbackType: .restoreFailed)
         }
 
+        // With no StoreKit transactions there is nothing to report or
+        // invalidate. The regular resolver can serve a fresh empty answer or
+        // offline grants, and propagates the original error if access is unknown.
+        guard !restored.isEmpty else {
+            return try await entitlementsManager.entitlements()
+        }
+
         // Read the uid AFTER the store call (ObjC parity): the auth sheet
         // AppStore.sync() opens is a window in which a concurrent logout/identify
         // may move the uid — reporting under the pre-sync snapshot would echo a
