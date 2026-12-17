@@ -77,7 +77,12 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
 
     // A prepared transition can still be rejected by the user gate. Only a
     // committed switch removes these values from normal retryable storage.
-    private var preparedHandoff: (userId: String, properties: [Qonversion.UserProperty])?
+    private struct PreparedHandoff {
+        let userId: String
+        // The UID is published before didChange clears the outgoing storage.
+        let incoming = UserPropertiesStorage()
+    }
+    private var preparedHandoff: PreparedHandoff?
     private struct Handoff {
         let properties: [Qonversion.UserProperty]
         let inFlight: Task<Bool, Never>?
@@ -302,6 +307,10 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
 
         let userProperty = Qonversion.UserProperty(key: key, value: value)
         stateLock.withLock {
+            if let preparedHandoff, preparedHandoff.userId != userIdProvider.getUserId() {
+                preparedHandoff.incoming.save(userProperty)
+                return
+            }
             propertiesStorage.save(userProperty)
             if sendingTask == nil {
                 scheduleSendingPropertiesLocked(withDelay: sendPropertiesRetryDelay)
@@ -347,8 +356,13 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
     }
 
     private func performSend(generation: Int) async -> Bool {
-        let properties = propertiesStorage.all()
-        let userId = userIdProvider.getUserId()
+        let batch = stateLock.withLock { () -> (String, [Qonversion.UserProperty])? in
+            let userId = userIdProvider.getUserId()
+            guard generation == identityGeneration,
+                  preparedHandoff == nil || preparedHandoff?.userId == userId else { return nil }
+            return (userId, propertiesStorage.all())
+        }
+        guard let (userId, properties) = batch else { return false }
         guard !properties.isEmpty else { return true }
 
         do {
@@ -498,18 +512,25 @@ extension UserPropertiesManager: UserChangedObserver {
         let outgoingUserId = userIdProvider.getUserId()
         stateLock.withLock {
             guard generation == identityGeneration, outgoingUserId == userIdProvider.getUserId() else { return }
-            preparedHandoff = (outgoingUserId, propertiesStorage.all())
+            if preparedHandoff?.userId != outgoingUserId {
+                preparedHandoff = PreparedHandoff(userId: outgoingUserId)
+            }
         }
     }
 
     func userDidChange() {
         let userToDrain = stateLock.withLock { () -> String? in
-            defer { clearDelayedPropertiesLocked() }
-            guard let prepared = preparedHandoff else { return nil }
-            // A scheduled send may have acknowledged part of the batch since
-            // preparation. Values added after preparation belong to neither handoff.
-            let pending = Set(propertiesStorage.all())
-            let batch = prepared.properties.filter { pending.contains($0) }
+            let prepared = preparedHandoff
+            let batch = propertiesStorage.all()
+            clearDelayedPropertiesLocked()
+            guard let prepared else { return nil }
+            let incoming = prepared.incoming.all()
+            if !incoming.isEmpty {
+                incoming.forEach(propertiesStorage.save)
+                scheduleSendingPropertiesLocked(withDelay: sendPropertiesRetryDelay)
+            }
+            // Any outgoing writes after preparation are still in the live batch.
+            // Values acknowledged before the switch have already been removed.
             guard !batch.isEmpty else { return nil }
             let startDrain = committedHandoffs[prepared.userId] == nil
             committedHandoffs[prepared.userId, default: []].append(Handoff(properties: batch, inFlight: sendingInFlight))

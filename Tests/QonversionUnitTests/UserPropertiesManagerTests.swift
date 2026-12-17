@@ -89,6 +89,40 @@ final class UserPropertiesManagerTests: XCTestCase {
         subject.clearDelayedProperties()
     }
 
+    func testSettersAcrossPreparedSwitchDeliverEachUsersLatestValue() async throws {
+        let jobs = CapturedHandoffs()
+        let subject = UserPropertiesManager(
+            requestProcessor: requestProcessor, propertiesStorage: propertiesStorage,
+            delayCalculator: IncrementalDelayCalculator(), userIdProvider: config,
+            userManager: userManager, integrationsInfoCollector: integrationsCollector,
+            logger: LoggerWrapper(), scheduleHandoff: { jobs.append($0) },
+            scheduleProperties: { _, _ in Task {} }
+        )
+        defer { subject.clearDelayedProperties() }
+        config.userId = "outgoing"
+        subject.setCustomUserProperty(key: "plan", value: "before")
+        await subject.userWillChange()
+        subject.setCustomUserProperty(key: "plan", value: "outgoing-latest")
+        subject.setCustomUserProperty(key: "outgoing_only", value: "private")
+        config.userId = "incoming"
+        subject.setCustomUserProperty(key: "plan", value: "incoming-latest")
+        requestProcessor.results = [propertiesSaved, propertiesSaved]
+        try await subject.sendProperties(force: true)
+        subject.userDidChange()
+        for job in jobs.actions { await job() }
+        try await subject.sendProperties(force: true)
+
+        let writes = requestProcessor.processedRequests.flatMap { request -> [String] in
+            guard case let .sendProperties(uid, _, body, _) = request,
+                  let properties = body["properties"] as? [RequestBodyDict] else { return [] }
+            return properties.compactMap { property in
+                guard let key = property["key"] as? String, let value = property["value"] as? String else { return nil }
+                return "\(uid):\(key)=\(value)"
+            }
+        }
+        XCTAssertEqual(writes.sorted(), ["incoming:plan=incoming-latest", "outgoing:outgoing_only=private", "outgoing:plan=outgoing-latest"])
+    }
+
     func testAbortedOwnerHandoffLeavesPendingPropertiesRetryable() async throws {
         let property = Qonversion.UserProperty(key: "outgoing", value: "pending")
         propertiesStorage.save(property)
@@ -264,7 +298,12 @@ final class UserPropertiesManagerTests: XCTestCase {
         XCTAssertTrue(didStart)
         propertiesStorage.save(Qonversion.UserProperty(key: "second", value: "2"))
         async let forced: Void = manager.sendProperties(force: true)
-        try await requireCheckpoint(joined)
+        do {
+            try await requireCheckpoint(joined)
+        } catch {
+            await gate.open()
+            throw error
+        }
         await gate.open()
         _ = try await batchInFlight
         _ = try await forced
