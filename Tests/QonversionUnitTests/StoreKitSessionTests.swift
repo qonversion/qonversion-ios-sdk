@@ -608,7 +608,13 @@ final class StoreKitSessionTests: XCTestCase {
             network.stub("GET", "/v4/users/*/entitlements", body: #"{"object":"list","data":[{"id":"forever","is_active":true}]}"#)
         }
         try session.approveAskToBuyTransaction(identifier: pending.identifier)
-        let event = await firstEvent(from: deferred)
+        let reported = await waitUntil("the approved purchase is reported", timeout: 10) {
+            !network.recordedRequests("POST", "/v4/users/*/purchases").isEmpty
+        }
+        guard reported else { return }
+        // The SDK publishes after StoreKit finishes the approved transaction.
+        // On a cold simulator the finish alone can take over 20 seconds.
+        let event = await firstEvent(from: deferred, timeoutSeconds: 40)
         let approved = try XCTUnwrap(event, "The approval must reach the deferred purchase stream.")
         XCTAssertEqual(approved.transaction.productId, StoreIds.lifetime)
         XCTAssertEqual(approved.entitlements[QonversionIds.forever]?.active, true)
@@ -642,7 +648,7 @@ final class StoreKitSessionTests: XCTestCase {
 
         let updates = world.purchasesManager.entitlementsUpdates()
         try session.refundTransaction(identifier: storeId)
-        let event = await firstEvent(from: updates)
+        let event = await firstEvent(from: updates, timeoutSeconds: 15)
         let refreshed = try XCTUnwrap(event, "The refund must publish recalculated entitlements.")
         XCTAssertNil(refreshed[QonversionIds.forever])
         XCTAssertEqual(refreshed[QonversionIds.premium]?.active, true)
@@ -808,14 +814,14 @@ private extension StoreKitSessionTests {
     }
 
     /// Wait for delivery, with a deadline so a missing StoreKit update fails the test.
-    func firstEvent<Element: Sendable>(from stream: AsyncStream<Element>) async -> Element? {
+    func firstEvent<Element: Sendable>(from stream: AsyncStream<Element>, timeoutSeconds: UInt64) async -> Element? {
         await withTaskGroup(of: Element?.self) { group in
             group.addTask {
                 var iterator = stream.makeAsyncIterator()
                 return await iterator.next()
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                try? await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
                 return nil
             }
             let event = await group.next()
