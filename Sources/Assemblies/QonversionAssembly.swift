@@ -124,7 +124,24 @@ final class QonversionAssembly {
     /// Resends requests that failed on transport in previous sessions —
     /// called once per initialization by the facade, after the graph is built.
     func replayStoredRequests() {
-        servicesAssembly.requestProcessor().processStoredRequests()
+        let processor = servicesAssembly.requestProcessor()
+        let migration = LegacyPurchaseReportMigration(
+            host: miscAssembly.userDefaults, mirror: UserDefaults(suiteName: LegacyDefaults.suiteName),
+            apiKey: miscAssembly.apiKey, userId: miscAssembly.internalConfig.userId
+        )
+        guard migration.hasArchives else {
+            processor.processStoredRequests()
+            return
+        }
+
+        let store = servicesAssembly.storeKitFacade()
+        let service = servicesAssembly.purchasesService()
+        let queue = miscAssembly.requestsStorage()
+        let access = TransactionAccess(localStorage: miscAssembly.localStorage())
+        Task {
+            await migration.stage(store: store, service: service, queue: queue, access: access)
+            processor.processStoredRequests()
+        }
     }
 
     /// Starts capturing uncaught exceptions raised inside the SDK, chaining to

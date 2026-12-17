@@ -245,3 +245,122 @@ enum LegacyDefaults {
         return root
     }
 }
+
+
+/// Recover only the identifiers from 6.18's two archives. The original
+/// request, receipt, URL and credentials never leave the archive. Reports are
+/// rebuilt from locally verified StoreKit history and use the normal v4 queue.
+struct LegacyPurchaseReportMigration {
+    private static let keyed = "com.qonversion.keys.requests.stored.purchases"
+    private static let mixed = "storedRequests"
+
+    private struct Purchase: Decodable, Hashable {
+        let transaction_id: String
+        let original_transaction_id: String
+        let product: String
+    }
+
+    private struct Body: Decodable {
+        let access_token: String
+        let debug_mode: Bool
+        let q_uid: String
+        let client_uid: String
+        let purchase: Purchase
+    }
+
+    let host: UserDefaults
+    let mirror: UserDefaults?
+    let apiKey: String
+    let userId: String
+
+    private var sources: [UserDefaults] {
+        [host, LegacyDefaults.matchingMirror(for: userId, suite: mirror)].compactMap { $0 }
+    }
+
+    var hasArchives: Bool {
+        sources.contains { $0.data(forKey: Self.keyed) != nil || $0.data(forKey: Self.mixed) != nil }
+    }
+
+    // Scoped independently of the current user's caches. A logout, a return
+    // to the original account or a mirrored archive must not re-import a row.
+    private var stagedKey: String {
+        "qonversion.keys.legacyPurchaseReports.\(apiKey.utf8.count).\(apiKey).\(userId)"
+    }
+
+    func stage(store: StoreKitFacadeInterface, service: PurchasesServiceInterface, queue: RequestsStorageInterface, access: TransactionAccess) async {
+        guard !apiKey.isEmpty, !userId.isEmpty else { return }
+        var staged = Set(host.stringArray(forKey: stagedKey) ?? [])
+        let candidates = Set(sources.flatMap { purchases(in: $0) }).filter { !staged.contains($0.transaction_id) }
+        guard !candidates.isEmpty, let history = try? await store.historicalData() else { return }
+
+        let byId = Dictionary(grouping: candidates, by: \.transaction_id)
+        let state = access.snapshot()
+        for transaction in history {
+            guard let id = transaction.id, !staged.contains(id), !state.denials.contains(id),
+                  let matches = byId[id], matches.count == 1, let purchase = matches.first,
+                  transaction.originalId == purchase.original_transaction_id,
+                  transaction.productId == purchase.product, transaction.revocationDate == nil,
+                  transaction.jws?.isEmpty == false else { continue }
+            if let owner = state.owners[id], owner != userId { continue }
+
+            service.enqueueForUserCreation(transaction, userId: userId, options: nil, trigger: .handleStoreKit2Transactions)
+            // Claim the transfer only once its new durable copy exists.
+            // Every retry from here on is owned by the v4 queue.
+            if queue.fetchRequests().contains(where: { $0.transactionId == id && $0.purchaseUserId == userId }) {
+                staged.insert(id)
+                host.set(staged.sorted(), forKey: stagedKey)
+            }
+        }
+    }
+
+    private func purchases(in source: UserDefaults) -> [Purchase] {
+        var purchases: [Purchase] = []
+        if let requests = archive(Self.keyed, in: source) as? [String: NSURLRequest] {
+            for (id, request) in requests {
+                if let purchase = purchase(in: request), purchase.transaction_id == id {
+                    purchases.append(purchase)
+                }
+            }
+        }
+        if let requests = archive(Self.mixed, in: source) as? [NSURLRequest] {
+            purchases.append(contentsOf: requests.compactMap { purchase(in: $0) })
+        }
+        return purchases
+    }
+
+    private func purchase(in request: NSURLRequest) -> Purchase? {
+        guard request.httpMethod == "POST", request.url?.path == "/v1/user/purchase",
+              let data = request.httpBody, let body = try? JSONDecoder().decode(Body.self, from: data),
+              body.q_uid == userId, body.client_uid == userId, !body.access_token.isEmpty,
+              !body.purchase.transaction_id.isEmpty, !body.purchase.original_transaction_id.isEmpty,
+              !body.purchase.product.isEmpty else { return nil }
+
+        // 6.18 stored the unprefixed key in the body. The project actually
+        // used for authorization has a test_ prefix when debug mode is on.
+        let effectiveKey = body.debug_mode ? "test_" + body.access_token : body.access_token
+        guard effectiveKey == apiKey, request.value(forHTTPHeaderField: "Authorization") == "Bearer " + apiKey else { return nil }
+        return body.purchase
+    }
+
+    private func archive(_ key: String, in source: UserDefaults) -> Any? {
+        // QNUserDefaultsStorage wrapped QNAPIClient's archived collection in
+        // a second keyed archive. Restrict decoding to Foundation types.
+        guard let outer = source.data(forKey: key),
+              let inner = try? NSKeyedUnarchiver.unarchivedObject(ofClass: NSData.self, from: outer) else { return nil }
+        // Foundation cannot decode the archived NSURLRequest with secure
+        // coding enabled on all supported versions. Validate the complete
+        // archive class table before decoding 6.18's non-secure format.
+        let allowed: Set<String> = [
+            "NSObject", "NSArray", "NSMutableArray", "NSDictionary", "NSMutableDictionary",
+            "NSURLRequest", "NSMutableURLRequest", "NSURL", "NSString", "NSMutableString",
+            "NSData", "NSMutableData", "NSNumber", "NSValue"
+        ]
+        guard let plist = try? PropertyListSerialization.propertyList(from: inner as Data, format: nil) as? [String: Any],
+              let objects = plist["$objects"] as? [Any] else { return nil }
+        for case let object as [String: Any] in objects where object["$classname"] != nil {
+            guard let name = object["$classname"] as? String, allowed.contains(name),
+                  let classes = object["$classes"] as? [String], classes.allSatisfy(allowed.contains) else { return nil }
+        }
+        return LegacyDefaults.unarchivedRoot(from: inner as Data, classMappings: [:])
+    }
+}

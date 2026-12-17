@@ -373,9 +373,26 @@ repeated connection failures, it stored purchase, init and attribution requests
 together under `storedRequests`. Version 7 preserves both archives in the
 6.x SDK defaults suite and in the host's custom defaults when configured.
 
-Version 7 keeps those reports for future reconciliation. It sends unfinished
-StoreKit transactions at launch. In Analytics mode, the host may already have
-finished a purchase, so the launch sweep cannot recover every archived report.
+Version 7 checks both archives against the active project and user at launch.
+An entry must match the effective project key (including the old debug prefix),
+both user identifiers, and a locally verified, unrevoked StoreKit transaction
+with the same transaction ID, original transaction ID and product ID. Version 7
+builds a fresh v4 report from that transaction. It never submits the old HTTP
+request or app receipt. The backend looks up the signed transaction with Apple
+using the transaction ID.
+
+Matching copies across both archives and defaults suites share one v4 retry.
+Once the report is queued, a per-project and per-user record prevents another
+import on the next launch. Both original archives remain intact. Missing,
+ambiguous and mismatched entries stay in place for later reconciliation.
+
+**Some finished purchases cannot be recovered on the device.** In Analytics
+mode the app may have finished the transaction before the SDK delivered it.
+[StoreKit transaction history](https://developer.apple.com/documentation/storekit/transaction/all)
+normally excludes finished consumables. Before upgrading, reconcile any
+outstanding reports with your server. Apple recommends server-side tracking
+of consumable deliveries before enabling
+[`SKIncludeConsumableInAppPurchaseHistory`](https://developer.apple.com/documentation/bundleresources/information-property-list/skincludeconsumableinapppurchasehistory).
 
 ## Maintainer workflow for a 7.x alpha
 

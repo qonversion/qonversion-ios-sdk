@@ -331,3 +331,153 @@ final class LegacyMigrationHostDefaultsTests: XCTestCase {
         }
     }
 }
+
+
+final class LegacyPurchaseReportMigrationTests: XCTestCase {
+    private let keyed = "com.qonversion.keys.requests.stored.purchases"
+    private let mixed = "storedRequests"
+    private let host = TestDefaults.makeIsolated("reports-host")
+    private let mirror = TestDefaults.makeIsolated("reports-mirror")
+    private let store = MockStoreKitFacade()
+
+    private func archive(_ value: Any) throws -> Data {
+        let data = try NSKeyedArchiver.archivedData(withRootObject: value, requiringSecureCoding: false)
+        return try NSKeyedArchiver.archivedData(withRootObject: data, requiringSecureCoding: false)
+    }
+
+    private func request(_ id: String, product: String, uid: String = "buyer", key: String = "project",
+                         debug: Bool = false, bearer: String = "project", route: String = "purchase") throws -> NSURLRequest {
+        var request = URLRequest(url: try XCTUnwrap(URL(string: "https://old.invalid/v1/user/" + route)))
+        request.httpMethod = "POST"
+        request.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "access_token": key, "debug_mode": debug, "q_uid": uid, "client_uid": uid, "receipt": "old-app-receipt",
+            "purchase": ["product": product, "transaction_id": id, "original_transaction_id": id]
+        ])
+        return request as NSURLRequest
+    }
+
+    private func stage(apiKey: String = "project") async -> RequestsStorageInterface {
+        let migration = LegacyPurchaseReportMigration(host: host, mirror: mirror, apiKey: apiKey, userId: "buyer")
+        let misc = MiscAssembly(apiKey: apiKey, userDefaults: host, internalConfig: InternalConfig(userId: "buyer"))
+        let services = ServicesAssembly(apiKey: apiKey, miscAssembly: misc)
+        misc.servicesAssembly = services
+        let queue = misc.requestsStorage()
+        await migration.stage(store: store, service: services.purchasesService(), queue: queue, access: TransactionAccess(localStorage: misc.localStorage()))
+        return queue
+    }
+
+    func testReal618QueueShapesTransferExactVerifiedTransactionsOnlyOnce() async throws {
+        let coins = try request("0", product: "test.consumable")
+        let lifetime = try request("1", product: "test.lifetime")
+        let failed = try archive(["1": lifetime])
+        let offline = try archive([try request("2", product: "other", route: "init"), coins, lifetime])
+        for defaults in [host, mirror] {
+            defaults.set(failed, forKey: keyed)
+            defaults.set(offline, forKey: mixed)
+        }
+
+        // Finished consumables may be absent from Transaction.all.
+        store.historicalDataResult = [
+            .init(id: "1", originalId: "1", productId: "test.lifetime", jws: "verified-1"),
+            .init(id: "2", originalId: "2", productId: "other", jws: "verified-2")
+        ]
+        let first = await stage()
+        XCTAssertEqual(first.fetchRequests().compactMap(\.transactionId), ["1"])
+        let report = try XCTUnwrap(first.fetchRequests().first)
+        XCTAssertEqual(report.purchaseUserId, "buyer")
+        XCTAssertTrue(report.url.hasSuffix("/v4/users/buyer/purchases"))
+        let body = try JSONSerialization.jsonObject(with: XCTUnwrap(report.body)) as? [String: Any]
+        XCTAssertEqual((body?["store_data"] as? [String: Any])?["receipt"] as? String, "verified-1")
+        XCTAssertNil(body?["access_token"])
+        XCTAssertNil(body?["receipt"])
+        first.remove(report)
+
+        store.historicalDataResult.append(.init(id: "0", originalId: "0", productId: "test.consumable", jws: "verified-0"))
+        let second = await stage()
+        XCTAssertEqual(second.fetchRequests().compactMap(\.transactionId), ["0"])
+        second.remove(try XCTUnwrap(second.fetchRequests().first))
+        let third = await stage()
+        XCTAssertTrue(third.fetchRequests().isEmpty)
+        XCTAssertEqual(store.historicalDataCallsCount, 2)
+        for defaults in [host, mirror] {
+            XCTAssertEqual(defaults.data(forKey: keyed), failed)
+            XCTAssertEqual(defaults.data(forKey: mixed), offline)
+        }
+    }
+
+    func testLaunchReplaysBothQueuesAsV4AfterAUserCreationOutage() async throws {
+        host.set("buyer", forKey: LegacyDefaults.userIdKey)
+        host.set(try archive(["1": request("1", product: "test.lifetime")]), forKey: keyed)
+        host.set(try archive([request("0", product: "test.consumable")]), forKey: mixed)
+        let wrapper = MockStoreKit2Wrapper()
+        wrapper.fetchAllResult = [
+            .init(id: "1", originalId: "1", productId: "test.lifetime", jws: "verified-1"),
+            .init(id: "0", originalId: "0", productId: "test.consumable", jws: "verified-0")
+        ]
+
+        func launch(offline: Bool) async throws -> StubNetworkProvider {
+            let network = StubNetworkProvider()
+            network.stub("POST", "/v4/users", status: offline ? 503 : 200,
+                         body: #"{"id":"buyer","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+            network.stub("POST", "/v4/users/buyer/purchases", body: #"{"user_id":"buyer"}"#)
+            network.stub("POST", "/v4/devices")
+            let assembly = QonversionAssembly(apiKey: "project", userDefaults: host)
+            assembly.servicesAssembly.storeKitWrapperOverride = wrapper
+            assembly.servicesAssembly.networkProviderOverride = network
+            let queue = assembly.servicesAssembly.miscAssembly.requestsStorage()
+            let auxiliary = StoredRequest(url: "https://api/v4/devices", method: "POST", body: nil, dedupKey: "createDevice-test")
+            queue.append(auxiliary)
+            assembly.replayStoredRequests()
+            let deadline = Date().addingTimeInterval(3)
+            while Date() < deadline {
+                let pending = queue.fetchRequests()
+                if !pending.contains(auxiliary) && (offline || pending.isEmpty) { break }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            XCTAssertFalse(queue.fetchRequests().contains(auxiliary))
+            XCTAssertEqual(queue.fetchRequests().compactMap(\.transactionId).sorted(), offline ? ["0", "1"] : [])
+            XCTAssertTrue(network.recordedRequests("POST", "/v1/user/purchase").isEmpty)
+            return network
+        }
+
+        let outage = try await launch(offline: true)
+        XCTAssertTrue(outage.recordedRequests("POST", "/v4/users/*/purchases").isEmpty)
+        let recovered = try await launch(offline: false)
+        XCTAssertEqual(recovered.recordedRequests("POST", "/v4/users/buyer/purchases").count, 2)
+        let again = try await launch(offline: false)
+        XCTAssertTrue(again.recordedRequests("POST", "/v4/users/*/purchases").isEmpty)
+    }
+
+    func testConflictsForeignDataAndMissingProofStayArchived() async throws {
+        let archived = try archive([
+            request("1", product: "coins", uid: "other"), request("2", product: "coins", key: "another"),
+            request("3", product: "coins", debug: true), request("4", product: "coins", bearer: "another"),
+            request("5", product: "other"), request("6", product: "coins"), request("7", product: "coins"),
+            request("8", product: "coins"), request("9", product: "coins"), request("9", product: "conflict")
+        ])
+        host.set(archived, forKey: mixed)
+        mirror.set("other", forKey: LegacyDefaults.userIdKey)
+        mirror.set(try archive(["10": request("10", product: "coins")]), forKey: keyed)
+        host.set(try archive(["mismatch": request("11", product: "coins")]), forKey: keyed)
+        for number in 1...11 {
+            let id = String(number)
+            let originalId = number == 6 ? "foreign" : id
+            let transaction = Qonversion.Transaction(id: id, originalId: originalId, productId: "coins",
+                                                     jws: number == 7 ? nil : "proof", revocationDate: number == 8 ? Date() : nil)
+            store.historicalDataResult.append(transaction)
+        }
+        let queue = await stage()
+        XCTAssertTrue(queue.fetchRequests().isEmpty)
+        XCTAssertEqual(host.data(forKey: mixed), archived)
+    }
+
+    func testLegacyDebugKeyRequiresTheEffectiveProjectInTheHeaderAndConfiguration() async throws {
+        mirror.set(try archive([request("1", product: "coins", debug: true, bearer: "test_project")]), forKey: mixed)
+        store.historicalDataResult = [.init(id: "1", originalId: "1", productId: "coins", jws: "proof")]
+        let production = await stage()
+        XCTAssertTrue(production.fetchRequests().isEmpty)
+        let debug = await stage(apiKey: "test_project")
+        XCTAssertEqual(debug.fetchRequests().compactMap(\.transactionId), ["1"])
+    }
+}
