@@ -537,15 +537,11 @@ final class StoreKitSessionTests: XCTestCase {
             throw XCTSkip("SKTestSession.buyProduct(identifier:options:) requires iOS 17 / macOS 14 / tvOS 17 / watchOS 10")
         }
 
-        // Warm the catalog so the local calculation has products to work with.
-        _ = try await world.productsManager.products()
-
-        // No settling wait before the trigger: Transaction.updates replays
-        // unfinished transactions to late subscribers, so a listener that
-        // attaches after the purchase still receives it. Attachment timing is
-        // therefore not observable here — only the effect is, and that is
-        // polled with a deadline below.
+        // Subscribe before warming the catalog so even an immediate purchase
+        // is observed via Transaction.updates, without a second sweep.
         world.purchasesManager.startObservingTransactions()
+        let deferred = world.purchasesManager.deferredPurchases()
+        _ = try await world.productsManager.products()
 
         let network: StubNetworkProvider = world.network
         let outOfBand: StoreKit.Transaction = try await session.buyProduct(identifier: StoreIds.yearly)
@@ -567,8 +563,14 @@ final class StoreKitSessionTests: XCTestCase {
         XCTAssertEqual(payload["transactionId"] as? String, outOfBandId)
         XCTAssertEqual(payload["productId"] as? String, StoreIds.yearly)
 
-        // Subscription management finishes an observed transaction after the
-        // backend confirms it.
+        // A recorded POST means the send began. In subscription management
+        // the confirmed purchase reaches the stream only after finish() returns.
+        // Give that operation the same deadline as Ask to Buy, then check
+        // StoreKit independently for the exact transaction.
+        let delivery = await firstEvent(from: deferred, timeoutSeconds: 40)
+        let delivered = try XCTUnwrap(delivery, "The confirmed out-of-band purchase must reach the host.")
+        XCTAssertEqual(delivered.transaction.id, outOfBandId)
+        XCTAssertEqual(delivered.entitlementsSource, .backend)
         let facade: StoreKitFacade = world.storeKitFacade
         await waitUntilAsync("the confirmed transaction is finished with the store") {
             let pending: [Qonversion.Transaction] = await facade.unfinishedTransactions()
@@ -576,7 +578,11 @@ final class StoreKitSessionTests: XCTestCase {
         }
         let unfinished: [Qonversion.Transaction] = await facade.unfinishedTransactions()
         XCTAssertFalse(unfinished.contains { $0.id == outOfBandId })
+        let completedReports = network.recordedRequests("POST", "/v4/users/*/purchases")
+        XCTAssertEqual(completedReports.compactMap(Self.reportedTransactionId), [outOfBandId])
+        XCTAssertEqual(completedReports.count, 1)
     }
+
     func testAskToBuyGrantsAccessOnlyAfterApproval() async throws {
         try requireStoreKit()
         world.stubEmptyRemoteEntitlements()
