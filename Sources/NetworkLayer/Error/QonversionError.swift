@@ -83,6 +83,61 @@ extension Error {
         return false
     }
 
+    /// The status the backend answered with, wherever it sits in the chain of
+    /// errors the layers above wrapped it in.
+    var backendStatusCode: Int? {
+        guard let qonversionError = self as? QonversionError else { return nil }
+        if let statusCode = qonversionError.additionalInfo?[ErrorConstants.statusCodeKey.rawValue] as? Int {
+            return statusCode
+        }
+
+        return qonversionError.error?.backendStatusCode
+    }
+
+    /// The backend refused the request rather than failing to answer it: any
+    /// 4xx but the ones that clear on their own. Repeating such a request gets
+    /// the same answer forever, so the caller has to stop instead of retrying.
+    ///
+    /// 401/402/403 are excluded: they describe the state of the project (a
+    /// revoked key, an overdue account, a misconfigured proxy), not a verdict
+    /// on the request, and they clear once the project is fixed. The critical
+    /// error latch and the replay queue handle those.
+    ///
+    /// 404 is excluded too: on a nested route it says the user (or the mapped
+    /// product) is not there YET, not that the request was refused — the
+    /// backend answers `not_found`/`relation_not_found` for that, and the SDK
+    /// itself reads a 404 as an absent entity (``UserService/identity(for:)``).
+    /// The report stays retriable: the transaction is neither finished nor
+    /// blacklisted.
+    var isRejectedByBackend: Bool {
+        guard let statusCode: Int = backendStatusCode else { return false }
+
+        return (ResponseCode.clientErrorMin.rawValue...ResponseCode.clientErrorMax.rawValue).contains(statusCode)
+            && statusCode != ResponseCode.tooManyRequests.rawValue
+            && statusCode != ResponseCode.requestTimeout.rawValue
+            && statusCode != ResponseCode.unauthorized.rawValue
+            && statusCode != ResponseCode.paymentRequired.rawValue
+            && statusCode != ResponseCode.forbidden.rawValue
+            && statusCode != ResponseCode.notFound.rawValue
+    }
+
+    /// The backend refused the PURCHASE, not the request that carried it: a
+    /// fraud verdict or a payload its validation could never accept. No client
+    /// version reports such a transaction successfully, so the SDK may finish
+    /// it — which destroys the store's only copy.
+    ///
+    /// A bare 400 (`invalid_data`, `invalid_request`) and every unmapped 4xx
+    /// stay out: they say the SDK built the body wrong, and a fixed client
+    /// reports the very same purchase successfully.
+    var isUnacceptablePurchase: Bool {
+        guard isRejectedByBackend, let qonversionError = self as? QonversionError else { return false }
+        // The verdict travels in the API code, which survives the wrapping the
+        // layers above add; their own `type` describes the operation instead.
+        guard let verdict: QonversionErrorType = QonversionErrorType(apiCode: qonversionError.apiCode) else { return false }
+
+        return verdict == .fraudPurchase || verdict == .receiptValidationError
+    }
+
     /// What a public API is allowed to throw. Every public entry point
     /// documents ``QonversionError``, so a bare `CancellationError` — a Swift
     /// runtime type that no `catch let error as QonversionError` can classify

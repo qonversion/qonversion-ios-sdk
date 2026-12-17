@@ -43,6 +43,11 @@ public final class Qonversion: @unchecked Sendable {
     
     /// An entry point to use Qonversion SDK. Call to initialize Qonversion SDK with required and extra configs.
     /// The function is the best way to set additional configs you need to use Qonversion SDK.
+    ///
+    /// The first call wins. A repeated one is ignored in full — the SDK keeps
+    /// running with the `apiKey`, `launchMode`, `userDefaults`, `proxyURL` and
+    /// `entitlementsCacheLifetime` of the first call, and returns that same
+    /// instance. Switching to another project requires restarting the process.
     /// - Parameter configuration: a config that contains key SDK settings.
     /// - Returns: Initialized instance of the ``Qonversion`` SDK.
     @discardableResult
@@ -54,8 +59,13 @@ public final class Qonversion: @unchecked Sendable {
         shared.stateLock.lock()
         guard shared.managers == nil else {
             let logger: LoggerWrapper? = shared.logger
+            let active: ActiveConfiguration? = shared.activeConfiguration
             shared.stateLock.unlock()
-            logger?.warning("Qonversion.initialize called more than once — the repeated call is ignored.")
+            if let active, active.apiKey != configuration.apiKey || active.launchMode != configuration.launchMode {
+                logger?.error("Qonversion.initialize ignored: the SDK is already running with project \(active.apiKey) in \(active.launchMode) mode; the passed project \(configuration.apiKey) in \(configuration.launchMode) mode is NOT applied. Restart the process to switch projects.")
+            } else {
+                logger?.warning("Qonversion.initialize called more than once — the repeated call is ignored.")
+            }
             return shared
         }
 
@@ -76,6 +86,7 @@ public final class Qonversion: @unchecked Sendable {
             remoteConfigManager: assembly.remoteConfigManager()
         )
         shared.logger = assembly.servicesAssembly.miscAssemblyLogger()
+        shared.activeConfiguration = ActiveConfiguration(apiKey: configuration.apiKey, launchMode: configuration.launchMode)
         shared.managers = managers
         // Streams handed out before this point are waiting for the graph; they
         // start delivering from here on. Resumed outside the lock.
@@ -198,8 +209,10 @@ public final class Qonversion: @unchecked Sendable {
     /// track them (Analytics mode). Pass the verification results you receive
     /// from `Product.PurchaseResult` or `Transaction.updates`. The SDK never
     /// finishes these transactions — your app owns their lifecycle.
-    /// - Returns: true when every purchase was reported to Qonversion;
-    ///   failed reports are retried automatically by the offline queue.
+    /// - Returns: true when every purchase was reported to Qonversion. A report
+    ///   that failed for a temporary reason makes it false and is retried
+    ///   automatically by the offline queue; a purchase Qonversion refused for
+    ///   good is never reported again and does not make the answer false.
     @discardableResult
     public func handlePurchases(_ verificationResults: [VerificationResult<StoreKit.Transaction>]) async -> Bool {
         guard let managers: Managers = currentManagers() else {
@@ -213,10 +226,27 @@ public final class Qonversion: @unchecked Sendable {
     /// Requests a signed promotional offer for the product's subscription
     /// discount. Pass the result to ``purchase(_:options:)`` via
     /// ``PurchaseOptions/promoOffer``.
-    public func getPromotionalOffer(for product: Qonversion.Product, discountId: String) async throws -> Qonversion.PromotionalOffer {
+    ///
+    /// Eligibility is decided by Qonversion from the purchase history it
+    /// already holds, and "not eligible" is a normal answer, not a failure:
+    /// it arrives as a ``QonversionError`` of type
+    /// ``QonversionErrorType/promoOfferNotEligible`` and means the paywall
+    /// should show the full price. Every other failure is
+    /// ``QonversionErrorType/promoOfferSigningFailed``.
+    ///
+    /// The call neither uploads the App Store purchase history nor changes the
+    /// current Qonversion user. If a subscriber's earlier purchases are not
+    /// known to Qonversion yet, call ``syncHistoricalData()`` or
+    /// ``restore()`` — both document the user switch they may cause.
+    ///
+    /// - Parameter appAccountToken: The token the purchase will be made with.
+    /// The App Store checks the signed offer against the purchase's
+    /// `appAccountToken`, so pass here the very value that goes into
+    /// ``PurchaseOptions/appAccountToken``, or the store refuses the offer.
+    public func getPromotionalOffer(for product: Qonversion.Product, discountId: String, appAccountToken: UUID? = nil) async throws -> Qonversion.PromotionalOffer {
         let managers: Managers = try requireManagers()
 
-        return try await managers.purchasesManager.promotionalOffer(for: product, discountId: discountId)
+        return try await managers.purchasesManager.promotionalOffer(for: product, discountId: discountId, appAccountToken: appAccountToken)
     }
 
     /// A stream of purchases promoted in the App Store. Call purchase() on a
@@ -596,8 +626,16 @@ public final class Qonversion: @unchecked Sendable {
         let remoteConfigManager: RemoteConfigManagerInterface
     }
 
+    /// What the graph was built with, kept so a repeated initialize() can tell
+    /// a harmless duplicate call from one that meant to switch projects.
+    private struct ActiveConfiguration {
+        let apiKey: String
+        let launchMode: Qonversion.LaunchMode
+    }
+
     private let stateLock = NSLock()
     private var managers: Managers?
+    private var activeConfiguration: ActiveConfiguration?
     private var logger: LoggerWrapper?
 
     /// Streams created before initialize(), waiting for the graph to exist.

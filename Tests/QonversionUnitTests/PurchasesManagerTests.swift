@@ -41,13 +41,17 @@ final class PurchasesManagerTests: XCTestCase {
         manager = makeManager()
     }
 
-    private func makeManager(launchMode: Qonversion.LaunchMode = .analytics, reportsGate: TransactionReportsGate = TransactionReportsGate()) -> PurchasesManager {
+    private func makeManager(
+        launchMode: Qonversion.LaunchMode = .analytics,
+        reportsGate: TransactionReportsGate = TransactionReportsGate(),
+        entitlements: EntitlementsManagerInterface? = nil
+    ) -> PurchasesManager {
         config.launchMode = launchMode
         return PurchasesManager(
             purchasesService: service,
             storeKitFacade: facade,
             userManager: userManager,
-            entitlementsManager: entitlementsManager,
+            entitlementsManager: entitlements ?? entitlementsManager,
             userIdProvider: config,
             launchModeProvider: config,
             purchaseAssociationsStorage: PurchaseAssociationsStorage(localStorage: localStorage),
@@ -605,6 +609,51 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(entitlementsManager.localFallbackTransactions.first?.map(\.id), ["t1"])
     }
 
+    func testRestoreDoesNotResurrectARefundedPurchaseOffline() async throws {
+        // A non-renewing subscription bought twice with the latest purchase
+        // refunded: such a product has no period to expire, so the paid
+        // transaction the refund replaced would read as a lifetime grant.
+        let entitlementsService = MockEntitlementsService()
+        entitlementsService.error = QonversionError(type: .internal)
+        let productsManager = MockProductsManager()
+        productsManager.cachedProductsResult = [makeProduct()]
+        productsManager.cachedMapping = ["pro": ["premium"]]
+        let calculatingEntitlementsManager = EntitlementsManager(
+            entitlementsService: entitlementsService,
+            storeKitFacade: facade,
+            productsDataSource: productsManager,
+            userManager: userManager,
+            userIdProvider: config,
+            localStorage: localStorage,
+            cacheLifetime: Qonversion.EntitlementsCacheLifetime.month.seconds,
+            logger: LoggerWrapper()
+        )
+        manager = makeManager(entitlements: calculatingEntitlementsManager)
+        let paid = makeTransaction(id: "paid", purchaseDate: Date(timeIntervalSince1970: 1_600_000_000))
+        let refunded = makeRevokedTransaction(id: "refunded", purchaseDate: Date(timeIntervalSince1970: 1_700_000_000))
+        facade.restoreResult = [paid, refunded]
+
+        let entitlements: [String: Qonversion.Entitlement] = try await manager.restore()
+
+        XCTAssertNil(entitlements["premium"], "the refunded purchase must not grant access offline")
+        XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["paid"], "a refund is not a purchase, so the transaction that paid for the product is the one to report")
+    }
+
+    func testRestoreReportsThePaidTransactionARevocationReplaced() async throws {
+        // The backend knows nothing about this user's purchases (a reinstall
+        // makes a new anonymous one), so a product dropped from the report is
+        // a product the user loses access to.
+        let paid = makeTransaction(id: "paid-2024", productId: "com.app.year_access", purchaseDate: Date(timeIntervalSince1970: 1_704_067_200))
+        let refunded = makeRevokedTransaction(id: "refunded-2025", productId: "com.app.year_access", purchaseDate: Date(timeIntervalSince1970: 1_735_689_600))
+        facade.restoreResult = [paid, refunded]
+        entitlementsManager.entitlementsResult = [:]
+
+        _ = try await manager.restore()
+
+        XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["paid-2024"],
+                       "a revocation must not take its product's slot away from the transaction that paid for it")
+    }
+
     func testRestoreNonEligibleFailureThrows() async {
         facade.restoreResult = [makeTransaction(id: "t1")]
         service.error = MockError.stubbed
@@ -732,6 +781,316 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertTrue(facade.finishedTransactions.isEmpty)
         let received = await collector.received
         XCTAssertTrue(received.isEmpty)
+    }
+
+    // MARK: - terminally rejected transactions (backend refused for good)
+
+    private func rejectedError(statusCode: Int = 400) -> QonversionError {
+        QonversionError(type: .unknown, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: statusCode])
+    }
+
+    /// The backend's verdict on the purchase itself — no client version ever
+    /// gets it accepted.
+    private func unacceptablePurchaseError() -> QonversionError {
+        QonversionError(type: .fraudPurchase,
+                        additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 422],
+                        apiCode: "purchase_fraud",
+                        apiType: "logical")
+    }
+
+    /// The gateway refused a body the SDK built itself — a fixed client
+    /// reports the very same purchase successfully.
+    private func malformedBodyError() -> QonversionError {
+        QonversionError(type: .invalidRequest,
+                        additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 400],
+                        apiCode: "invalid_data",
+                        apiType: "request")
+    }
+
+    func testAPurchaseTheGatewayRefusedOverTheBodyStaysReportable() async {
+        // 400 invalid_data says the SDK sent a field the gateway would not
+        // take, not that the purchase is bad. Finishing it would destroy the
+        // store's only copy of a purchase the user paid for.
+        manager = makeManager(launchMode: .subscriptionManagement)
+        facade.purchaseResult = makeTransaction(id: "p1")
+        service.error = malformedBodyError()
+
+        _ = try? await manager.purchase(makeProduct())
+
+        let rejected: [String]? = try? localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self)
+        XCTAssertNil(rejected, "a body the SDK got wrong must not ban the purchase forever")
+        XCTAssertTrue(facade.finishedTransactions.isEmpty, "an unreported transaction must stay unfinished for a re-report")
+
+        service.error = nil
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "p1")]
+        await manager.processUnfinishedTransactions()
+
+        XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["p1", "p1"], "a fixed client must post the transaction again")
+        XCTAssertEqual(facade.finishedTransactions.map(\.id), ["p1"])
+    }
+
+    func testAnObservedTransactionRefusedOverTheBodyStaysReportable() async {
+        manager = makeManager(launchMode: .subscriptionManagement)
+        service.error = malformedBodyError()
+        manager.transactionUpdated(makeTransaction(id: "u1"))
+        await waitUntil { self.service.sentTransactions.count >= 1 }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertTrue(facade.finishedTransactions.isEmpty, "finishing a transaction the SDK never reported loses the purchase for good")
+        let rejected: [String]? = try? localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self)
+        XCTAssertNil(rejected, "a body the SDK got wrong must not ban the purchase forever")
+
+        service.error = nil
+        manager.transactionUpdated(makeTransaction(id: "u1"))
+
+        await waitUntil { self.service.sentTransactions.count >= 2 }
+        XCTAssertEqual(service.sentTransactions.count, 2, "a fixed client must post the transaction again")
+    }
+
+    func testTheSweepReReportsATransactionRestoreLostOverTheBody() async throws {
+        // Restore refuses to fail over one transaction, but a 400 over the
+        // body is not a verdict on it: banning it here would make the sweep
+        // finish it unreported on the next delivery.
+        manager = makeManager(launchMode: .subscriptionManagement)
+        facade.restoreResult = [makeTransaction(id: "t1")]
+        service.error = malformedBodyError()
+        _ = try await manager.restore()
+
+        let rejected: [String]? = try? localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self)
+        XCTAssertNil(rejected, "a body the SDK got wrong must not ban the purchase forever")
+
+        service.error = nil
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "t1")]
+        await manager.processUnfinishedTransactions()
+
+        XCTAssertEqual(service.sentTransactions.count, 2, "a fixed client must post the transaction again")
+        XCTAssertEqual(facade.finishedTransactions.map(\.id), ["t1"], "only a delivered report may finish the transaction")
+    }
+
+    func testHandleTransactionsRePostsATransactionLostOverTheBody() async {
+        service.error = malformedBodyError()
+        let firstResult: Bool = await manager.handle(transactions: [makeTransaction(id: "t1")])
+
+        // The host hands its transactions over on every launch (Analytics mode).
+        service.error = nil
+        let secondResult: Bool = await manager.handle(transactions: [makeTransaction(id: "t1")])
+
+        XCTAssertFalse(firstResult, "a report a fixed client can still deliver is a failure the host may retry")
+        XCTAssertTrue(secondResult)
+        XCTAssertEqual(service.sentTransactions.count, 2, "a fixed client must post the transaction again")
+    }
+
+    func testATerminallyRejectedTransactionIsNotFinishedInAnalyticsMode() async {
+        manager = makeManager(launchMode: .analytics)
+        service.error = unacceptablePurchaseError()
+
+        manager.transactionUpdated(makeTransaction(id: "rejected-1"))
+
+        await waitUntil { self.service.sentTransactions.count >= 1 }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertTrue(facade.finishedTransactions.isEmpty, "Analytics mode never finishes a transaction the SDK did not purchase")
+    }
+
+    func testATerminallyRejectedTransactionIsFinishedInSubscriptionManagementMode() async {
+        // An unfinished transaction is re-delivered by the store forever, and
+        // a rejected report cannot ever succeed — it must be finished so the
+        // store stops offering it back.
+        manager = makeManager(launchMode: .subscriptionManagement)
+        service.error = unacceptablePurchaseError()
+
+        manager.transactionUpdated(makeTransaction(id: "rejected-1"))
+
+        await waitUntil { !self.facade.finishedTransactions.isEmpty }
+        XCTAssertEqual(facade.finishedTransactions.map(\.id), ["rejected-1"])
+    }
+
+    func testATerminallyRejectedTransactionIsNotReReportedOnRedelivery() async {
+        manager = makeManager(launchMode: .analytics)
+        service.error = unacceptablePurchaseError()
+        manager.transactionUpdated(makeTransaction(id: "rejected-1"))
+        await waitUntil { self.service.sentTransactions.count >= 1 }
+
+        // The store re-delivers the still-unfinished transaction on the next
+        // launch (or the listener fires again for the same one).
+        manager.transactionUpdated(makeTransaction(id: "rejected-1"))
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertEqual(service.sentTransactions.count, 1, "a terminally rejected transaction must not be posted again")
+    }
+
+    func testANonTerminalReportFailureRemainsRetriableUnlikeARejection() async {
+        manager = makeManager(launchMode: .analytics)
+        service.error = URLError(.notConnectedToInternet)
+        manager.transactionUpdated(makeTransaction(id: "offline-1"))
+        await waitUntil { self.service.sentTransactions.count >= 1 }
+
+        service.error = nil
+        manager.transactionUpdated(makeTransaction(id: "offline-1"))
+        await waitUntil { self.service.sentTransactions.count >= 2 }
+
+        XCTAssertEqual(service.sentTransactions.count, 2, "an offline failure must stay retriable, unlike a terminal rejection")
+    }
+
+    func testRestoreReportsTheRemainingTransactionsAfterARejectedOne() async throws {
+        // A product deleted from the dashboard makes the backend refuse one of
+        // the restored transactions for good. That verdict is about that one
+        // transaction — the others still have to reach the backend, and the
+        // host still has to get its entitlements instead of an exception.
+        facade.restoreResult = [makeTransaction(id: "rejected-1", productId: "com.app.gone"),
+                                makeTransaction(id: "kept-1", productId: "com.app.pro")]
+        entitlementsManager.entitlementsResult = ["premium": entitlement(id: "premium")]
+        service.error = rejectedError(statusCode: 422)
+        service.onSend = { [weak self] in
+            guard let self, self.service.sentTransactions.count > 1 else { return }
+            self.service.error = nil
+        }
+
+        let entitlements: [String: Qonversion.Entitlement] = try await manager.restore()
+
+        XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["rejected-1", "kept-1"],
+                       "one refused transaction must not cancel the reports that follow it")
+        XCTAssertEqual(entitlements.keys.sorted(), ["premium"])
+    }
+
+    func testRestoreRetriesATransactionTheBackendRefusedForGood() async throws {
+        // An explicit restore is the only recovery the host can offer, and the
+        // refusal may have come from an outage the backend has since fixed.
+        facade.restoreResult = [makeTransaction(id: "rejected-1")]
+        service.error = rejectedError(statusCode: 422)
+        _ = try await manager.restore()
+
+        service.error = nil
+        facade.restoreResult = [makeTransaction(id: "rejected-1")]
+        let relaunched: PurchasesManager = makeManager()
+        _ = try await relaunched.restore()
+
+        XCTAssertEqual(service.sentTransactions.count, 2, "a restore the host asked for must report a refused transaction again")
+    }
+
+    func testTheSweepFinishesATransactionRestoreGotRefusedForGood() async throws {
+        // Restore records the refusal but leaves the transaction unfinished —
+        // it does not own the lifecycle. The sweep does, so it must finish it:
+        // otherwise the store re-delivers it on every launch forever.
+        manager = makeManager(launchMode: .subscriptionManagement)
+        facade.restoreResult = [makeTransaction(id: "t1")]
+        service.error = unacceptablePurchaseError()
+        _ = try await manager.restore()
+
+        service.error = nil
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "t1")]
+        await manager.processUnfinishedTransactions()
+
+        XCTAssertEqual(facade.finishedTransactions.map(\.id), ["t1"])
+        XCTAssertEqual(service.sentTransactions.count, 1, "a report the backend refused for good must not be posted again")
+    }
+
+    func testPurchaseFailsInsteadOfRePostingARefusedTransaction() async throws {
+        // The store hands the very same transaction back on every re-buy of an
+        // owned non-consumable, and it takes no money for it. Re-posting the
+        // report the backend already refused cannot succeed — but answering
+        // with a result the host cannot tell from a granted purchase is worse
+        // than the exception the first refusal already gave it.
+        manager = makeManager(launchMode: .subscriptionManagement)
+        facade.restoreResult = [makeTransaction(id: "t1")]
+        service.error = unacceptablePurchaseError()
+        _ = try await manager.restore()
+
+        service.error = nil
+        facade.purchaseResult = makeTransaction(id: "t1")
+        entitlementsManager.entitlementsResult = ["premium": entitlement(id: "premium")]
+
+        do {
+            _ = try await manager.purchase(makeProduct())
+            XCTFail("Expected the refused transaction to throw")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .purchaseReportingFailed, "the host must get the same failure the first refusal gave it")
+        } catch {
+            XCTFail("Unexpected error type: \(error)")
+        }
+
+        XCTAssertEqual(service.sentTransactions.count, 1, "a report the backend refused for good must not be posted again by a purchase")
+    }
+
+    func testAPurchaseTheBackendRefusedForGoodIsRecordedAndFinished() async {
+        manager = makeManager(launchMode: .subscriptionManagement)
+        facade.purchaseResult = makeTransaction(id: "p1")
+        service.error = unacceptablePurchaseError()
+
+        do {
+            _ = try await manager.purchase(makeProduct())
+            XCTFail("Expected the refused report to throw")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .purchaseReportingFailed)
+        } catch {
+            XCTFail("Unexpected error type: \(error)")
+        }
+
+        let rejected: [String]? = try? localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self)
+        XCTAssertEqual(rejected, ["p1"], "the refusal must outlive this launch, or the next one posts it again")
+        XCTAssertEqual(facade.finishedTransactions.map(\.id), ["p1"], "a transaction whose report can never succeed is re-delivered forever unless it is finished")
+    }
+
+    func testAPurchaseAnsweredWithNotFoundStaysRetriable() async {
+        // The backend answers 404 when the user row is not there yet — the
+        // report is not refused, so nothing may be banned or finished.
+        manager = makeManager(launchMode: .subscriptionManagement)
+        facade.purchaseResult = makeTransaction(id: "p1")
+        service.error = rejectedError(statusCode: 404)
+
+        _ = try? await manager.purchase(makeProduct())
+
+        let rejected: [String]? = try? localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self)
+        XCTAssertNil(rejected, "a missing user must not ban the transaction forever")
+        XCTAssertTrue(facade.finishedTransactions.isEmpty, "an unreported transaction must stay unfinished for a re-report")
+
+        service.error = nil
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "p1")]
+        await manager.processUnfinishedTransactions()
+
+        XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["p1", "p1"], "the next launch must post the transaction again")
+        XCTAssertEqual(facade.finishedTransactions.map(\.id), ["p1"])
+    }
+
+    func testHandleTransactionsNeitherRePostsNorFailsOverARefusedTransaction() async {
+        service.error = unacceptablePurchaseError()
+        let firstResult: Bool = await manager.handle(transactions: [makeTransaction(id: "t1")])
+
+        // The host hands its transactions over on every launch (Analytics mode).
+        service.error = nil
+        let secondResult: Bool = await manager.handle(transactions: [makeTransaction(id: "t1")])
+
+        XCTAssertEqual(service.sentTransactions.count, 1, "a transaction the backend refused for good must not be posted again")
+        XCTAssertTrue(firstResult, "a report nothing can make succeed is not a failure the host may retry")
+        XCTAssertTrue(secondResult)
+        XCTAssertTrue(facade.finishedTransactions.isEmpty, "the host app owns the transaction lifecycle here")
+    }
+
+    func testHistoricalSyncSkipsATransactionTheBackendRejectedForGood() async {
+        service.error = unacceptablePurchaseError()
+        manager.transactionUpdated(makeTransaction(id: "rejected-1"))
+        await waitUntil { self.service.sentTransactions.count >= 1 }
+
+        service.error = nil
+        facade.historicalDataResult = [makeTransaction(id: "rejected-1")]
+        await manager.syncHistoricalData()
+
+        XCTAssertEqual(service.sentTransactions.count, 1, "the sync must not re-post a report the backend already refused")
+        XCTAssertTrue(localStorage.bool(forKey: "qonversion.keys.historicalDataSynced"),
+                      "skipping a rejected transaction leaves nothing to retry")
+    }
+
+    func testUserChangeForgetsRejectedTransactionsSoTheNewUsersAttemptIsNotSkipped() async {
+        manager = makeManager(launchMode: .analytics)
+        service.error = unacceptablePurchaseError()
+        manager.transactionUpdated(makeTransaction(id: "rejected-1"))
+        await waitUntil { self.service.sentTransactions.count >= 1 }
+
+        manager.userDidChange()
+        service.error = nil
+        manager.transactionUpdated(makeTransaction(id: "rejected-1"))
+
+        await waitUntil { self.service.sentTransactions.count >= 2 }
+        XCTAssertEqual(service.sentTransactions.count, 2, "the previous user's rejection must not skip the new user's own attempt")
     }
 
     // MARK: - deferred purchases (Ask to Buy / SCA parity)
@@ -1018,10 +1377,10 @@ final class PurchasesManagerTests: XCTestCase {
 
     // MARK: - revocations (refund, family sharing revocation)
 
-    private func makeRevokedTransaction(id: String, productId: String = "com.app.pro") -> Qonversion.Transaction {
+    private func makeRevokedTransaction(id: String, productId: String = "com.app.pro", purchaseDate: Date? = nil) -> Qonversion.Transaction {
         let revocationDate = Date(timeIntervalSince1970: 1_700_000_000)
 
-        return Qonversion.Transaction(id: id, productId: productId, purchaseDate: nil, jws: "jws-proof", revocationDate: revocationDate)
+        return Qonversion.Transaction(id: id, productId: productId, purchaseDate: purchaseDate, jws: "jws-proof", revocationDate: revocationDate)
     }
 
     func testRevokedTransactionEmitsUpdatedEntitlementsEvenWhenItsIdIsAlreadySurfaced() async {
@@ -1338,6 +1697,116 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(received.map(\.transaction.id), ["unheard-1"], "a purchase nobody heard must not be lost")
     }
 
+    func testUserChangeClearsTheEntitlementsBacklogSoTheNewUserGetsNoStaleSnapshot() async {
+        // A snapshot buffered for the previous user describes access that
+        // belongs to nobody after the uid moves: a new subscriber must not
+        // read it as its own.
+        manager = makeManager(launchMode: .subscriptionManagement)
+        entitlementsManager.entitlementsResult = ["premium": entitlement(id: "premium")]
+
+        manager.transactionUpdated(makeTransaction(id: "before-switch"))
+        await waitUntil { !self.facade.finishedTransactions.isEmpty }
+
+        manager.userDidChange()
+
+        let collector = StreamCollector(manager.entitlementsUpdates())
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        let received: [[String: Qonversion.Entitlement]] = await collector.received
+        XCTAssertTrue(received.isEmpty, "the previous user's snapshot must not reach the new user's subscriber")
+    }
+
+    func testUserChangeClearsTheDeferredPurchasesBacklogAndUnclaimsItsTransactionForRedelivery() async {
+        // Nobody heard the approval before the switch. It must not be simply
+        // dropped: the transaction is unclaimed so the funnel can emit it
+        // again, recalculated for whoever is the user now — a subscriber that
+        // arrives after the switch must not be handed the stale pre-switch
+        // backlog entry instead.
+        manager = makeManager(launchMode: .analytics)
+        entitlementsManager.entitlementsResult = ["previous_user_entitlement": entitlement(id: "previous_user_entitlement")]
+
+        manager.transactionUpdated(makeTransaction(id: "switch-1"))
+        await waitUntil { self.service.sentTransactions.count >= 1 }
+
+        manager.userDidChange()
+        entitlementsManager.entitlementsResult = ["new_user_entitlement": entitlement(id: "new_user_entitlement")]
+
+        let collector = StreamCollector(manager.deferredPurchases())
+        await waitUntil { self.manager.deferredPurchasesMulticast.subscriberCount >= 1 }
+        manager.transactionUpdated(makeTransaction(id: "switch-1"))
+
+        await waitUntil { await !collector.received.isEmpty }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        let received: [Qonversion.DeferredPurchase] = await collector.received
+        XCTAssertEqual(received.count, 1, "the transaction must be surfaced exactly once, not lost and not doubled")
+        XCTAssertEqual(received.first?.transaction.id, "switch-1")
+        XCTAssertEqual(received.first?.entitlements.keys.sorted(), ["new_user_entitlement"],
+                       "the redelivery must carry the NEW user's entitlements, not a replay of the stale pre-switch snapshot")
+    }
+
+    func testUserChangeKeepsAnSDKFinishedPurchaseInTheDeferredBacklog() async {
+        // In Subscription Management mode the SDK finishes the transaction
+        // before it can reach a subscriber, so the store never hands it over
+        // again: dropping the backlog entry on a user switch would lose the
+        // purchase in this session and in every later one.
+        manager = makeManager(launchMode: .subscriptionManagement)
+        entitlementsManager.entitlementsResult = ["premium": entitlement(id: "premium")]
+
+        manager.transactionUpdated(makeTransaction(id: "finished-1"))
+        await waitUntil { self.facade.finishedTransactions.map(\.id) == ["finished-1"] }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        manager.userDidChange()
+
+        let collector = StreamCollector(manager.deferredPurchases())
+        await waitUntil { await !collector.received.isEmpty }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        let received: [Qonversion.DeferredPurchase] = await collector.received
+        XCTAssertEqual(received.map(\.transaction.id), ["finished-1"],
+                       "a purchase the SDK already finished cannot come back from the store, so it must stay buffered")
+    }
+
+    func testUserChangeRebuildsAnSDKFinishedPurchaseWithTheNewUsersEntitlements() async {
+        // The buffered entry was built while the previous user was current:
+        // replaying that snapshot would grant the previous user's access to
+        // whoever the user is now.
+        manager = makeManager(launchMode: .subscriptionManagement)
+        entitlementsManager.entitlementsResult = ["previous_user_entitlement": entitlement(id: "previous_user_entitlement")]
+
+        manager.transactionUpdated(makeTransaction(id: "finished-1"))
+        await waitUntil { self.facade.finishedTransactions.map(\.id) == ["finished-1"] }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        entitlementsManager.entitlementsResult = ["new_user_entitlement": entitlement(id: "new_user_entitlement")]
+        manager.userDidChange()
+
+        let collector = StreamCollector(manager.deferredPurchases())
+        await waitUntil { await !collector.received.isEmpty }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        let received: [Qonversion.DeferredPurchase] = await collector.received
+        XCTAssertEqual(received.map(\.transaction.id), ["finished-1"])
+        XCTAssertEqual(received.first?.entitlements.keys.sorted(), ["new_user_entitlement"],
+                       "the buffered purchase must carry the entitlements of the user it is delivered to")
+    }
+
+    func testUserChangeExpiresTheFreshBackendWindowBeforeTheRebuildCanReadIt() async {
+        // The rebuild of a buffered purchase runs on the cooperative pool and
+        // can start before the lower-priority observers drop their caches, so
+        // the previous user's fresh window must be closed synchronously here.
+        manager = makeManager(launchMode: .subscriptionManagement)
+        entitlementsManager.entitlementsResult = ["previous_user_entitlement": entitlement(id: "previous_user_entitlement")]
+
+        manager.transactionUpdated(makeTransaction(id: "finished-1"))
+        await waitUntil { self.facade.finishedTransactions.map(\.id) == ["finished-1"] }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        let before: Int = entitlementsManager.invalidationCallsCount
+        manager.userDidChange()
+        let after: Int = entitlementsManager.invalidationCallsCount
+
+        XCTAssertEqual(after, before + 1,
+                       "the fresh window must be expired by the user switch itself, not by whoever wins the race with the rebuild")
+    }
+
     func testAPromoIntentHandedToASubscriptionIsNotRepeatedToTheNextOne() async {
         // Acting on the same intent twice would run the purchase flow twice.
         manager.emitPromoPurchaseIntent(storeProductId: "com.app.promo")
@@ -1358,6 +1827,15 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(manager.deferredPurchasesMulticast.backlog, .deliveredOnce)
         XCTAssertFalse(manager.deferredPurchasesMulticast.backlogLifetime.isFinite,
                        "an approval nobody received waits for the host, not for a deadline")
+    }
+
+    func testThePromoPurchaseIntentsBufferHasNoExpiryDeadline() {
+        // A promo intent processed with the paywall not built yet must wait
+        // for it, however long that takes — 300 seconds contradicted the
+        // documented "no deadline" contract.
+        XCTAssertEqual(manager.promoIntentsMulticast.backlog, .deliveredOnce)
+        XCTAssertFalse(manager.promoIntentsMulticast.backlogLifetime.isFinite,
+                       "a promo intent nobody received waits for the host, not for a deadline")
     }
 
     func testEntitlementsUpdatesStillReachesEveryLaterSubscription() async {
@@ -1381,15 +1859,62 @@ final class PurchasesManagerTests: XCTestCase {
     // MARK: - promotional offer signature
 
     func testPromotionalOfferPassesGateAndForwardsToService() async throws {
+        facade.historicalDataResult = [makeTransaction(id: "history-1")]
         service.promotionalOfferResult = Qonversion.PromotionalOffer(offerId: "offer1", keyId: "KEY", nonce: UUID(), signature: Data([0x01]), timestamp: 1)
 
         let offer = try await manager.promotionalOffer(for: makeProduct(storeId: "com.app.pro"), discountId: "offer1")
 
-        XCTAssertEqual(userManager.obtainUserCallsCount, 1, "the user gate must be passed first")
+        XCTAssertEqual(userManager.obtainUserCallsCount, 1, "the signature request must pass the current-user gate")
         XCTAssertEqual(service.promotionalOfferCalls.first?.userId, uid)
         XCTAssertEqual(service.promotionalOfferCalls.first?.offerId, "offer1")
         XCTAssertEqual(service.promotionalOfferCalls.first?.productStoreId, "com.app.pro")
         XCTAssertEqual(offer.offerId, "offer1")
+    }
+
+    func testPromotionalOfferDoesNotSyncThePurchaseHistory() async throws {
+        facade.historicalDataResult = [makeTransaction(id: "history-1")]
+        service.promotionalOfferResult = Qonversion.PromotionalOffer(offerId: "offer1", keyId: "KEY", nonce: UUID(), signature: Data(), timestamp: 1)
+
+        _ = try await manager.promotionalOffer(for: makeProduct(), discountId: "offer1")
+
+        XCTAssertEqual(facade.historicalDataCallsCount, 0, "signing must not upload the store history")
+        XCTAssertTrue(service.sentTransactions.isEmpty)
+    }
+
+    func testPromotionalOfferIsSignedWhenTheStoreHistoryIsUnavailable() async throws {
+        facade.historicalDataError = MockError.stubbed
+        service.promotionalOfferResult = Qonversion.PromotionalOffer(offerId: "offer1", keyId: "KEY", nonce: UUID(), signature: Data(), timestamp: 1)
+
+        let offer = try await manager.promotionalOffer(for: makeProduct(), discountId: "offer1")
+
+        XCTAssertEqual(offer.offerId, "offer1", "an unreadable store history must not deny the signature")
+        XCTAssertEqual(service.promotionalOfferCalls.count, 1)
+    }
+
+    func testPromotionalOfferReportsAFailedUserObtainAsASigningFailure() async {
+        userManager.error = QonversionError(type: .networkConnectionFailed)
+
+        do {
+            _ = try await manager.promotionalOffer(for: makeProduct(), discountId: "offer1")
+            XCTFail("Expected the signature request to fail")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .promoOfferSigningFailed, "the host branches on the documented signing failure")
+        } catch {
+            XCTFail("Unexpected error type: \(error)")
+        }
+
+        XCTAssertTrue(service.promotionalOfferCalls.isEmpty, "no signature is asked for without a backend user")
+    }
+
+    func testPromotionalOfferKeepsTheCurrentUser() async throws {
+        facade.historicalDataResult = [makeTransaction(id: "history-1")]
+        service.reportedOwnerUserId = "QON_owner"
+        service.promotionalOfferResult = Qonversion.PromotionalOffer(offerId: "offer1", keyId: "KEY", nonce: UUID(), signature: Data(), timestamp: 1)
+
+        _ = try await manager.promotionalOffer(for: makeProduct(), discountId: "offer1")
+
+        XCTAssertTrue(userManager.switchedToUserIds.isEmpty, "signing must not switch the Qonversion user")
+        XCTAssertEqual(service.promotionalOfferCalls.first?.userId, uid)
     }
 
     // MARK: - promoted purchases (App Store promo intents)
@@ -1801,6 +2326,23 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(service.sentTransactions.count, 1)
     }
 
+    func testConcurrentHistoricalSyncCallsShareOneStoreHistoryRead() async {
+        let gate = PurchasesAsyncGate()
+        facade.historicalDataResult = [makeTransaction(id: "t1")]
+        facade.onHistoricalData = { await gate.wait() }
+
+        let first = Task { await self.manager.syncHistoricalData() }
+        await waitUntil { self.facade.historicalDataCallsCount == 1 }
+        let second = Task { await self.manager.syncHistoricalData() }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(facade.historicalDataCallsCount, 1, "concurrent callers must join the same sync")
+        await gate.open()
+        _ = await (first.value, second.value)
+        XCTAssertEqual(facade.historicalDataCallsCount, 1)
+        XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["t1"])
+    }
+
     func testSyncHistoricalDataFailureIsRetriableOnNextCall() async {
         facade.historicalDataResult = [makeTransaction(id: "t1")]
         service.error = MockError.stubbed
@@ -1813,9 +2355,63 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["t1", "t1"], "a failed sync must not latch the once-per-install flag")
     }
 
+    func testASyncCompletesWhenTheOnlyFailedReportWasRefusedForGood() async {
+        facade.historicalDataResult = [makeTransaction(id: "t1")]
+        service.error = rejectedError()
+
+        let synced = await manager.syncHistoricalData()
+
+        XCTAssertTrue(synced, "a permanently refused report must not keep the sync from completing")
+        XCTAssertTrue(localStorage.bool(forKey: "qonversion.keys.historicalDataSynced"),
+                      "the flag must latch: repeating this report gets the same refusal")
+
+        service.error = nil
+        await manager.syncHistoricalData()
+        XCTAssertEqual(service.sentTransactions.count, 1, "the history must not be posted again on the next launch")
+    }
+
+    func testAHistoricalSyncThatOutlivesAUserSwitchDoesNotFlagTheNewUsersInstallAsSynced() async {
+        // The reports are still in flight for the departing user when the uid
+        // moves; the install-global "synced" flag and the owner switch belong
+        // to the session that started the run, not to whoever is current when
+        // it finishes.
+        facade.historicalDataResult = [makeTransaction(id: "t1")]
+        let gate = PurchasesAsyncGate()
+        service.onSend = { await gate.wait() }
+
+        let sync = Task { await self.manager.syncHistoricalData() }
+        await waitUntil { self.service.sentTransactions.count >= 1 }
+
+        manager.userDidChange()
+        config.userId = "QON_other"
+        await gate.open()
+        let synced = await sync.value
+
+        XCTAssertFalse(synced, "a sync racing a user switch must not report success")
+        XCTAssertFalse(localStorage.bool(forKey: "qonversion.keys.historicalDataSynced"),
+                       "the flag must not be set for a run that raced a user switch")
+    }
+
+    func testSyncHistoricalDataStartsAFreshRunAfterAUserSwitchInvalidatedTheInFlightOne() async {
+        facade.historicalDataResult = [makeTransaction(id: "t1")]
+        let gate = PurchasesAsyncGate()
+        service.onSend = { await gate.wait() }
+        let staleRun = Task { await self.manager.syncHistoricalData() }
+        await waitUntil { self.service.sentTransactions.count >= 1 }
+
+        manager.userDidChange()
+        config.userId = "QON_other"
+        let freshRun = Task { await self.manager.syncHistoricalData() }
+        await waitUntil { self.facade.historicalDataCallsCount >= 2 }
+
+        XCTAssertEqual(facade.historicalDataCallsCount, 2,
+                       "a call made after the switch must start its own store fetch, not join the stale run")
+
+        await gate.open()
+        _ = await (staleRun.value, freshRun.value)
+    }
+
     func testSyncHistoricalDataReportsATransactionTheListenerAlreadyTook() async {
-        // The listener holds the id in the dedup gate for the whole session.
-        // The host asked for this sync, and only its answer names the owner.
         let transaction = makeTransaction(id: "t1")
         manager.transactionUpdated(transaction)
         await waitUntil { self.service.sentTransactions.count >= 1 }
@@ -1824,6 +2420,81 @@ final class PurchasesManagerTests: XCTestCase {
         await manager.syncHistoricalData()
 
         XCTAssertEqual(service.sentTriggers, [.purchase, .syncHistoricalData])
+    }
+
+    func testSyncHistoricalDataCompletesWhenTheFunnelAlreadyDeliveredTheReport() async {
+        let transaction = makeTransaction(id: "t1")
+        manager.transactionUpdated(transaction)
+        await waitUntil { self.service.sentTransactions.count >= 1 }
+
+        facade.historicalDataResult = [transaction]
+        let synced = await manager.syncHistoricalData()
+
+        XCTAssertTrue(synced, "the funnel already delivered this report")
+        XCTAssertTrue(localStorage.bool(forKey: "qonversion.keys.historicalDataSynced"),
+                      "the history must not be re-posted on the next launch")
+    }
+
+    func testSyncHistoricalDataCompletesWhenPurchaseAlreadyDeliveredTheReport() async throws {
+        let transaction = makeTransaction(id: "t1")
+        facade.purchaseResult = transaction
+        entitlementsManager.entitlementsResult = [:]
+        _ = try await manager.purchase(makeProduct())
+
+        facade.historicalDataResult = [transaction]
+        let synced = await manager.syncHistoricalData()
+
+        XCTAssertEqual(service.sentTriggers, [.purchase, .syncHistoricalData])
+        XCTAssertTrue(synced, "the purchase already delivered this report")
+        XCTAssertTrue(localStorage.bool(forKey: "qonversion.keys.historicalDataSynced"),
+                      "the history must not be re-posted on the next launch")
+    }
+
+    func testSyncHistoricalDataIsIncompleteWhenTheStoreDroppedTransactionsAsUnverified() async {
+        // A rolled clock rejects every transaction locally: the fetch comes
+        // back empty, and an empty history is not a synced history.
+        facade.historicalDataResult = []
+        facade.onHistoricalData = { self.facade.unverifiedTransactionsCount += 1 }
+
+        let synced = await manager.syncHistoricalData()
+
+        XCTAssertFalse(synced, "a fetch that lost transactions to the local verification has not synced the history")
+        XCTAssertFalse(localStorage.bool(forKey: "qonversion.keys.historicalDataSynced"),
+                       "the flag must not latch: the dropped transactions are still unreported")
+    }
+
+    func testFailedHistoricalSyncWithAnotherHolderKeepsItsClaimAndRemainsRetriable() async {
+        let reportsGate = TransactionReportsGate()
+        manager = makeManager(reportsGate: reportsGate)
+        XCTAssertTrue(reportsGate.tryTake("t1"), "the other path holds the id, its report is not delivered yet")
+        facade.historicalDataResult = [makeTransaction(id: "t1")]
+
+        service.error = MockError.stubbed
+        let synced = await manager.syncHistoricalData()
+
+        XCTAssertEqual(service.sentTriggers, [.syncHistoricalData])
+        XCTAssertFalse(reportsGate.tryTake("t1"), "the other holder retains its claim")
+        XCTAssertFalse(synced, "the host-initiated owner lookup failed")
+        XCTAssertFalse(localStorage.bool(forKey: "qonversion.keys.historicalDataSynced"),
+                       "the flag must not latch on a transaction nobody delivered")
+    }
+
+    func testSyncHistoricalDataInvalidatesTheFreshBackendCacheAfterReporting() async {
+        facade.historicalDataResult = [makeTransaction(id: "t1")]
+
+        await manager.syncHistoricalData()
+
+        XCTAssertTrue(entitlementsManager.calls.contains(.invalidateFreshBackendCache),
+                      "the store history reached the backend: the next answer must not come from the window opened before it")
+    }
+
+    func testSyncHistoricalDataKeepsTheFreshBackendCacheWhenNothingWasReported() async {
+        facade.historicalDataResult = []
+
+        await manager.syncHistoricalData()
+
+        XCTAssertFalse(entitlementsManager.calls.contains(.invalidateFreshBackendCache),
+                       "nothing was reported: the backend has no new answer to give")
     }
 
     // MARK: - persisted purchase associations (contextKeys / screenUid)
@@ -2020,6 +2691,7 @@ final class PurchasesManagerTests: XCTestCase {
         // transaction or emit a deferred purchase — the sweep completes the
         // outcome without posting the purchase a second time.
         let reportsGate = TransactionReportsGate()
+        _ = reportsGate.tryTake("replayed-1")
         reportsGate.markReported("replayed-1")
         manager = makeManager(launchMode: .subscriptionManagement, reportsGate: reportsGate)
         entitlementsManager.entitlementsResult = ["premium": entitlement(id: "premium")]
@@ -2033,6 +2705,53 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(facade.finishedTransactions.map(\.id), ["replayed-1"])
         let received: [Qonversion.DeferredPurchase] = await collector.received
         XCTAssertEqual(received.map(\.transaction.id), ["replayed-1"])
+    }
+
+    func testAReportDeliveredAfterAUserSwitchDoesNotKeepTheNewUsersRestoreFromPosting() async {
+        // The sweep's POST is still in flight when identify() resolves another
+        // uid: the delivery it records belongs to the previous user's session,
+        // and the new user's restore still owes the backend this transaction.
+        manager = makeManager(launchMode: .analytics)
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "t1")]
+        var switched = false
+        service.onSend = { [weak self] in
+            guard let self, !switched else { return }
+
+            switched = true
+            self.manager.userDidChange()
+            self.config.userId = "QON_switched"
+        }
+
+        await manager.processUnfinishedTransactions()
+
+        facade.restoreResult = [makeTransaction(id: "t1")]
+        _ = try? await manager.restore()
+
+        XCTAssertEqual(service.sentTransactions.count, 2, "the new user's restore must post the transaction under its own uid")
+        XCTAssertEqual(service.sentTransactions.last?.userId, "QON_switched")
+    }
+
+    func testAReportDeliveredAfterAUserSwitchDoesNotFlagTheNewUsersHistoryAsSynced() async {
+        manager = makeManager(launchMode: .analytics)
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "t1")]
+        var switched = false
+        service.onSend = { [weak self] in
+            guard let self, !switched else { return }
+
+            switched = true
+            self.manager.userDidChange()
+            self.config.userId = "QON_switched"
+        }
+
+        await manager.processUnfinishedTransactions()
+
+        facade.historicalDataResult = [makeTransaction(id: "t1")]
+        let synced = await manager.syncHistoricalData()
+
+        XCTAssertEqual(service.sentTransactions.count, 2, "the history of the new user must be posted, not skipped as delivered")
+        XCTAssertEqual(service.sentTransactions.last?.userId, "QON_switched")
+        XCTAssertTrue(synced, "the sync completes only after the report went out under the current uid")
+        XCTAssertTrue(localStorage.bool(forKey: "qonversion.keys.historicalDataSynced"))
     }
 
     func testATransactionSurfacedByTheSweepIsNotEmittedAgainOnTheNextLaunch() async {

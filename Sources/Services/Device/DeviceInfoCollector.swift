@@ -41,11 +41,16 @@ final class DeviceInfoCollector: DeviceInfoCollectorInterface {
 
     private let advertisingIdReader: AdvertisingIdReader
     private let installDateProvider: InstallDateProvider
+    private let vendorIdResolver: VendorIdResolver
 
-    init(installDateProvider: @escaping InstallDateProvider = DeviceInfoCollector.documentsCreationDate) {
+    init(
+        userDefaults: UserDefaults = .standard,
+        installDateProvider: @escaping InstallDateProvider = DeviceInfoCollector.documentsCreationDate
+    ) {
         let advertisingIdReader = AdvertisingIdReader()
         self.advertisingIdReader = advertisingIdReader
         self.installDateProvider = installDateProvider
+        self.vendorIdResolver = VendorIdResolver(userDefaults: userDefaults)
     }
 
     func deviceInfo() -> Device {
@@ -156,16 +161,25 @@ final class DeviceInfoCollector: DeviceInfoCollectorInterface {
     }
 
     private func vendorId() -> String? {
-        var identifier: String? = nil
+        let identifier: String?
+        // Only macOS has no vendor identifier of its own — everywhere else a
+        // missing IDFV means "not yet", not "never".
+        let identityIsFinal: Bool
         #if os(iOS) || os(tvOS) || os(visionOS)
         identifier = UIDevice.current.identifierForVendor?.uuidString
+        identityIsFinal = false
         #elseif os(watchOS)
         identifier = WKInterfaceDevice.current().identifierForVendor?.uuidString
+        identityIsFinal = false
         #elseif os(macOS)
         identifier = getMacAddress()
+        identityIsFinal = true
+        #else
+        identifier = nil
+        identityIsFinal = false
         #endif
 
-        return identifier
+        return vendorIdResolver.resolve(systemVendorId: identifier, systemIdentityIsFinal: identityIsFinal)
     }
 
     #if os(macOS)

@@ -7,6 +7,7 @@
 //
 
 import Foundation
+@_spi(QonversionInternal) import Qonversion
 
 #if os(iOS)
 import UIKit
@@ -41,8 +42,8 @@ final class DeviceInfoCollector: DeviceInfoCollectorInterface, Sendable {
     private let preparedDevice: Device
 
     @MainActor
-    init() {
-        preparedDevice = DeviceInfoCollector.collectDeviceInfo()
+    init(userDefaults: UserDefaults = .standard) {
+        preparedDevice = DeviceInfoCollector.collectDeviceInfo(userDefaults: userDefaults)
     }
 
     func deviceInfo() -> Device {
@@ -50,8 +51,8 @@ final class DeviceInfoCollector: DeviceInfoCollectorInterface, Sendable {
     }
 
     @MainActor
-    private static func collectDeviceInfo() -> Device {
-        let collector = Collector()
+    private static func collectDeviceInfo(userDefaults: UserDefaults) -> Device {
+        let collector = Collector(userDefaults: userDefaults)
 
         return collector.deviceInfo()
     }
@@ -61,6 +62,12 @@ final class DeviceInfoCollector: DeviceInfoCollectorInterface, Sendable {
 /// stay in one main-actor-isolated place.
 @MainActor
 private struct Collector {
+
+    private let vendorIdResolver: VendorIdResolver
+
+    init(userDefaults: UserDefaults) {
+        vendorIdResolver = VendorIdResolver(userDefaults: userDefaults)
+    }
 
     func deviceInfo() -> Device {
         let manufacturer = "Apple"
@@ -142,16 +149,25 @@ private struct Collector {
     }
 
     private func vendorId() -> String? {
-        var identifier: String? = nil
+        let identifier: String?
+        // Only macOS has no vendor identifier of its own — everywhere else a
+        // missing IDFV means "not yet", not "never".
+        let identityIsFinal: Bool
         #if os(iOS)
         identifier = UIDevice.current.identifierForVendor?.uuidString
+        identityIsFinal = false
         #elseif os(watchOS)
         identifier = WKInterfaceDevice.current().identifierForVendor?.uuidString
+        identityIsFinal = false
         #elseif os(macOS)
         identifier = getMacAddress()
+        identityIsFinal = true
+        #else
+        identifier = nil
+        identityIsFinal = false
         #endif
 
-        return identifier
+        return vendorIdResolver.resolve(systemVendorId: identifier, systemIdentityIsFinal: identityIsFinal)
     }
 
     #if os(macOS)

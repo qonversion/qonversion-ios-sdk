@@ -78,6 +78,8 @@ Qonversion.initialize(with: configuration)
 
 Initialization is synchronous and never blocks the launch. In the background it warms everything up: creates the backend user, refreshes the product → entitlements mapping, resumes purchase reports left unfinished by previous sessions, and starts observing out-of-band transactions (renewals, Ask to Buy approvals, purchases on other devices, offer code redemptions).
 
+The first call wins: a repeated `initialize(with:)` is ignored in full, and the SDK keeps running with the configuration of the first one. Switching to another project key requires restarting the process — a mismatched repeated call is logged as an error, naming both projects.
+
 All configuration options:
 
 ```swift
@@ -241,6 +243,16 @@ Promotional offers (win-back discounts for existing subscribers) are signed by Q
 let offer = try await Qonversion.shared.getPromotionalOffer(for: product, discountId: "promo_id")
 let options = Qonversion.PurchaseOptions(promoOffer: offer)
 let result = try await Qonversion.shared.purchase(product, options: options)
+```
+
+Eligibility is Qonversion's answer, and "not eligible" is a normal one: it arrives as a `QonversionError` of type `.promoOfferNotEligible` and means the paywall shows the full price.
+
+If you map purchases to your own accounts with an `appAccountToken`, pass the same value to both calls — the App Store checks the signed offer against the token the purchase carries:
+
+```swift
+let token = UUID()
+let offer = try await Qonversion.shared.getPromotionalOffer(for: product, discountId: "promo_id", appAccountToken: token)
+let options = Qonversion.PurchaseOptions(promoOffer: offer, appAccountToken: token)
 ```
 
 **If Qonversion is unreachable at purchase time**, the purchase still succeeds: entitlements are calculated on the device, the report is queued and re-sent on the next launch, and the transaction stays unfinished until the backend confirms it. You never lose a sale to a network hiccup.

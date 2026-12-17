@@ -373,6 +373,109 @@ final class UserPropertiesManagerTests: XCTestCase {
         XCTAssertEqual(propertiesStorage.all().count, 1)
     }
 
+    // A terminal (4xx, non-throttling) refusal is answered the same way on
+    // every retry: unlike a transient failure, the batch must not stay in the
+    // storage forever, or it blocks every property set afterwards.
+    func testATerminallyRejectedBatchIsDroppedInsteadOfKeptForRetry() async throws {
+        propertiesStorage.save(Qonversion.UserProperty(key: "poison", value: "1"))
+        requestProcessor.error = QonversionError(type: .unknown, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 400])
+
+        try await manager.sendProperties(force: true)
+
+        XCTAssertEqual(requestProcessor.processedRequests.count, 1, "a terminal refusal must not be retried")
+        XCTAssertTrue(propertiesStorage.all().isEmpty, "a batch the backend refuses for good must not block every later property")
+    }
+
+    func testANewPropertyCanStillBeSentAfterATerminallyRejectedBatch() async throws {
+        propertiesStorage.save(Qonversion.UserProperty(key: "poison", value: "1"))
+        requestProcessor.error = QonversionError(type: .unknown, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 400])
+        try await manager.sendProperties(force: true)
+        XCTAssertTrue(propertiesStorage.all().isEmpty)
+
+        requestProcessor.error = nil
+        requestProcessor.results = [SendUserPropertiesResult(savedProperties: [], propertyErrors: [])]
+        propertiesStorage.save(Qonversion.UserProperty(key: "second", value: "2"))
+        try await manager.sendProperties(force: true)
+
+        XCTAssertEqual(requestProcessor.processedRequests.count, 2)
+        XCTAssertTrue(propertiesStorage.all().isEmpty, "a good property must still reach the backend after the previous batch was dropped")
+    }
+
+    // A scheduled batch cancels its own schedule when it starts, so the trailing
+    // reschedule is the only thing left to send a property queued while it was
+    // in flight — a refused batch must not take that property down with it.
+    func testAPropertyQueuedWhileARefusedBatchWasInFlightIsStillSent() async throws {
+        propertiesStorage.save(Qonversion.UserProperty(key: "poison", value: "1"))
+        let refusal = QonversionError(type: .unknown, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 400])
+        let acknowledgement = SendUserPropertiesResult(savedProperties: [], propertyErrors: [])
+        requestProcessor.results = [refusal, acknowledgement]
+        let gate = PropertiesAsyncGate()
+        requestProcessor.onProcess = { await gate.wait() }
+
+        async let batchInFlight: Void = manager.sendProperties()
+        await waitUntil { self.requestProcessor.processedRequests.count == 1 }
+        propertiesStorage.save(Qonversion.UserProperty(key: "second", value: "2"))
+        requestProcessor.onProcess = nil
+        await gate.open()
+        _ = try await batchInFlight
+
+        await waitUntil(timeout: 15) { self.requestProcessor.processedRequests.count == 2 }
+        XCTAssertEqual(sentPropertyKeys(at: 1), ["second"], "nothing else is left to send the property queued during the refused batch")
+        XCTAssertTrue(propertiesStorage.all().isEmpty)
+    }
+
+    // A 5xx / connection failure is NOT a terminal refusal: it may clear on
+    // its own, so the batch must stay for the retry ladder, exactly as it did
+    // before terminal refusals existed.
+    func testANonTerminalFailureIsStillKeptForRetryNotDropped() async throws {
+        propertiesStorage.save(Qonversion.UserProperty(key: "first", value: "1"))
+        requestProcessor.error = QonversionError(type: .internal, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 500])
+
+        try await manager.sendProperties(force: true)
+
+        XCTAssertEqual(requestProcessor.processedRequests.count, 1)
+        XCTAssertEqual(propertiesStorage.all().count, 1, "a 5xx may still succeed on retry and must not be dropped")
+    }
+
+    // The backend refuses a request carrying more than 100 properties, and a
+    // refusal is terminal: an oversized batch posted whole would be dropped in
+    // full instead of delivered.
+    func testABatchLargerThanTheBackendLimitIsSplitIntoRequestsOfAtMostOneHundred() async throws {
+        saveProperties(count: 101)
+        requestProcessor.results = [
+            SendUserPropertiesResult(savedProperties: [], propertyErrors: []),
+            SendUserPropertiesResult(savedProperties: [], propertyErrors: []),
+        ]
+
+        try await manager.sendProperties(force: true)
+
+        XCTAssertEqual(requestProcessor.processedRequests.count, 2)
+        XCTAssertEqual(sentPropertyKeys(at: 0).count, 100)
+        XCTAssertEqual(sentPropertyKeys(at: 1).count, 1)
+        XCTAssertTrue(propertiesStorage.all().isEmpty)
+    }
+
+    func testAnOversizedBatchIsNotDroppedWholesaleWhenOnlyOneChunkIsRefused() async throws {
+        saveProperties(count: 101)
+        let refusal = QonversionError(type: .unknown, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 400])
+        requestProcessor.results = [
+            SendUserPropertiesResult(savedProperties: [], propertyErrors: []),
+            refusal,
+        ]
+
+        try await manager.sendProperties(force: true)
+
+        XCTAssertEqual(requestProcessor.processedRequests.count, 2)
+        XCTAssertEqual(sentPropertyKeys(at: 0).count, 100, "the properties the backend accepts must reach it even when another chunk is refused")
+        XCTAssertTrue(propertiesStorage.all().isEmpty)
+    }
+
+    private func saveProperties(count: Int) {
+        for index in 0..<count {
+            propertiesStorage.save(Qonversion.UserProperty(key: "key_\(index)", value: "\(index)"))
+        }
+    }
+
     // MARK: - userProperties
 
     func testUserPropertiesReturnsPropertiesFromProcessor() async throws {
@@ -1028,6 +1131,39 @@ final class UserPropertiesUserSwitchTests: XCTestCase {
             sentPropertyUserIds(graph.processor),
             [oldUid, newUid],
             "each user's property leaves under its own uid"
+        )
+    }
+
+    func testARejectedHandedOverPostDoesNotDeleteAnIdenticalPropertyOfTheNewUser() async throws {
+        // The same ownership rule as above, on the refusal path: dropping the
+        // refused batch by key+value takes the incoming user's own property
+        // with it, and that property then never reaches the backend.
+        let graph: Graph = try makeGraph(originalUid: oldUid)
+        _ = try await graph.userManager.obtainUser()
+        let handoffPost = PropertiesAsyncGate()
+        graph.processor.onProcess = { await handoffPost.wait() }
+        let refusal = QonversionError(type: .unknown, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 400])
+        graph.processor.results = [
+            refusal,
+            SendUserPropertiesResult(savedProperties: [], propertyErrors: []),
+        ]
+        let sharedProperty = Qonversion.UserProperty(key: "_q_email", value: "same@qonversion.io")
+        graph.propertiesManager.setCustomUserProperty(key: sharedProperty.key, value: sharedProperty.value)
+
+        _ = try await graph.userManager.identify("external-id")
+        XCTAssertEqual(graph.config.userId, newUid, "the identify must have switched the user")
+        graph.propertiesManager.setCustomUserProperty(key: sharedProperty.key, value: sharedProperty.value)
+        await handoffPost.open()
+        await pollUntil { graph.processor.results.count == 1 }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertEqual(graph.propertiesStorage.all(), [sharedProperty], "the new user's property must survive a refused handed-over post")
+        graph.processor.onProcess = nil
+        try await graph.propertiesManager.sendProperties(force: true)
+        XCTAssertEqual(
+            sentPropertyUserIds(graph.processor),
+            [oldUid, newUid],
+            "the refused batch belongs to the old user; the new user's property still leaves under the new uid"
         )
     }
 
