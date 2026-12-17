@@ -806,6 +806,61 @@ final class RemoteConfigManagerTests: XCTestCase {
         XCTAssertEqual(remoteConfigService.loadRemoteConfigContextKeys.count, 2, "the joiner shares the single re-issue")
     }
 
+    func testFailedPreAttachRequestReissuesOnceForStarterAndPostAttachCaller() async throws {
+        stubFallbackConfigs()
+        remoteConfigService.remoteConfigResponses = [
+            .failure(QonversionError(type: .internal, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 503])),
+            .success(makeRemoteConfig(contextKey: "main", identifier: "post-attach")),
+        ]
+        let gate = CacheTestGate()
+        holdLoadCall(1, on: gate)
+        async let starter = manager.loadRemoteConfig(contextKey: "main")
+        defer { gate.open() }
+        try await gate.requireArrivals()
+        try await manager.attachUserToRemoteConfig(id: "rc-1")
+        async let joiner = manager.loadRemoteConfig(contextKey: "main")
+        try await joins.requireArrivals()
+        gate.open()
+
+        let results = try await [starter, joiner]
+        XCTAssertEqual(results.map { $0.source?.identifier }, ["post-attach", "post-attach"])
+        XCTAssertEqual(remoteConfigService.loadRemoteConfigContextKeys, ["main", "main"])
+        let cached = try await manager.loadRemoteConfig(contextKey: "main")
+        XCTAssertEqual(cached.source?.identifier, "post-attach")
+        XCTAssertEqual(remoteConfigService.loadRemoteConfigContextKeys.count, 2)
+    }
+
+    func testFailedInvalidatedRequestUsesReissueErrorForFallbackWithoutAnotherRetry() async throws {
+        stubFallbackConfigs()
+        remoteConfigService.remoteConfigResponses = [.failure(MockError.stubbed), .failure(retriableError())]
+        let gate = CacheTestGate()
+        holdLoadCall(1, on: gate)
+        async let load = manager.loadRemoteConfig(contextKey: "main")
+        defer { gate.open() }
+        try await gate.requireArrivals()
+        manager.userIdentityDidChange()
+        gate.open()
+
+        let result = try await load
+        XCTAssertEqual(result.source?.identifier, "fallback-main")
+        XCTAssertEqual(remoteConfigService.loadRemoteConfigContextKeys.count, 2)
+    }
+
+    func testCancelledFirstRequestAfterInvalidationNeverReissues() async throws {
+        stubFallbackConfigs()
+        remoteConfigService.remoteConfigResponses = [.failure(URLError(.cancelled))]
+        let gate = CacheTestGate()
+        holdLoadCall(1, on: gate)
+        let load = Task { try await manager.loadRemoteConfig(contextKey: "main") }
+        defer { gate.open() }
+        try await gate.requireArrivals()
+        manager.invalidateRemoteConfigsCache()
+        gate.open()
+
+        assertAbandoned(await load.result, "Cancellation wins over invalidation")
+        XCTAssertEqual(remoteConfigService.loadRemoteConfigContextKeys.count, 1)
+    }
+
     // MARK: - invalidateRemoteConfigsCache (6.x parity, DEV-1236 / DEV-2301)
 
     /// Holds the N-th single-config request (1-based) open on `gate`.

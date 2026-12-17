@@ -143,7 +143,13 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
             defer { self.finishLoad(entry, for: key) }
 
             try await self.prepareUserForRemoteConfig()
-            let first: Qonversion.RemoteConfig = try await self.sendRequest(of: entry, contextKey: contextKey)
+            let first: Qonversion.RemoteConfig
+            do {
+                first = try await self.sendRequest(of: entry, contextKey: contextKey)
+            } catch {
+                guard !error.isCancellation, self.settle(entry, with: nil, for: key) else { throw error }
+                return try await self.reissue(entry, baseline: nil, for: key, contextKey: contextKey)
+            }
             guard self.settle(entry, with: first, for: key) else { return first }
 
             return try await self.reissue(entry, baseline: first, for: key, contextKey: contextKey)
@@ -158,9 +164,9 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
     /// The single re-issue of a load superseded by an invalidation (6.18
     /// parity): every awaiter — the starter and every joiner, before or after
     /// the invalidation — receives the fresh evaluation. A failed re-issue
-    /// degrades to the superseded evaluation, which also outranks the bundled
-    /// fallback; a user switch outranks both.
-    private func reissue(_ entry: LoadEntry, baseline: Qonversion.RemoteConfig, for key: String, contextKey: String?) async throws -> Qonversion.RemoteConfig {
+    /// uses the superseded evaluation if available. Otherwise the fresh error
+    /// determines fallback eligibility. A user switch outranks both.
+    private func reissue(_ entry: LoadEntry, baseline: Qonversion.RemoteConfig?, for key: String, contextKey: String?) async throws -> Qonversion.RemoteConfig {
         do {
             try await awaitUserStability()
             try await prepareUserForRemoteConfig()
@@ -169,7 +175,7 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
             return fresh
         } catch {
             try ensureCurrentUser(entry.userGeneration)
-            if error.isCancellation { throw error }
+            guard !error.isCancellation, let baseline else { throw error }
 
             logger.warning("Remote config re-issue after the cache invalidation failed, using the superseded evaluation: " + error.message)
             return baseline
@@ -195,7 +201,7 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
     /// user switch deregisters it). Otherwise the load settles: a still-current
     /// response is cached and the load leaves the registry in the same step,
     /// so a later caller hits the cache instead of joining a decided load.
-    private func settle(_ entry: LoadEntry, with config: Qonversion.RemoteConfig, for key: String) -> Bool {
+    private func settle(_ entry: LoadEntry, with config: Qonversion.RemoteConfig?, for key: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
 
@@ -207,7 +213,7 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
             return true
         }
 
-        if isCurrent { loadedConfigs[key] = config }
+        if isCurrent, let config { loadedConfigs[key] = config }
         if loadTasks[key] === entry { loadTasks[key] = nil }
         return false
     }
