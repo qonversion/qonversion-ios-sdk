@@ -594,7 +594,7 @@ final class ScreenEventsServiceTests: XCTestCase {
         // window and takes the whole batch with it.
         let processor = EventsRequestProcessor()
         let service: ScreenEventsService = makeService(processor: processor)
-        let event = ScreenEvent(data: ["type": "screen_shown", "screen_uid": "screen-1", "happened_at": 1_700_000_000_000])
+        let event = ScreenEvent(data: ["type": "screen_shown", "screen_uid": "screen-1", "happened_at": Int64(1_700_000_000_000)])
 
         service.track(event: event)
         service.flush()

@@ -159,18 +159,18 @@ final class ScreenEventsService: ScreenEventsServiceInterface, @unchecked Sendab
   private static let pageViewType: String = "screen_page_view"
 
   /// The oldest `happened_at` the backend accepts: 2020-01-01 UTC.
-  private static let earliestHappenedAt: Int = 1_577_836_800
+  private static let earliestHappenedAt: Int64 = 1_577_836_800
 
   /// How far into the future a `happened_at` may point: 24 hours.
-  private static let happenedAtLookahead: Int = 86_400
+  private static let happenedAtLookahead: Int64 = 86_400
 
   /// Above this a timestamp cannot be seconds (that would be the year 5138), so
   /// it is milliseconds — what a screen's JS produces by default.
-  private static let millisecondThreshold: Int = 100_000_000_000
+  private static let millisecondThreshold: Int64 = 100_000_000_000
 
   /// Measured in UTF-8 bytes: the backend compares it against Go's `len()`.
   private static let maxScreenUidLength: Int = 255
-  private static let maxPageIndex: Int = 10_000
+  private static let maxPageIndex: Int64 = 10_000
 
   /// Events from the screen runtime carry no timestamp of their own, and the
   /// backend requires one on every record of the batch. A timestamp the screen
@@ -178,16 +178,16 @@ final class ScreenEventsService: ScreenEventsServiceInterface, @unchecked Sendab
   /// the JS default — left alone they read as a date far in the future and cost
   /// the event its place in the batch.
   /// The backend decoder is typed, so a number the screen spelled as a string
-  /// takes the whole batch down; both numeric fields are written back as Int.
+  /// takes the whole batch down; both numeric fields are written back as integers.
   private static func timestamped(_ event: ScreenEvent) -> ScreenEvent {
     var data: [String: AnyHashable] = event.data
 
-    if let happenedAt = Self.intValue(data[Self.happenedAtKey]) {
+    if let happenedAt = Self.int64Value(data[Self.happenedAtKey]) {
       data[Self.happenedAtKey] = happenedAt >= Self.millisecondThreshold ? happenedAt / 1000 : happenedAt
     } else {
-      data[Self.happenedAtKey] = Int(Date().timeIntervalSince1970)
+      data[Self.happenedAtKey] = Int64(Date().timeIntervalSince1970)
     }
-    if let pageIndex = Self.intValue(data[Self.pageIndexKey]) {
+    if let pageIndex = Self.int64Value(data[Self.pageIndexKey]) {
       data[Self.pageIndexKey] = pageIndex
     }
 
@@ -202,13 +202,13 @@ final class ScreenEventsService: ScreenEventsServiceInterface, @unchecked Sendab
           !screenUid.isEmpty,
           screenUid.utf8.count <= Self.maxScreenUidLength else { return false }
 
-    guard let happenedAt = Self.intValue(event.data[Self.happenedAtKey]),
+    guard let happenedAt = Self.int64Value(event.data[Self.happenedAtKey]),
           happenedAt >= Self.earliestHappenedAt,
-          happenedAt <= Int(Date().timeIntervalSince1970) + Self.happenedAtLookahead else { return false }
+          happenedAt <= Int64(Date().timeIntervalSince1970) + Self.happenedAtLookahead else { return false }
 
     guard event.data[Self.typeKey] as? String == Self.pageViewType else { return true }
 
-    guard let pageIndex = Self.intValue(event.data[Self.pageIndexKey]),
+    guard let pageIndex = Self.int64Value(event.data[Self.pageIndexKey]),
           (0...Self.maxPageIndex).contains(pageIndex) else { return false }
 
     return true
@@ -216,15 +216,15 @@ final class ScreenEventsService: ScreenEventsServiceInterface, @unchecked Sendab
 
   /// The screen runtime hands its numbers over as `NSNumber`, and a payload
   /// that travelled through JSON may spell them as strings.
-  private static func intValue(_ value: AnyHashable?) -> Int? {
-    if let intValue = value as? Int {
+  private static func int64Value(_ value: AnyHashable?) -> Int64? {
+    if let intValue = value as? Int64 {
       return intValue
     }
     if let number = value as? NSNumber {
-      return number.intValue
+      return number.int64Value
     }
     if let stringValue = value as? String {
-      return Int(stringValue)
+      return Int64(stringValue)
     }
 
     return nil
