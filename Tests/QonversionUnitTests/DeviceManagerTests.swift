@@ -48,38 +48,55 @@ final class DeviceManagerTests: XCTestCase {
     // its snapshot must not land in storage after a switch already cleared
     // the record — or the new user's own create() would be overwritten right
     // back to the departing user's device.
-    func testAPassInFlightWhenTheUserSwitchesDoesNotOverwriteTheNewUsersRecord() async {
-        let previousUserDevice = makeTestDevice(osVersion: "17.0")
-        deviceInfoCollector.device = previousUserDevice
-        deviceService.current = nil
-        deviceService.onCreate = { try? await Task.sleep(nanoseconds: 100_000_000) }
+    func testAPassInFlightWhenTheUserSwitchesDoesNotOverwriteTheNewUsersRecord() async throws {
+        let previous = makeTestDevice(osVersion: "17.0")
+        let current = makeTestDevice(osVersion: "18.0")
+        deviceInfoCollector.device = previous
+        let previousCreate = TestGate("previous user's create")
+        let currentCreate = TestGate("new user's create")
+        deviceService.onCreate = { device in
+            await (device == previous ? previousCreate : currentCreate).wait()
+        }
+        let saved = XCTestExpectation(description: "New device saved")
+        deviceService.onSave = { device in
+            if device == current { saved.fulfill() }
+        }
 
         async let firstPass: Void = manager.collectDeviceInfo()
-        await waitForCondition { self.deviceService.createdDevices.count >= 1 }
-
+        try await requireCheckpoint(previousCreate.entered)
         manager.userDidChange()
-        deviceInfoCollector.device = makeTestDevice(osVersion: "18.0")
+        deviceInfoCollector.device = current
+        await previousCreate.open()
         await firstPass
 
+        try await requireCheckpoint(currentCreate.entered)
         XCTAssertEqual(deviceService.savedDevices, [], "the previous user's snapshot must not be persisted after the switch cleared the record")
+        await currentCreate.open()
+        try await requireCheckpoint(saved)
     }
 
-    func testTheUserSwitchsOwnPassStillPersistsAfterAStalePassCompletes() async {
-        let previousUserDevice = makeTestDevice(osVersion: "17.0")
-        deviceInfoCollector.device = previousUserDevice
-        deviceService.current = nil
-        deviceService.onCreate = { try? await Task.sleep(nanoseconds: 100_000_000) }
+    func testTheUserSwitchsOwnPassStillPersistsAfterAStalePassCompletes() async throws {
+        let previous = makeTestDevice(osVersion: "17.0")
+        let current = makeTestDevice(osVersion: "18.0")
+        deviceInfoCollector.device = previous
+        let previousCreate = TestGate("previous user's create")
+        deviceService.onCreate = { device in
+            if device == previous { await previousCreate.wait() }
+        }
+        let saved = XCTestExpectation(description: "New device saved")
+        deviceService.onSave = { device in
+            if device == current { saved.fulfill() }
+        }
 
         async let firstPass: Void = manager.collectDeviceInfo()
-        await waitForCondition { self.deviceService.createdDevices.count >= 1 }
-
+        try await requireCheckpoint(previousCreate.entered)
         manager.userDidChange()
-        let newUserDevice = makeTestDevice(osVersion: "18.0")
-        deviceInfoCollector.device = newUserDevice
+        deviceInfoCollector.device = current
+        await previousCreate.open()
         await firstPass
-        await waitForCondition(timeout: 2.0) { self.deviceService.savedDevices.count >= 1 }
+        try await requireCheckpoint(saved)
 
-        XCTAssertEqual(deviceService.savedDevices, [newUserDevice], "the new user still gets its own device row persisted")
+        XCTAssertEqual(deviceService.savedDevices, [current], "the new user still gets its own device row persisted")
     }
 
     // MARK: - Helpers
@@ -96,14 +113,6 @@ final class DeviceManagerTests: XCTestCase {
             vendorId: "vendor-id",
             installDate: 1_700_000_000
         )
-    }
-
-    /// Polls a condition with short sleeps to observe fire-and-forget Tasks without long waits.
-    private func waitForCondition(timeout: TimeInterval = 1.0, _ condition: () -> Bool) async {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !condition() && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 20_000_000) // 20ms
-        }
     }
 
     // MARK: - collectDeviceInfo
@@ -149,15 +158,18 @@ final class DeviceManagerTests: XCTestCase {
         XCTAssertEqual(deviceService.createdDevices, [])
     }
 
-    func testConcurrentPassesCreateTheDeviceOnlyOnce() async {
+    func testConcurrentPassesCreateTheDeviceOnlyOnce() async throws {
         // README-recommended sequence: launch starts a collect pass and the ATT
         // callback starts another one while the first is still in flight.
         deviceInfoCollector.device = makeTestDevice()
         deviceService.current = nil
-        deviceService.onCreate = { try? await Task.sleep(nanoseconds: 50_000_000) }
+        let create = TestGate()
+        deviceService.onCreate = { _ in await create.wait() }
 
         async let first: Void = manager.collectDeviceInfo()
         async let second: Void = manager.collectDeviceInfo()
+        try await requireCheckpoint(create.entered)
+        await create.open()
         _ = await (first, second)
 
         XCTAssertEqual(deviceService.createdDevices.count, 1, "two device rows for one device is a duplicate the backend cannot merge")
@@ -213,37 +225,40 @@ final class DeviceManagerTests: XCTestCase {
         XCTAssertEqual(deviceService.savedDevices, [])
     }
 
-    func testCollectAdvertisingIdAlreadyCollectedDoesNothing() async {
+    func testCollectAdvertisingIdAlreadyCollectedDoesNothing() {
         deviceService.current = makeTestDevice(advertisingId: "idfa-value")
         deviceInfoCollector.advertisingIdValue = "idfa-value"
 
         manager.collectAdvertisingId()
 
-        try? await Task.sleep(nanoseconds: 100_000_000) // 0.1s
         XCTAssertEqual(deviceService.createdDevices, [])
         XCTAssertEqual(deviceService.updatedDevices, [])
         XCTAssertEqual(deviceService.savedDevices, [])
     }
 
-    func testCollectAdvertisingIdTriggersDeviceCreationWhenNoCurrentDevice() async {
+    func testCollectAdvertisingIdTriggersDeviceCreationWhenNoCurrentDevice() async throws {
         deviceService.current = nil
         deviceInfoCollector.advertisingIdValue = "idfa-value"
         deviceInfoCollector.device = makeTestDevice(advertisingId: "idfa-value")
 
+        let saved = XCTestExpectation(description: "Device saved")
+        deviceService.onSave = { _ in saved.fulfill() }
         manager.collectAdvertisingId()
 
-        await waitForCondition { self.deviceService.createdDevices.count == 1 }
+        try await requireCheckpoint(saved)
         XCTAssertEqual(deviceService.createdDevices, [deviceInfoCollector.device])
     }
 
-    func testCollectAdvertisingIdTriggersUpdateWhenDeviceInfoDiffers() async {
+    func testCollectAdvertisingIdTriggersUpdateWhenDeviceInfoDiffers() async throws {
         deviceService.current = makeTestDevice(advertisingId: nil)
         deviceInfoCollector.advertisingIdValue = "idfa-value"
         deviceInfoCollector.device = makeTestDevice(advertisingId: "idfa-value")
 
+        let saved = XCTestExpectation(description: "Device saved")
+        deviceService.onSave = { _ in saved.fulfill() }
         manager.collectAdvertisingId()
 
-        await waitForCondition { self.deviceService.updatedDevices.count == 1 }
+        try await requireCheckpoint(saved)
         XCTAssertEqual(deviceService.updatedDevices, [deviceInfoCollector.device])
         XCTAssertEqual(deviceService.createdDevices, [])
     }
@@ -252,14 +267,18 @@ final class DeviceManagerTests: XCTestCase {
     // compares the freshly collected device info (NOT merged with the fresh IDFA) against
     // the stored device. If they are equal, neither create nor update is called, so the
     // new advertising id is never sent.
-    func testCollectAdvertisingIdDoesNothingWhenCollectedInfoEqualsStoredDevice() async {
+    func testCollectAdvertisingIdDoesNothingWhenCollectedInfoEqualsStoredDevice() async throws {
         deviceService.current = makeTestDevice(advertisingId: nil)
         deviceInfoCollector.device = makeTestDevice(advertisingId: nil)
         deviceInfoCollector.advertisingIdValue = "idfa-value"
 
+        let collecting = XCTestExpectation(description: "Advertising ID triggered device collection")
+        deviceInfoCollector.onFirstDeviceInfo = { collecting.fulfill() }
         manager.collectAdvertisingId()
 
-        try? await Task.sleep(nanoseconds: 100_000_000) // 0.1s
+        try await requireCheckpoint(collecting)
+        // A pass enqueued after collection starts waits for the IDFA pass to finish.
+        await manager.collectDeviceInfo()
         XCTAssertEqual(deviceService.createdDevices, [])
         XCTAssertEqual(deviceService.updatedDevices, [])
         XCTAssertEqual(deviceService.savedDevices, [])

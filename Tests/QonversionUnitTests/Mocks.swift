@@ -9,12 +9,57 @@
 
 import Foundation
 import StoreKit
+import XCTest
 @testable import Qonversion
 
 enum MockError: Error, Equatable {
     case noStub
     case typeMismatch
     case stubbed
+}
+
+// MARK: - Async checkpoints
+
+func requireCheckpoint(_ expectation: XCTestExpectation, file: StaticString = #filePath, line: UInt = #line) async throws {
+    let result = await XCTWaiter.fulfillment(of: [expectation], timeout: 3)
+    guard result == .completed else {
+        XCTFail("Missed checkpoint: \(expectation.expectationDescription)", file: file, line: line)
+        throw CheckpointError.missed
+    }
+}
+
+private enum CheckpointError: Error {
+    case missed
+}
+
+/// All callers share one release. Bound both sides so a failed checkpoint
+/// cannot strand a child task when the test exits.
+actor TestGate {
+    nonisolated let entered: XCTestExpectation
+    private let released: XCTestExpectation
+    private var waiting: Task<Void, Never>?
+
+    init(_ name: String = #function) {
+        entered = XCTestExpectation(description: "Entered \(name)")
+        released = XCTestExpectation(description: "Released \(name)")
+    }
+
+    func wait() async {
+        if let waiting {
+            return await waiting.value
+        }
+        entered.fulfill()
+        let task = Task {
+            let result = await XCTWaiter.fulfillment(of: [released], timeout: 8)
+            XCTAssertEqual(result, .completed, released.expectationDescription)
+        }
+        waiting = task
+        await task.value
+    }
+
+    func open() {
+        released.fulfill()
+    }
 }
 
 // MARK: - Test UserDefaults
@@ -163,8 +208,10 @@ final class MockUserPropertiesManager: UserPropertiesManagerInterface {
 
     var userPropertiesResult: Qonversion.UserProperties?
     var error: Error?
-    private(set) var sendPropertiesCallsCount = 0
-    private(set) var sendPropertiesForceFlags: [Bool] = []
+    private let callsLock = NSLock()
+    private var forceFlags: [Bool] = []
+    var sendPropertiesCallsCount: Int { callsLock.withLock { forceFlags.count } }
+    var sendPropertiesForceFlags: [Bool] { callsLock.withLock { forceFlags } }
     var onSendProperties: (() async -> Void)?
 
     func userProperties() async throws -> Qonversion.UserProperties {
@@ -178,8 +225,7 @@ final class MockUserPropertiesManager: UserPropertiesManagerInterface {
     func setCustomUserProperty(key: String, value: String) { }
 
     func sendProperties(force: Bool) async throws {
-        sendPropertiesCallsCount += 1
-        sendPropertiesForceFlags.append(force)
+        callsLock.withLock { forceFlags.append(force) }
         await onSendProperties?()
         if let error { throw error }
     }
@@ -672,8 +718,12 @@ final class MockRemoteConfigService: RemoteConfigServiceInterface {
         defer { serviceStateLock.unlock() }
         return _loadRemoteConfigContextKeys
     }
-    private(set) var loadListCallsCount = 0
-    private(set) var loadListContextKeysArgs: [(contextKeys: [String], includeEmpty: Bool)] = []
+    private var _loadListCallsCount = 0
+    private var _loadListContextKeysArgs: [(contextKeys: [String], includeEmpty: Bool)] = []
+    var loadListCallsCount: Int { serviceStateLock.withLock { _loadListCallsCount } }
+    var loadListContextKeysArgs: [(contextKeys: [String], includeEmpty: Bool)] {
+        serviceStateLock.withLock { _loadListContextKeysArgs }
+    }
     private(set) var attachedRemoteConfigIds: [String] = []
     private(set) var detachedRemoteConfigIds: [String] = []
     private(set) var attachedExperiments: [(id: String, groupId: String)] = []
@@ -712,7 +762,7 @@ final class MockRemoteConfigService: RemoteConfigServiceInterface {
     }
 
     func loadRemoteConfigList() async throws -> Qonversion.RemoteConfigList {
-        loadListCallsCount += 1
+        serviceStateLock.withLock { _loadListCallsCount += 1 }
         await onLoadRemoteConfigList?()
         if let error { throw error }
         guard let remoteConfigListResult else { throw MockError.noStub }
@@ -720,7 +770,7 @@ final class MockRemoteConfigService: RemoteConfigServiceInterface {
     }
 
     func loadRemoteConfigList(contextKeys: [String], includeEmptyContextKey: Bool) async throws -> Qonversion.RemoteConfigList {
-        loadListContextKeysArgs.append((contextKeys, includeEmptyContextKey))
+        serviceStateLock.withLock { _loadListContextKeysArgs.append((contextKeys, includeEmptyContextKey)) }
         await onLoadRemoteConfigList?()
         if let error { throw error }
         guard let remoteConfigListResult else { throw MockError.noStub }
@@ -771,16 +821,19 @@ final class MockUserService: UserServiceInterface {
     var onCreateIdentity: (() async -> Void)?
     var onUser: (() async -> Void)?
 
-    private(set) var userCallsCount = 0
-    private(set) var createUserCallsCount = 0
-    private(set) var identityCalls: [String] = []
-    private(set) var createIdentityCalls: [(externalId: String, userId: String)] = []
-    /// Ordered log of every call: "createUser", "identity", "createIdentity", "user".
-    private(set) var callLog: [String] = []
+    private let callsLock = NSLock()
+    private var _identityCalls: [String] = []
+    private var _createIdentityCalls: [(externalId: String, userId: String)] = []
+    private var _callLog: [String] = []
+
+    var userCallsCount: Int { callLog.filter { $0 == "user" }.count }
+    var createUserCallsCount: Int { callLog.filter { $0 == "createUser" }.count }
+    var identityCalls: [String] { callsLock.withLock { _identityCalls } }
+    var createIdentityCalls: [(externalId: String, userId: String)] { callsLock.withLock { _createIdentityCalls } }
+    var callLog: [String] { callsLock.withLock { _callLog } }
 
     func user() async throws -> Qonversion.User {
-        userCallsCount += 1
-        callLog.append("user")
+        callsLock.withLock { _callLog.append("user") }
         await onUser?()
         if let userError { throw userError }
         if let error { throw error }
@@ -789,8 +842,7 @@ final class MockUserService: UserServiceInterface {
     }
 
     func createUser() async throws -> Qonversion.User {
-        createUserCallsCount += 1
-        callLog.append("createUser")
+        callsLock.withLock { _callLog.append("createUser") }
         await onCreateUser?()
         if let error { throw error }
         guard let createUserResult else { throw MockError.noStub }
@@ -802,16 +854,20 @@ final class MockUserService: UserServiceInterface {
     }
 
     func identity(for externalId: String) async throws -> String? {
-        identityCalls.append(externalId)
-        callLog.append("identity")
+        callsLock.withLock {
+            _identityCalls.append(externalId)
+            _callLog.append("identity")
+        }
         await onIdentity?()
         if let identityError { throw identityError }
         return identityLinkedUid
     }
 
     func createIdentity(externalId: String, userId: String) async throws -> String {
-        createIdentityCalls.append((externalId, userId))
-        callLog.append("createIdentity")
+        callsLock.withLock {
+            _createIdentityCalls.append((externalId, userId))
+            _callLog.append("createIdentity")
+        }
         await onCreateIdentity?()
         if let createIdentityError { throw createIdentityError }
         return createIdentityResultUid ?? userId
@@ -829,14 +885,18 @@ final class MockUserManager: UserManagerInterface {
 
     var user: Qonversion.User?
     var error: Error?
-    private(set) var obtainUserCallsCount = 0
+    private let callsLock = NSLock()
+    var onObtainUser: (() async throws -> Qonversion.User)?
+    private var _obtainUserCallsCount = 0
+    var obtainUserCallsCount: Int { callsLock.withLock { _obtainUserCallsCount } }
     private(set) var identifyCalls: [String] = []
     private(set) var logoutCallsCount = 0
     private(set) var userInfoCallsCount = 0
 
     @discardableResult
     func obtainUser() async throws -> Qonversion.User {
-        obtainUserCallsCount += 1
+        callsLock.withLock { _obtainUserCallsCount += 1 }
+        if let onObtainUser { return try await onObtainUser() }
         if let error { throw error }
         guard let user else { throw MockError.noStub }
         return user
@@ -854,13 +914,14 @@ final class MockUserManager: UserManagerInterface {
         logoutCallsCount += 1
     }
 
-    private(set) var awaitUserStabilityCallsCount = 0
+    private var _awaitUserStabilityCallsCount = 0
+    var awaitUserStabilityCallsCount: Int { callsLock.withLock { _awaitUserStabilityCallsCount } }
     var awaitUserStabilityError: Error?
-    var onAwaitUserStability: (() async -> Void)?
+    var onAwaitUserStability: (() async throws -> Void)?
 
     func awaitUserStability() async throws {
-        awaitUserStabilityCallsCount += 1
-        await onAwaitUserStability?()
+        callsLock.withLock { _awaitUserStabilityCallsCount += 1 }
+        try await onAwaitUserStability?()
         if let awaitUserStabilityError { throw awaitUserStabilityError }
     }
 
@@ -1088,11 +1149,13 @@ final class MockDeviceInfoCollector: DeviceInfoCollectorInterface {
     )
     var advertisingIdValue: String?
 
+    var onFirstDeviceInfo: (() -> Void)?
     private(set) var deviceInfoCallsCount = 0
     private(set) var headerDeviceInfoCallsCount = 0
 
     func deviceInfo() -> Device {
         deviceInfoCallsCount += 1
+        if deviceInfoCallsCount == 1 { onFirstDeviceInfo?() }
         return device
     }
 
@@ -1119,9 +1182,9 @@ final class MockDeviceService: DeviceServiceInterface {
     var saveError: Error?
     var currentDeviceError: Error?
 
-    // Async hooks — let tests hold a call open to assert sequencing.
-    var onCreate: (() async -> Void)?
+    var onCreate: ((Device) async -> Void)?
     var onUpdate: (() async -> Void)?
+    var onSave: ((Device) -> Void)?
 
     private(set) var savedDevices: [Device] = []
     private(set) var removeStoredDeviceCallsCount = 0
@@ -1138,6 +1201,7 @@ final class MockDeviceService: DeviceServiceInterface {
         savedDevices.append(device)
         // Models the real storage: what was saved is what currentDevice reads.
         current = device
+        onSave?(device)
     }
 
     func currentDevice() throws -> Device? {
@@ -1147,7 +1211,7 @@ final class MockDeviceService: DeviceServiceInterface {
 
     func create(device: Device) async throws -> Device {
         createdDevices.append(device)
-        await onCreate?()
+        await onCreate?(device)
         if let error { throw error }
         return createResult ?? device
     }

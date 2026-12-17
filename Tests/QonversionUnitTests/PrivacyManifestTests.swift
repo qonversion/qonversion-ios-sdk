@@ -158,9 +158,21 @@ final class PrivacyManifestTests: XCTestCase {
     }
 
     func testXcodeFrameworkCopiesTheManifest() throws {
-        let project = try String(contentsOf: Self.repositoryRoot().appendingPathComponent("Qonversion.xcodeproj/project.pbxproj"), encoding: .utf8)
-        let references: Int = project.components(separatedBy: "PrivacyInfo.xcprivacy in Resources */,").count - 1
+        let data = try Data(contentsOf: Self.repositoryRoot().appendingPathComponent("Qonversion.xcodeproj/project.pbxproj"))
+        let project = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        let objects = try XCTUnwrap(project?["objects"] as? [String: [String: Any]])
+        let target = try XCTUnwrap(objects.values.first {
+            $0["isa"] as? String == "PBXNativeTarget" && $0["name"] as? String == "Qonversion"
+        })
+        let phases = try XCTUnwrap(target["buildPhases"] as? [String])
+        let resources = try XCTUnwrap(phases.compactMap { objects[$0] }.first {
+            $0["isa"] as? String == "PBXResourcesBuildPhase"
+        })
+        let files = try XCTUnwrap(resources["files"] as? [String])
+        let paths = files.compactMap { objects[$0]?["fileRef"] as? String }
+            .compactMap { objects[$0]?["path"] as? String }
 
-        XCTAssertEqual(references, 1, "the Qonversion framework resources must contain the privacy manifest")
+        XCTAssertEqual(paths.filter { $0 == "PrivacyInfo.xcprivacy" }.count, 1,
+                       "the Qonversion framework resources must contain the privacy manifest")
     }
 }

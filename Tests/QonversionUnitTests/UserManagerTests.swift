@@ -67,14 +67,6 @@ final class UserManagerTests: XCTestCase {
         return try decoder.decode(Qonversion.User.self, from: Data(json.utf8))
     }
 
-    /// Polls until the condition is true or the timeout elapses.
-    private func waitUntil(timeout: TimeInterval = 3.0, _ condition: @escaping () -> Bool) async {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !condition() && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 20_000_000)
-        }
-    }
-
     // MARK: - Creation
 
     func testObtainUserCreatesUserOnFirstCall() async throws {
@@ -113,16 +105,19 @@ final class UserManagerTests: XCTestCase {
     func testConcurrentObtainUserCreatesExactlyOneUser() async throws {
         service.createUserResult = try makeUser(id: anonUid)
         // Hold the creation open so all callers pile up on the same in-flight request.
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onCreateUser = { await gate.wait() }
 
-        async let first = manager.obtainUser()
-        async let second = manager.obtainUser()
-        async let third = manager.obtainUser()
-        async let fourth = manager.obtainUser()
-        async let fifth = manager.obtainUser()
+        let entered = XCTestExpectation(description: "All callers entered obtainUser")
+        entered.expectedFulfillmentCount = 5
+        async let first = obtainUser(manager, entered: entered)
+        async let second = obtainUser(manager, entered: entered)
+        async let third = obtainUser(manager, entered: entered)
+        async let fourth = obtainUser(manager, entered: entered)
+        async let fifth = obtainUser(manager, entered: entered)
 
-        await waitUntil { self.service.createUserCallsCount >= 1 }
+        try await requireCheckpoint(gate.entered)
+        try await requireCheckpoint(entered)
         await gate.open()
 
         let users = try await [first, second, third, fourth, fifth]
@@ -153,14 +148,17 @@ final class UserManagerTests: XCTestCase {
 
     func testConcurrentObtainUserFailureFailsAllWaitersWithOneRequest() async throws {
         service.error = MockError.stubbed
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onCreateUser = { await gate.wait() }
 
-        async let first: Qonversion.User? = try? manager.obtainUser()
-        async let second: Qonversion.User? = try? manager.obtainUser()
-        async let third: Qonversion.User? = try? manager.obtainUser()
+        let entered = XCTestExpectation(description: "All callers entered obtainUser")
+        entered.expectedFulfillmentCount = 3
+        async let first: Qonversion.User? = try? obtainUser(manager, entered: entered)
+        async let second: Qonversion.User? = try? obtainUser(manager, entered: entered)
+        async let third: Qonversion.User? = try? obtainUser(manager, entered: entered)
 
-        await waitUntil { self.service.createUserCallsCount >= 1 }
+        try await requireCheckpoint(gate.entered)
+        try await requireCheckpoint(entered)
         await gate.open()
 
         let results = await [first, second, third]
@@ -255,33 +253,21 @@ final class UserManagerTests: XCTestCase {
 
     func testIdentifyBeforeCreationRunsAfterCreateAndBeforeWaiters() async throws {
         service.createUserResult = try makeUser(id: anonUid)
-        let identityGate = AsyncGate()
+        let identityGate = TestGate()
         service.onCreateIdentity = { await identityGate.wait() }
 
-        // identify arrives first and registers a pending identity.
+        // Wait for creation to finish and the pending identity to reach the service.
         async let identified = manager.identify("external_1")
-        await waitUntil { self.service.createUserCallsCount >= 1 }
+        try await requireCheckpoint(identityGate.entered)
 
         // A data-sender arrives while identity is still in flight.
-        let waiterResumed = Flag()
-        let waiter = Task {
-            _ = try await manager.obtainUser()
-            await waiterResumed.set()
-        }
-
-        // Identity is held open → the waiter must NOT resume yet.
-        await waitUntil { self.service.createIdentityCalls.count >= 1 }
-        try await Task.sleep(nanoseconds: 100_000_000)
-        let resumedWhileIdentityInFlight = await waiterResumed.isSet
-        XCTAssertFalse(resumedWhileIdentityInFlight, "obtainUser waiter must wait for the pending identity")
-
+        let entered = XCTestExpectation(description: "Waiter joined the pipeline")
+        async let waiter = obtainUser(manager, entered: entered)
+        try await requireCheckpoint(entered)
         await identityGate.open()
         _ = try await identified
-        _ = try? await waiter.value
-
-        await waitUntil { true }
-        let resumedAfter = await waiterResumed.isSet
-        XCTAssertTrue(resumedAfter)
+        let user = try await waiter
+        XCTAssertEqual(user.identityId, "external_1", "the waiter must see the completed identity")
 
         // Order: user created first, then identity, and only then waiters were released.
         XCTAssertEqual(service.callLog.first, "createUser")
@@ -293,10 +279,18 @@ final class UserManagerTests: XCTestCase {
         service.createUserResult = try makeUser(id: anonUid)
         service.createIdentityError = MockError.stubbed
 
+        let gate = TestGate()
+        service.onCreateIdentity = { await gate.wait() }
         async let identified: Qonversion.User? = try? manager.identify("external_1")
-        // The data-sender still gets the created user even though identity failed.
-        let user = try await manager.obtainUser()
+        try await requireCheckpoint(gate.entered)
 
+        // The data-sender still gets the created user even though identity failed.
+        let entered = XCTestExpectation(description: "Waiter joined the pipeline")
+        async let waiter = obtainUser(manager, entered: entered)
+        try await requireCheckpoint(entered)
+        await gate.open()
+
+        let user = try await waiter
         let identifyResult = await identified
 
         XCTAssertNil(identifyResult, "identify must rethrow the identity error")
@@ -412,13 +406,13 @@ final class UserManagerTests: XCTestCase {
         // after logout returned.
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onIdentity = { await gate.wait() }
         service.identityLinkedUid = "QON_other_uid"
         service.userResult = try makeUser(id: "QON_other_uid")
 
         async let raced = manager.identify("external_1")
-        await waitUntil { self.service.identityCalls.count >= 1 }
+        try await requireCheckpoint(gate.entered)
         await manager.logout()
         await gate.open()
 
@@ -436,11 +430,11 @@ final class UserManagerTests: XCTestCase {
         _ = try await manager.identify("external_1")
 
         // A second identify hangs on the identity request; logout lands mid-flight.
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onIdentity = { await gate.wait() }
         service.identityLinkedUid = "QON_third_uid"
         async let racedIdentify = manager.identify("external_2")
-        await waitUntil { self.service.identityCalls.count >= 2 }
+        try await requireCheckpoint(gate.entered)
 
         await manager.logout()
         await gate.open()
@@ -539,13 +533,14 @@ final class UserManagerTests: XCTestCase {
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
         let reportedUnder = await manager.identitySnapshot
-        let gate = AsyncGate()
+        let gate = TestGate()
         let handoff = SuspendingUserChangeObserver(gate: gate)
         notifier.add(observer: handoff)
+        defer { withExtendedLifetime(handoff) {} }
 
         async let ownerSwitch: Void = manager.switchToUser(with: ownerUid, from: reportedUnder)
-        await waitUntil { handoff.didStart }
-        _ = try? await manager.identify("host-account")
+        try await requireCheckpoint(gate.entered)
+        _ = try await manager.identify("host-account")
         await gate.open()
 
         do {
@@ -562,15 +557,15 @@ final class UserManagerTests: XCTestCase {
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
         let reportedUnder = await manager.identitySnapshot
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.userResult = try makeUser(id: ownerUid)
         service.onUser = { await gate.wait() }
 
         async let ownerSwitch: Void = manager.switchToUser(with: ownerUid, from: reportedUnder)
-        await waitUntil { self.service.userCallsCount == 1 }
+        try await requireCheckpoint(gate.entered)
         service.createUserResult = try makeUser(id: ownerUid)
-        let identified = try? await manager.identify("host-account")
-        XCTAssertEqual(identified?.identityId, "host-account")
+        let identified = try await manager.identify("host-account")
+        XCTAssertEqual(identified.identityId, "host-account")
         await gate.open()
 
         do {
@@ -592,11 +587,11 @@ final class UserManagerTests: XCTestCase {
         service.identityLinkedUid = identifiedUid
         service.userResult = try makeUser(id: identifiedUid)
         _ = try await manager.identify("external_1")
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onUser = { await gate.wait() }
 
         async let raced: Qonversion.User = manager.userInfo()
-        await waitUntil { self.service.userCallsCount >= 2 }
+        try await requireCheckpoint(gate.entered)
         await manager.logout()
         await gate.open()
 
@@ -624,20 +619,21 @@ final class UserManagerTests: XCTestCase {
         service.userResult = try makeUser(id: identifiedUid)
         _ = try await manager.identify("external_1")
 
-        let willChangeGate = AsyncGate()
+        let willChangeGate = TestGate()
         let willChangeObserver = SuspendingUserChangeObserver(gate: willChangeGate)
         notifier.add(observer: willChangeObserver)
-        let identityGate = AsyncGate()
+        defer { withExtendedLifetime(willChangeObserver) {} }
+        let identityGate = TestGate()
 
         async let loggedOut: Void = manager.logout()
-        await waitUntil { willChangeObserver.didStart }
+        try await requireCheckpoint(willChangeGate.entered)
         service.onIdentity = { await identityGate.wait() }
 
         async let raced: Qonversion.User = manager.identify("external_2")
-        await waitUntil { self.service.identityCalls.count >= 2 }
+        try await requireCheckpoint(identityGate.entered)
         await willChangeGate.open()
         await loggedOut
-        await waitUntil { self.config.userId == self.anonUid }
+        XCTAssertEqual(config.userId, anonUid)
         await identityGate.open()
 
         do {
@@ -675,16 +671,17 @@ final class UserManagerTests: XCTestCase {
         _ = try await manager.obtainUser()
         service.identityLinkedUid = "QON_other_uid"
         service.userResult = try makeUser(id: "QON_other_uid")
-        let gate = AsyncGate()
-        service.onIdentity = { await gate.wait() }
+        let gate = TestGate()
+        service.onUser = { await gate.wait() }
 
         async let raced: Qonversion.User = manager.identify("external_1")
-        await waitUntil { self.service.identityCalls.count >= 1 }
+        try await requireCheckpoint(gate.entered)
         await manager.logout()
         await gate.open()
         _ = try? await raced
 
         XCTAssertEqual(config.userId, anonUid)
+        XCTAssertNil(try storage.object(forKey: userStorageKey, dataType: Qonversion.User.self))
     }
 
     // MARK: - user stability gate
@@ -694,13 +691,15 @@ final class UserManagerTests: XCTestCase {
         // identify error instead of answering for the previous user.
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onIdentity = { await gate.wait() }
         service.identityError = MockError.stubbed
 
         async let failing: Qonversion.User = manager.identify("external_1")
-        await waitUntil { self.service.identityCalls.count >= 1 }
-        async let stability: Void = manager.awaitUserStability()
+        try await requireCheckpoint(gate.entered)
+        let entered = XCTestExpectation(description: "Waiting for identify to settle")
+        async let stability: Void = awaitStability(manager, entered: entered)
+        try await requireCheckpoint(entered)
         await gate.open()
         _ = try? await failing
 
@@ -718,13 +717,15 @@ final class UserManagerTests: XCTestCase {
         // teardown, not an identify failure the remote config caller must see.
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onIdentity = { await gate.wait() }
         service.identityError = QonversionError(type: .identityLoadingFailed, message: nil, error: URLError(.cancelled))
 
         async let raced: Qonversion.User = manager.identify("external_1")
-        await waitUntil { self.service.identityCalls.count >= 1 }
-        async let stability: Void = manager.awaitUserStability()
+        try await requireCheckpoint(gate.entered)
+        let entered = XCTestExpectation(description: "Waiting for identify to settle")
+        async let stability: Void = awaitStability(manager, entered: entered)
+        try await requireCheckpoint(entered)
         await gate.open()
         _ = try? await raced
 
@@ -741,13 +742,14 @@ final class UserManagerTests: XCTestCase {
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
 
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onCreateIdentity = { await gate.wait() }
 
         async let first = manager.identify("external_1")
-        async let second = manager.identify("external_1")
-
-        await waitUntil { self.service.createIdentityCalls.count >= 1 }
+        try await requireCheckpoint(gate.entered)
+        let entered = XCTestExpectation(description: "Same-id identify joined")
+        async let second = identify(manager, "external_1", entered: entered)
+        try await requireCheckpoint(entered)
         await gate.open()
 
         _ = try await [first, second]
@@ -759,15 +761,16 @@ final class UserManagerTests: XCTestCase {
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
 
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onCreateIdentity = { await gate.wait() }
 
         async let first = manager.identify("external_1")
-        await waitUntil { self.service.createIdentityCalls.count >= 1 }
-        async let second = manager.identify("external_2")
+        try await requireCheckpoint(gate.entered)
+        let entered = XCTestExpectation(description: "Second identify entered")
+        async let second = identify(manager, "external_2", entered: entered)
 
         // The second identify must wait for the first one to settle.
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        try await requireCheckpoint(entered)
         XCTAssertEqual(service.createIdentityCalls.count, 1)
 
         await gate.open()
@@ -898,12 +901,15 @@ final class UserManagerTests: XCTestCase {
     /// the pre-identify cache.
     func testARemoteConfigCallParkedDuringASameUidIdentifyGetsAFreshEvaluation() async throws {
         service.createUserResult = try makeUser(id: anonUid)
-        _ = try await manager.obtainUser()
+        let userManager = try XCTUnwrap(manager)
+        _ = try await userManager.obtainUser()
 
+        let configUserManager = MockUserManager()
+        configUserManager.onObtainUser = { try await userManager.obtainUser() }
         let remoteConfigService = MockRemoteConfigService()
         let remoteConfigManager = RemoteConfigManager(
             remoteConfigService: remoteConfigService,
-            userManager: manager,
+            userManager: configUserManager,
             userPropertiesManager: MockUserPropertiesManager(),
             fallbackService: MockFallbackService(),
             logger: LoggerWrapper()
@@ -914,14 +920,18 @@ final class UserManagerTests: XCTestCase {
         let before: Qonversion.RemoteConfig = try await remoteConfigManager.loadRemoteConfig(contextKey: "main")
         XCTAssertEqual(before.source?.identifier, "pre-identify")
 
-        let identityGate = AsyncGate()
+        let identityGate = TestGate()
         service.onCreateIdentity = { await identityGate.wait() }
         async let identified: Qonversion.User = manager.identify("external_1")
-        await waitUntil { self.service.createIdentityCalls.count == 1 }
+        try await requireCheckpoint(identityGate.entered)
 
-        async let parked: Qonversion.RemoteConfig = remoteConfigManager.loadRemoteConfig(contextKey: "main")
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        let entered = XCTestExpectation(description: "Remote config entered the stability gate")
+        configUserManager.onAwaitUserStability = {
+            try await awaitStability(userManager, entered: entered)
+        }
         remoteConfigService.remoteConfigResult = makeRemoteConfig(identifier: "post-identify")
+        async let parked: Qonversion.RemoteConfig = remoteConfigManager.loadRemoteConfig(contextKey: "main")
+        try await requireCheckpoint(entered)
         await identityGate.open()
 
         let user: Qonversion.User = try await identified
@@ -1040,12 +1050,12 @@ final class UserManagerTests: XCTestCase {
         // The pipeline's generation guards throw CancellationError, a Swift
         // runtime type: no `catch let error as QonversionError` can classify
         // it, so it must never leave a public entry point.
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onCreateUser = { await gate.wait() }
         service.createUserResult = try makeUser(id: anonUid)
 
         async let raced: Qonversion.User = manager.obtainUser()
-        await waitUntil { self.service.createUserCallsCount >= 1 }
+        try await requireCheckpoint(gate.entered)
         await manager.logout()
         await gate.open()
 
@@ -1060,13 +1070,13 @@ final class UserManagerTests: XCTestCase {
     }
 
     func testUserInfoCancelledByLogoutThrowsAQonversionError() async throws {
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onCreateUser = { await gate.wait() }
         service.createUserResult = try makeUser(id: anonUid)
         service.userResult = try makeUser(id: anonUid)
 
         async let raced: Qonversion.User = manager.userInfo()
-        await waitUntil { self.service.createUserCallsCount >= 1 }
+        try await requireCheckpoint(gate.entered)
         await manager.logout()
         await gate.open()
 
@@ -1083,13 +1093,13 @@ final class UserManagerTests: XCTestCase {
     func testIdentifyCancelledByLogoutThrowsAQonversionError() async throws {
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onIdentity = { await gate.wait() }
         service.identityLinkedUid = "QON_other_uid"
         service.userResult = try makeUser(id: "QON_other_uid")
 
         async let raced: Qonversion.User = manager.identify("external_1")
-        await waitUntil { self.service.identityCalls.count >= 1 }
+        try await requireCheckpoint(gate.entered)
         await manager.logout()
         await gate.open()
 
@@ -1126,15 +1136,16 @@ final class UserManagerTests: XCTestCase {
         // identify — it leaves through the public API too.
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onIdentity = { await gate.wait() }
         service.identityLinkedUid = "QON_other_uid"
         service.userResult = try makeUser(id: "QON_other_uid")
 
         async let owner: Qonversion.User = manager.identify("external_1")
-        await waitUntil { self.service.identityCalls.count >= 1 }
-        async let joiner: Qonversion.User = manager.identify("external_1")
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        try await requireCheckpoint(gate.entered)
+        let entered = XCTestExpectation(description: "Same-id identify joined")
+        async let joiner = identify(manager, "external_1", entered: entered)
+        try await requireCheckpoint(entered)
 
         await manager.logout()
         await gate.open()
@@ -1200,60 +1211,34 @@ final class UserManagerTests: XCTestCase {
 
 // MARK: - Async helpers
 
-/// A reusable async gate: `wait()` suspends until `open()` is called.
-private actor AsyncGateStorage {
-    var isOpen = false
-    var waiters: [CheckedContinuation<Void, Never>] = []
-
-    func open() {
-        isOpen = true
-        waiters.forEach { $0.resume() }
-        waiters.removeAll()
-    }
-
-    func wait() async {
-        if isOpen { return }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
-        }
-    }
+// Signal from the manager's actor turn, so a competing operation cannot
+// run on the actor between the signal and the call reaching its first suspension.
+private func obtainUser(_ manager: isolated UserManager, entered: XCTestExpectation) async throws -> Qonversion.User {
+    entered.fulfill()
+    return try await manager.obtainUser()
 }
 
-private final class AsyncGate: @unchecked Sendable {
-    private let storage = AsyncGateStorage()
-    func open() async { await storage.open() }
-    func wait() async { await storage.wait() }
+private func identify(_ manager: isolated UserManager, _ id: String, entered: XCTestExpectation) async throws -> Qonversion.User {
+    entered.fulfill()
+    return try await manager.identify(id)
 }
 
-private actor Flag {
-    private(set) var isSet = false
-    func set() { isSet = true }
+private func awaitStability(_ manager: isolated UserManager, entered: XCTestExpectation) async throws {
+    entered.fulfill()
+    try await manager.awaitUserStability()
 }
 
 /// Holds the will-change step open, so a test can park logout inside the window
 /// it opens between the generation bump and the uid revert.
-private final class SuspendingUserChangeObserver: UserChangedObserver, @unchecked Sendable {
+private final class SuspendingUserChangeObserver: UserChangedObserver, Sendable {
 
-    private let gate: AsyncGate
-    private let lock = NSLock()
-    private var started = false
+    private let gate: TestGate
 
-    var didStart: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-
-        return started
-    }
-
-    init(gate: AsyncGate) {
+    init(gate: TestGate) {
         self.gate = gate
     }
 
     func userWillChange() async {
-        lock.lock()
-        started = true
-        lock.unlock()
-
         await gate.wait()
     }
 
