@@ -14,6 +14,12 @@ final class DefaultSuiteMigrationTests: XCTestCase {
 
     private final class ObservedDefaults: UserDefaults, @unchecked Sendable {
         var beforeFirstRemoval: (() -> Void)?
+        var droppedWriteKey: String?
+
+        override func set(_ value: Any?, forKey defaultName: String) {
+            guard defaultName != droppedWriteKey else { return }
+            super.set(value, forKey: defaultName)
+        }
 
         override func removeObject(forKey defaultName: String) {
             let observer = beforeFirstRemoval
@@ -41,6 +47,106 @@ final class DefaultSuiteMigrationTests: XCTestCase {
         DefaultSuiteMigration(source: observed, destination: destination).move(keys: [uid, queue, SDKStorageKeys.apiKey])
         XCTAssertNil(observed.beforeFirstRemoval)
         XCTAssertNil(observed.object(forKey: queue))
+    }
+
+    private func prepareQueues() -> (String, [String]) {
+        for defaults in [source!, destination!] {
+            defaults.set("project", forKey: SDKStorageKeys.apiKey)
+            defaults.set("buyer", forKey: "qonversion.keys.userId")
+        }
+        let keys = SDKStorageKeys.defaultSuiteMigrationKeys(currentApiKey: "project", standardDefaults: source)
+        return (SDKStorageKeys.requests(forApiKey: "project"), keys)
+    }
+
+    private func report(_ id: String, user: String = "buyer", attempt: Int = 1, legacy: Bool = false) -> StoredRequest {
+        StoredRequest(url: "https://api/v4/users/\(user)/purchases", method: "POST",
+                      body: Data("proof-\(id)-\(attempt)".utf8), dedupKey: "createPurchase-\(user)-\(id)",
+                      trigger: "Purchase", attempt: attempt, transactionId: legacy ? nil : id, requiresUserCreation: true)
+    }
+
+    func testOverlappingQueuesRetainDistinctPaymentsAndDoNotReplayDuplicatesAfterInterruption() throws {
+        let (key, keys) = prepareQueues()
+        let old = RequestsStorage(userDefaults: source, storeKey: key)
+        let current = RequestsStorage(userDefaults: destination, storeKey: key)
+        old.append(report("only-source"))
+        old.append(report("both", legacy: true))
+        old.append(report("both", user: "previous"))
+        current.append(report("only-destination"))
+        current.append(report("both", attempt: 3))
+        let original = try XCTUnwrap(source.data(forKey: key))
+        let migration = DefaultSuiteMigration(source: source, destination: destination)
+        let expected = [report("only-destination"), report("both", attempt: 3), report("only-source"), report("both", user: "previous")]
+
+        migration.move(keys: keys)
+        XCTAssertEqual(current.fetchRequests(), expected)
+        XCTAssertNil(source.object(forKey: key))
+
+        // A crash between the copy and removal leaves both copies on disk.
+        _ = prepareQueues()
+        source.set(original, forKey: key)
+        migration.move(keys: keys)
+        XCTAssertEqual(current.fetchRequests(), expected)
+        XCTAssertNil(source.object(forKey: key))
+    }
+
+    func testUndecodableOverlapRetainsBothOriginalQueuesAndSourceIdentity() throws {
+        let (key, keys) = prepareQueues()
+        let valid = try JSONEncoder().encode([report("valid")])
+        let unknown = Data("unknown-queue-format".utf8)
+        for (old, current) in [(valid, unknown), (unknown, valid)] {
+            _ = prepareQueues()
+            source.set(old, forKey: key)
+            destination.set(current, forKey: key)
+            DefaultSuiteMigration(source: source, destination: destination).move(keys: keys)
+            XCTAssertEqual(source.data(forKey: key), old)
+            XCTAssertEqual(destination.data(forKey: key), current)
+            XCTAssertEqual(source.string(forKey: SDKStorageKeys.apiKey), "project")
+            XCTAssertEqual(source.string(forKey: "qonversion.keys.userId"), "buyer")
+        }
+    }
+
+    func testRejectedQueueWriteKeepsTheOriginalAndAllowsAnotherMigration() throws {
+        let suite = "migration-refused-" + UUID().uuidString
+        let observed = try XCTUnwrap(ObservedDefaults(suiteName: suite))
+        defer { observed.removePersistentDomain(forName: suite) }
+        destination = observed
+        let (key, keys) = prepareQueues()
+        let old = RequestsStorage(userDefaults: source, storeKey: key)
+        let current = RequestsStorage(userDefaults: destination, storeKey: key)
+        old.append(report("source"))
+        current.append(report("destination"))
+        let migration = DefaultSuiteMigration(source: source, destination: destination)
+        observed.droppedWriteKey = key
+        migration.move(keys: keys)
+        XCTAssertEqual(old.fetchRequests(), [report("source")])
+        XCTAssertEqual(current.fetchRequests(), [report("destination")])
+        XCTAssertEqual(source.string(forKey: "qonversion.keys.userId"), "buyer")
+
+        observed.droppedWriteKey = nil
+        migration.move(keys: keys)
+        XCTAssertEqual(current.fetchRequests(), [report("destination"), report("source")])
+        XCTAssertNil(source.object(forKey: key))
+    }
+
+    func testMigratingWhileOtherQueueInstancesAppendKeepsEveryPayment() {
+        let (key, keys) = prepareQueues()
+        let old = RequestsStorage(userDefaults: source, storeKey: key)
+        old.append(report("source"))
+        let current = RequestsStorage(userDefaults: destination, storeKey: key)
+        current.append(report("destination"))
+        let reports = (0..<24).map { report("writer-\($0)") }
+
+        DispatchQueue.concurrentPerform(iterations: reports.count + 1) { index in
+            if index == reports.count {
+                DefaultSuiteMigration(source: old.userDefaults, destination: current.userDefaults).move(keys: keys)
+            } else {
+                RequestsStorage(userDefaults: current.userDefaults, storeKey: key).append(reports[index])
+            }
+        }
+
+        let expected = [report("source"), report("destination")] + reports
+        XCTAssertEqual(current.fetchRequests().compactMap(\.transactionId).sorted(), expected.compactMap(\.transactionId).sorted())
+        XCTAssertNil(source.object(forKey: key))
     }
 
     func testMigrationMovesOnlyAllowlistedKeys() {

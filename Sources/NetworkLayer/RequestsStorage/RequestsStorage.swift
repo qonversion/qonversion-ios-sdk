@@ -19,7 +19,10 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
 
     // append (live failures) and remove (replay) run concurrently; the
     // fetch-mutate-persist sequence must be atomic to avoid lost updates.
-    private let lock = NSLock()
+    // Migration can overlap a queue writer from another SDK instance.
+    // UserDefaults protects individual operations, not read-modify-write.
+    static let persistenceLock = NSLock()
+    private var lock: NSLock { Self.persistenceLock }
 
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()

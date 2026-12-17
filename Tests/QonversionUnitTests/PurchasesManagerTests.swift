@@ -881,13 +881,28 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(service.sentTransactions.map(\.transaction.id), ["t1"])
     }
 
+    private func completeListenerReport(_ transaction: Qonversion.Transaction) async throws {
+        // The send log precedes the mock response and entitlement reads.
+        // Wait for delivery before changing either fixture for restore.
+        let approvals = manager.deferredPurchases()
+        let delivered = XCTestExpectation(description: "listener delivered its approval")
+        let consumer = Task {
+            var iterator = approvals.makeAsyncIterator()
+            let approval = await iterator.next()
+            XCTAssertEqual(approval?.transaction.id, transaction.id)
+            delivered.fulfill()
+        }
+        defer { consumer.cancel() }
+        manager.transactionUpdated(transaction)
+        try await requireCheckpoint(delivered)
+    }
+
     func testRestoreReportsATransactionTheListenerAlreadyTook() async throws {
         // The listener keeps the id in the dedup gate for the whole session,
         // and its answer is dropped — the restore report is the only one that
         // can name the owner of the purchase.
         let transaction = makeTransaction(id: "t1")
-        manager.transactionUpdated(transaction)
-        await waitUntil { self.service.sentTransactions.count >= 1 }
+        try await completeListenerReport(transaction)
 
         facade.restoreResult = [transaction]
         entitlementsManager.entitlementsResult = ["premium": entitlement(id: "premium")]
@@ -2469,8 +2484,7 @@ final class PurchasesManagerTests: XCTestCase {
         // of the SAME transaction skip its own report — and with it, the only
         // response able to name the owner.
         let transaction = makeTransaction(id: "t1")
-        manager.transactionUpdated(transaction)
-        await waitUntil { self.service.sentTransactions.count >= 1 }
+        try await completeListenerReport(transaction)
 
         facade.restoreResult = [transaction]
         service.reportedOwnerUserId = "QON_owner"
