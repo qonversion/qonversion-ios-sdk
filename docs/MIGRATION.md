@@ -346,9 +346,17 @@ The API kept its shape: `NoCodes.initialize(with: NoCodesConfiguration(projectKe
 
 The bundled fallback file keeps the same name (`nocodes_fallbacks.json`) and shape.
 
-## Web2App
+## Web2App redemption
 
-The Web2App redemption flow is not part of this SDK yet. If you rely on it, stay on the Objective-C SDK for now.
+Version 7.0 removes the 6.x Web2App methods `handleRedemptionLink(url:completion:)`
+and `reissueRedemption(email:completion:)`. There is no 7.0 replacement for either
+method. If your app redeems a web purchase from a deep link or requests a new
+redemption email, keep it on SDK 6.x while it offers that flow. For a cross-platform
+app, keep the wrapper version that embeds native SDK 6.x. Check native deep-link
+handlers and wrapper calls before upgrading.
+
+App Store offer codes use a separate StoreKit flow. Apps that only present
+Apple's offer-code sheet can migrate using the offer-code API listed above.
 
 ## Offline purchase queue of the Objective-C SDK
 
