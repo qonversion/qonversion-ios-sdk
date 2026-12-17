@@ -30,12 +30,9 @@ enum MulticastBacklog: Sendable, Equatable {
 /// them, whatever the backlog policy is — the policy only decides the fate of
 /// a value produced with nobody listening, see ``MulticastBacklog``.
 ///
-/// The backlog is bounded two ways, so it never becomes an unbounded event
-/// log:
-///   * by count — at most `maxPending` values, oldest dropped first;
-///   * by age — a value older than `backlogLifetime` is never delivered. An
-///     infinite lifetime makes a value wait for its subscriber indefinitely,
-///     which is what a value that must not be lost needs.
+/// Unless configured otherwise, the backlog retains up to `maxPending` values
+/// for `defaultBacklogLifetime`. An event that cannot be replayed by its source
+/// can wait until the first subscriber without a count or age limit.
 // @unchecked: the continuations and the backlog are lock-guarded.
 final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
 
@@ -62,6 +59,7 @@ final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
 
     let backlog: MulticastBacklog
     let backlogLifetime: TimeInterval
+    private let backlogLimit: Int?
     private let now: @Sendable () -> Date
     private let lock = NSLock()
     private var continuations: [UUID: AsyncStream<Element>.Continuation] = [:]
@@ -70,10 +68,12 @@ final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
     init(
         backlog: MulticastBacklog = .dropped,
         backlogLifetime: TimeInterval = AsyncMulticast.defaultBacklogLifetime,
+        backlogLimit: Int? = AsyncMulticast.maxPending,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.backlog = backlog
         self.backlogLifetime = backlogLifetime
+        self.backlogLimit = backlogLimit
         self.now = now
     }
 
@@ -196,8 +196,8 @@ final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
 
     private func appendBacklogLocked(_ entry: BacklogEntry) {
         backlogEntries.append(entry)
-        if backlogEntries.count > Self.maxPending {
-            backlogEntries.removeFirst(backlogEntries.count - Self.maxPending)
+        if let backlogLimit, backlogEntries.count > backlogLimit {
+            backlogEntries.removeFirst(backlogEntries.count - backlogLimit)
         }
     }
 

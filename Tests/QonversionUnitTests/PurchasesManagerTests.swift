@@ -1658,6 +1658,26 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertTrue(secondReceived.isEmpty, "a purchase the host already received must not be repeated")
     }
 
+    func testFirstDeferredSubscriberReceivesEveryPurchaseFinishedDuringTheLaunchSweep() async {
+        manager = makeManager(launchMode: .subscriptionManagement)
+        let ids = (1...60).map { "approval-\($0)" }
+        facade.unfinishedTransactionsResult = ids.map { makeTransaction(id: $0) }
+
+        await manager.processUnfinishedTransactions()
+        XCTAssertEqual(facade.finishedTransactions.map(\.id), ids)
+
+        let first = StreamCollector(manager.deferredPurchases())
+        await waitUntil { await first.received.last?.transaction.id == ids.last }
+        let delivered = await first.received
+        XCTAssertEqual(delivered.map(\.transaction.id), ids)
+
+        let second = StreamCollector(manager.deferredPurchases())
+        manager.transactionUpdated(makeTransaction(id: "live"))
+        await waitUntil { await second.received.last?.transaction.id == "live" }
+        let later = await second.received
+        XCTAssertEqual(later.map(\.transaction.id), ["live"])
+    }
+
     func testABufferedPurchaseGoesToTheFirstSubscriptionOnly() async {
         // The approval is processed before the host wires anything up: it
         // waits, and the subscription that takes it consumes it.

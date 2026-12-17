@@ -236,7 +236,9 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     // An approval processed before the host subscribes waits with no deadline
     // and is handed to the first subscription only. Internal for the test that
     // asserts the deadline it must NOT have.
-    let deferredPurchasesMulticast = AsyncMulticast<Qonversion.DeferredPurchase>(backlog: .deliveredOnce, backlogLifetime: .infinity)
+    let deferredPurchasesMulticast = AsyncMulticast<Qonversion.DeferredPurchase>(
+        backlog: .deliveredOnce, backlogLifetime: .infinity, backlogLimit: nil
+    )
 
     // Buffered until the first subscriber — an intent arriving at app start
     // must not be lost, and acting on the same one twice would purchase twice.
