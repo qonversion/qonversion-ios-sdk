@@ -439,10 +439,14 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
     private func sendWithTransportRetries(_ request: URLRequest, attemptsMade: AttemptCounter) async throws -> (Data, URLResponse) {
         var attempt: Int = 1
         var attemptedRequest: URLRequest = request
-        let deadline = Date().addingTimeInterval(Self.transportBudget)
+        let start = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+        func remainingBudget() -> TimeInterval {
+            let elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) - start
+            return Self.transportBudget - TimeInterval(elapsed) / 1_000_000_000
+        }
 
         while true {
-            let remaining = deadline.timeIntervalSinceNow
+            let remaining = remainingBudget()
             guard remaining > 0 else { throw URLError(.timedOut) }
             attemptedRequest.timeoutInterval = min(remaining, Self.transportBudget)
             // Like the ObjC client, the backend is told which attempt this is.
@@ -452,10 +456,10 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
             do {
                 return try await networkProvider.send(request: attemptedRequest)
             } catch let transportError {
-                guard attempt <= Self.maxTransportRetries, Self.isTransportFailure(transportError), deadline.timeIntervalSinceNow > 0 else { throw transportError }
+                guard attempt <= Self.maxTransportRetries, Self.isTransportFailure(transportError), remainingBudget() > 0 else { throw transportError }
 
                 do {
-                    try await waitBeforeRetry(number: attempt)
+                    try await waitBeforeRetry(number: attempt, remaining: remainingBudget())
                 } catch {
                     // Cancelled while backing off: surface the transport
                     // failure rather than the CancellationError, or the host
@@ -467,11 +471,11 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
         }
     }
 
-    private func waitBeforeRetry(number: Int) async throws {
+    private func waitBeforeRetry(number: Int, remaining: TimeInterval) async throws {
         guard transportRetryDelayCeiling > 0 else { return }
 
         let calculated: Int = delayCalculator.countDelay(minDelay: 0, retriesCount: number)
-        let delay: TimeInterval = min(TimeInterval(calculated), transportRetryDelayCeiling)
+        let delay: TimeInterval = min(TimeInterval(calculated), transportRetryDelayCeiling, remaining)
         guard delay > 0 else { return }
 
         try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))

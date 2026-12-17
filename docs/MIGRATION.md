@@ -21,6 +21,8 @@ upgrade. See [Offline purchase queue](#offline-purchase-queue-of-the-objective-c
 - App Store promoted purchases surface via `promoPurchaseIntents` on iOS 16.4+ and macOS 14.4+ (a known gap on iOS 15.0–16.3). StoreKit declares `PurchaseIntent` unavailable on watchOS, tvOS and visionOS, so there the stream exists but finishes immediately — a `for await` over it is safe and returns at once
 - On visionOS, call `setPurchaseConfirmationScene(_:)` before purchasing — see [visionOS purchases](#visionos-purchases)
 
+On Mac Catalyst, SDK device metadata reports the host macOS version. On older systems this can differ from the iOS compatibility version reported by 6.x.
+
 ## API mapping
 
 Every completion-handler API became `async`. Errors are thrown instead of passed to callbacks.
