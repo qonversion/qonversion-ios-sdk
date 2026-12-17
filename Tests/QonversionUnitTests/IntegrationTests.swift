@@ -637,6 +637,89 @@ extension IntegrationTests {
         XCTAssertEqual(user.id, "QON_account_b")
     }
 
+    func testPreviousUserReplayResolvesOfflineAccessOnlyForTheReturningAccount() async throws {
+        world.stubHappyUser()
+        let original = world.uid
+        let accepted = Qonversion.Transaction(id: "paid-A", productId: "com.example.lifetime", purchaseDate: Date(), jws: "verified")
+        let rejected = Qonversion.Transaction(id: "refused-A", productId: "com.example.lifetime", purchaseDate: Date(), jws: "verified")
+        let route = "/v4/users/*/purchases"
+        world.network.stub("POST", route, status: 503)
+        let sent = await world.purchasesManager.handle(transactions: [accepted, rejected])
+        XCTAssertFalse(sent)
+        try await identifySecondAccount()
+
+        let relaunched = SdkWorld(userDefaults: world.userDefaults)
+        let network = relaunched.network
+        network.stub("POST", route) { _ in
+            network.stub("POST", route, status: 422, body: #"{"error":{"code":"purchase_fraud","type":"logical"}}"#)
+        }
+        try await replayPurchases(in: relaunched)
+
+        let misc = relaunched.assembly.servicesAssembly.miscAssembly
+        let journal = TransactionAccess(localStorage: misc.localStorage()).snapshot()
+        XCTAssertEqual(journal.owners["paid-A"], original)
+        XCTAssertEqual(journal.owners["refused-A"], original)
+        XCTAssertTrue(journal.queued.isEmpty)
+        XCTAssertTrue(journal.denials.contains("refused-A"))
+        XCTAssertFalse(journal.allows(accepted, userId: relaunched.uid))
+        XCTAssertFalse(journal.allows(rejected, userId: relaunched.uid))
+        XCTAssertFalse(misc.transactionReportsGate().wasReported("paid-A"))
+        XCTAssertTrue(relaunched.storeKit.finishedTransactions.isEmpty)
+        let manager = try XCTUnwrap(relaunched.purchasesManager as? PurchasesManager)
+        XCTAssertTrue(manager.deferredPurchasesMulticast.clearBacklog().isEmpty)
+
+        await relaunched.userManager.logout()
+        XCTAssertEqual(relaunched.uid, original)
+        world = SdkWorld(userDefaults: relaunched.userDefaults)
+        try await loadLifetimeCatalog()
+        let refused = await world.entitlementsManager.localFallbackEntitlements(for: [rejected])
+        XCTAssertNil(refused["premium"])
+        let granted = await world.entitlementsManager.localFallbackEntitlements(for: [accepted])
+        XCTAssertTrue(granted["premium"]?.active == true)
+    }
+
+    func testAccountChangeWhileReplayIsInFlightPersistsTheOriginalVerdictWithoutPublishing() async throws {
+        world.stubHappyUser()
+        let original = world.uid
+        let tx = Qonversion.Transaction(id: "pending-A", productId: "com.example.lifetime", purchaseDate: Date(), jws: "verified")
+        let route = "/v4/users/*/purchases"
+        world.network.stub("POST", route, status: 503)
+        let sent = await world.purchasesManager.handle(transactions: [tx])
+        XCTAssertFalse(sent)
+
+        let misc = world.assembly.servicesAssembly.miscAssembly
+        let queue = misc.requestsStorage()
+        let gate = misc.transactionReportsGate()
+        let barrier = AsyncStream<Void>.makeStream()
+        defer { barrier.continuation.finish() }
+        world.network.stub("POST", route, body: #"{"user_id":"\#(original)"}"#) { _ in
+            var events = barrier.stream.makeAsyncIterator()
+            _ = await events.next()
+        }
+        world.assembly.replayStoredRequests()
+        for _ in 0..<200 where world.network.recordedRequests("POST", route).count < 2 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(world.network.recordedRequests("POST", route).count, 2)
+        world.storeKit.fetchUnfinishedResult = [tx]
+        await world.purchasesManager.processUnfinishedTransactions()
+        try await identifySecondAccount()
+        barrier.continuation.finish()
+        for _ in 0..<200 where !queue.fetchRequests().isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        XCTAssertTrue(queue.fetchRequests().isEmpty)
+        let journal = TransactionAccess(localStorage: misc.localStorage()).snapshot()
+        XCTAssertFalse(journal.queued.contains("pending-A"))
+        XCTAssertTrue(journal.allows(tx, userId: original))
+        XCTAssertFalse(journal.allows(tx, userId: world.uid))
+        XCTAssertFalse(gate.wasReported("pending-A"))
+        XCTAssertTrue(world.storeKit.finishedTransactions.isEmpty)
+        let manager = try XCTUnwrap(world.purchasesManager as? PurchasesManager)
+        XCTAssertTrue(manager.deferredPurchasesMulticast.clearBacklog().isEmpty)
+    }
+
     func testRefusedRestoreCannotReinstateALocalGrant() async throws {
         world.stubHappyUser()
         try await loadLifetimeCatalog()

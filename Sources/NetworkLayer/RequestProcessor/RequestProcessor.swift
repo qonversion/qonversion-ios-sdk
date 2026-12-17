@@ -177,11 +177,15 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                         let ownerId = stored.isPurchaseReport && accepted
                             ? try self.decoder.decode(PurchaseReportResponse.self, from: data).userId
                             : nil
+                        let result: TransactionReportsGate.ReplayResult = rejected ? .rejected : .accepted(ownerId: ownerId)
+                        // A previous UID has no claim, or lost its claim while
+                        // awaiting HTTP. Its durable outcome is independent of
+                        // the current user's StoreKit callbacks.
+                        if let id = stored.transactionId, let userId = stored.purchaseUserId {
+                            try self.transactionAccess?.recordReplay(id, reportedBy: userId, result: result)
+                        }
                         if let claim {
-                            await self.reportsGate.completeReplay(
-                                claim, userId: stored.purchaseUserId,
-                                result: rejected ? .rejected : .accepted(ownerId: ownerId)
-                            )
+                            await self.reportsGate.completeReplay(claim, userId: stored.purchaseUserId, result: result)
                         }
                         self.requestsStorage.remove(stored)
                     }

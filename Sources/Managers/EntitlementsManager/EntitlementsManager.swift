@@ -551,6 +551,27 @@ struct TransactionAccess {
         }
     }
 
+    /// The reporting UID lives in the queued endpoint. A valid decision
+    /// outlives that UID's gate session, but cannot undo a later ownership
+    /// transfer. Persist before the caller drops the only queued copy.
+    func recordReplay(_ transactionId: String, reportedBy userId: String, result: TransactionReportsGate.ReplayResult) throws {
+        try Self.lock.withLock {
+            var state = read()
+            if let owner = state.owners[transactionId], owner != userId { return }
+            state.remember(transactionId)
+            state.queued.remove(transactionId)
+            switch result {
+            case .accepted(let ownerId):
+                state.owners[transactionId] = ownerId.flatMap { $0.isEmpty ? nil : $0 } ?? userId
+                state.denials.remove(transactionId)
+            case .rejected:
+                state.owners[transactionId] = userId
+                state.denials.insert(transactionId)
+            }
+            try localStorage.set(state, forKey: Self.storageKey)
+        }
+    }
+
     func confirm(_ transactionId: String, ownerId: String) {
         update { state in
             state.remember(transactionId)

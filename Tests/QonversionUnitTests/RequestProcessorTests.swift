@@ -43,7 +43,7 @@ final class RequestProcessorTests: XCTestCase {
         super.tearDown()
     }
 
-    private func makeProcessor(retriableRequestKinds: [Request.Kind] = [], reportsGate: TransactionReportsGate = TransactionReportsGate(), criticalErrorLatch: CriticalErrorLatch = CriticalErrorLatch(), networkProvider: NetworkProviderInterface? = nil, rateLimiter: RateLimiterInterface? = nil, transportRetryDelayCeiling: TimeInterval = 0) -> RequestProcessor {
+    private func makeProcessor(retriableRequestKinds: [Request.Kind] = [], reportsGate: TransactionReportsGate = TransactionReportsGate(), criticalErrorLatch: CriticalErrorLatch = CriticalErrorLatch(), networkProvider: NetworkProviderInterface? = nil, rateLimiter: RateLimiterInterface? = nil, transportRetryDelayCeiling: TimeInterval = 0, transactionAccess: TransactionAccess? = nil) -> RequestProcessor {
         let provider: NetworkProviderInterface = networkProvider ?? self.networkProvider
         let limiter: RateLimiterInterface = rateLimiter ?? self.rateLimiter
 
@@ -61,7 +61,8 @@ final class RequestProcessorTests: XCTestCase {
             // waiting it out here would only make the suite slow.
             transportRetryDelayCeiling: transportRetryDelayCeiling,
             reportsGate: reportsGate,
-            criticalErrorLatch: criticalErrorLatch
+            criticalErrorLatch: criticalErrorLatch,
+            transactionAccess: transactionAccess
         )
     }
 
@@ -283,6 +284,49 @@ final class RequestProcessorTests: XCTestCase {
         XCTAssertEqual(networkProvider.sentRequests.count, 1)
         XCTAssertFalse(reportsGate.wasReported("tx1"))
         XCTAssertNotNil(reportsGate.tryTake("tx1"))
+    }
+
+    func testReplayKeepsTheOriginalRequestUntilTheDecisionIsPersisted() async throws {
+        let local = MockLocalStorage()
+        let access = TransactionAccess(localStorage: local)
+        access.bindIfUnknown("tx", to: "u")
+        local.setError = MockError.stubbed
+        let gate = TransactionReportsGate()
+        let processor = makeProcessor(reportsGate: gate, transactionAccess: access)
+        requestsStorage.append(StoredRequest(
+            url: baseURL + "v4/users/u/purchases", method: "POST", body: Data("proof".utf8),
+            dedupKey: "createPurchase-u-tx", transactionId: "tx"
+        ))
+        networkProvider.responseData = Data("{}".utf8)
+
+        processor.processStoredRequests()
+        await waitUntil {
+            guard self.requestsStorage.storedRequests.first?.attempt == 2, let claim = gate.tryTake("tx") else { return false }
+            gate.release(claim)
+            return true
+        }
+        XCTAssertEqual(requestsStorage.storedRequests.first?.body, Data("proof".utf8))
+        XCTAssertTrue(access.snapshot().queued.contains("tx"))
+        XCTAssertFalse(gate.wasReported("tx"))
+
+        local.setError = nil
+        processor.processStoredRequests()
+        await waitUntil { self.requestsStorage.storedRequests.isEmpty }
+        XCTAssertTrue(requestsStorage.storedRequests.isEmpty)
+        XCTAssertFalse(access.snapshot().queued.contains("tx"))
+        XCTAssertTrue(gate.wasReported("tx"))
+    }
+
+    func testPreviousReplayCannotOverwriteANewerRestoredOwner() throws {
+        let access = TransactionAccess(localStorage: MockLocalStorage())
+        access.bindIfUnknown("tx", to: "a")
+        access.confirm("tx", ownerId: "new-owner")
+
+        try access.recordReplay("tx", reportedBy: "a", result: .accepted(ownerId: nil))
+        try access.recordReplay("tx", reportedBy: "a", result: .rejected)
+        let state = access.snapshot()
+        XCTAssertEqual(state.owners["tx"], "new-owner")
+        XCTAssertFalse(state.denials.contains("tx"))
     }
 
     func testReplayOfAnInvalidPurchaseRequestStaysRetriable() async {
