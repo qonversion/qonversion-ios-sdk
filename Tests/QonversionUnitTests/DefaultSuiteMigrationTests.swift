@@ -89,6 +89,86 @@ final class DefaultSuiteMigrationTests: XCTestCase {
         XCTAssertNil(source.object(forKey: key))
     }
 
+    func testDuplicateReportCarriesUserCreationIntoAnOtherwiseUnchangedDestination() {
+        let (key, keys) = prepareQueues()
+        let old = RequestsStorage(userDefaults: source, storeKey: key)
+        let current = RequestsStorage(userDefaults: destination, storeKey: key)
+        old.append(report("tx"))
+        let expected = report("tx", attempt: 4)
+        current.append(StoredRequest(url: expected.url, method: expected.method, body: expected.body,
+                                     dedupKey: expected.dedupKey, trigger: expected.trigger, attempt: 4, transactionId: "tx"))
+        DefaultSuiteMigration(source: source, destination: destination).move(keys: keys)
+        XCTAssertEqual(current.fetchRequests(), [expected])
+        XCTAssertNil(source.object(forKey: key))
+    }
+
+    private func auxiliary(_ key: String?, _ payload: String, attempt: Int = 1) -> StoredRequest {
+        let endpoint = key?.hasPrefix("appleSearchAds-") == true ? "attribution" : "device"
+        return StoredRequest(url: "https://api/v4/users/buyer/\(endpoint)", method: "POST",
+                             body: Data(payload.utf8), dedupKey: key, trigger: "Initialization", attempt: attempt)
+    }
+
+    func testAuxiliaryMergeRetainsSourceOnlyRequestsAndDestinationUpdatesAfterInterruption() throws {
+        let (key, keys) = prepareQueues()
+        let old = RequestsStorage(userDefaults: source, storeKey: key)
+        let current = RequestsStorage(userDefaults: destination, storeKey: key)
+        let device = auxiliary("createDevice-buyer", "device")
+        let attribution = auxiliary("appleSearchAds-buyer", "attribution", attempt: 2)
+        let updated = auxiliary("updateDevice-buyer", "updated", attempt: 4)
+        old.append(device)
+        old.append(auxiliary("updateDevice-buyer", "old"))
+        old.append(attribution)
+        old.append(report("payment"))
+        current.append(updated)
+        let original = try XCTUnwrap(source.data(forKey: key))
+        let migration = DefaultSuiteMigration(source: source, destination: destination)
+        for _ in 0..<2 {
+            _ = prepareQueues()
+            source.set(original, forKey: key)
+            migration.move(keys: keys)
+            XCTAssertEqual(current.fetchRequests(), [updated, device, attribution, report("payment")])
+            XCTAssertNil(source.object(forKey: key))
+        }
+    }
+
+    func testUnkeyedAuxiliaryRequestsKeepTheirMultiplicityWhenResumingACopy() throws {
+        let (key, keys) = prepareQueues()
+        let row = auxiliary(nil, "one")
+        let other = auxiliary(nil, "two")
+        let current = RequestsStorage(userDefaults: destination, storeKey: key)
+        current.append(row)
+        let migration = DefaultSuiteMigration(source: source, destination: destination)
+        for _ in 0..<2 {
+            _ = prepareQueues()
+            source.set(try JSONEncoder().encode([row, row, other]), forKey: key)
+            migration.move(keys: keys)
+            XCTAssertEqual(current.fetchRequests(), [row, row, other])
+            XCTAssertNil(source.object(forKey: key))
+        }
+    }
+
+    func testAuxiliaryOverflowKeepsBothQueuesUntilSpaceIsAvailableAndNeverCountsPayments() throws {
+        let (key, keys) = prepareQueues()
+        let old = RequestsStorage(userDefaults: source, storeKey: key)
+        let current = RequestsStorage(userDefaults: destination, storeKey: key)
+        let full = (0..<RequestsStorage.maxStoredRequests).map { auxiliary("createDevice-\($0)", "device") }
+        let attribution = auxiliary("appleSearchAds-buyer", "attribution")
+        old.append(attribution)
+        old.append(report("payment"))
+        destination.set(try JSONEncoder().encode(full), forKey: key)
+        let original = try XCTUnwrap(source.data(forKey: key))
+        let migration = DefaultSuiteMigration(source: source, destination: destination)
+        migration.move(keys: keys)
+        XCTAssertEqual(source.data(forKey: key), original)
+        XCTAssertEqual(source.string(forKey: "qonversion.keys.userId"), "buyer")
+        XCTAssertEqual(current.fetchRequests(), full)
+
+        current.remove(full[0])
+        migration.move(keys: keys)
+        XCTAssertEqual(current.fetchRequests(), Array(full.dropFirst()) + [attribution, report("payment")])
+        XCTAssertNil(source.object(forKey: key))
+    }
+
     func testUndecodableOverlapRetainsBothOriginalQueuesAndSourceIdentity() throws {
         let (key, keys) = prepareQueues()
         let valid = try JSONEncoder().encode([report("valid")])

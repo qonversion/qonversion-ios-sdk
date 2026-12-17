@@ -149,6 +149,23 @@ final class RequestsStorageTests: XCTestCase {
         XCTAssertEqual(storage.fetchRequests(), [purchase])
     }
 
+    func testRequeuedPaymentKeepsOriginalProofAndAddsUserCreationPrerequisite() {
+        let defaults = TestDefaults.makeIsolated()
+        let storage = makeStorage(defaults)
+        let url = "https://api/v4/users/buyer/purchases"
+        let key = "createPurchase-buyer-tx"
+        func original(_ requiresUser: Bool) -> StoredRequest {
+            StoredRequest(url: url, method: "POST", body: Data("signed".utf8), dedupKey: key,
+                          trigger: "Purchase", attempt: 4, transactionId: "tx", requiresUserCreation: requiresUser)
+        }
+        let cold = StoredRequest(url: url, method: "POST", body: Data("other".utf8), dedupKey: key,
+                                 trigger: "Restore", transactionId: "tx", requiresUserCreation: true)
+        storage.append(original(false))
+        storage.append(cold)
+        storage.append(original(false))
+        XCTAssertEqual(makeStorage(defaults).fetchRequests(), [original(true)])
+    }
+
     func testAppendSkipsDuplicateDedupKey() {
         // The same purchase failing twice must not queue twice.
         let storage = makeStorage(TestDefaults.makeIsolated())

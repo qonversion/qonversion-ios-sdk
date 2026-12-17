@@ -50,8 +50,13 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
         if let dedupKey = request.dedupKey, let index = requests.firstIndex(where: {
             $0.dedupKey == dedupKey && (!request.isPurchaseReport || $0.purchaseUserId == request.purchaseUserId)
         }) {
-            // Keep the original signed payload, attribution and prerequisites.
-            if request.isPurchaseReport { return }
+            if request.isPurchaseReport {
+                if let updated = requests[index].addingPrerequisites(from: request) {
+                    requests[index] = updated
+                    persist(requests)
+                }
+                return
+            }
 
             // Device and attribution keys identify the RESOURCE, not the
             // payload, so a second append under the same key is usually a
@@ -145,5 +150,15 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
         }
 
         return requests
+    }
+}
+
+extension StoredRequest {
+    /// A duplicate may establish a missing user dependency, but cannot
+    /// replace the original proof, attribution or delivery attempt.
+    func addingPrerequisites(from duplicate: StoredRequest) -> StoredRequest? {
+        guard duplicate.requiresUserCreation, !requiresUserCreation else { return nil }
+        return StoredRequest(url: url, method: method, body: body, dedupKey: dedupKey, trigger: trigger,
+                             attempt: attempt, transactionId: transactionId, requiresUserCreation: true)
     }
 }

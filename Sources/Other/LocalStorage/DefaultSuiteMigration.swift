@@ -53,8 +53,8 @@ final class DefaultSuiteMigration {
         }
     }
 
-    /// The destination wins for auxiliary traffic and for a report that
-    /// already has a newer attempt here. Paid reports are never capacity-limited.
+    /// Keep destination updates for the same resource. Distinct auxiliary
+    /// requests share the usual limit, independently of purchase reports.
     private func copyQueue(_ sourceData: Data, forKey key: String) -> Bool {
         var result = sourceData
         if let existing = destination.object(forKey: key) {
@@ -63,17 +63,45 @@ final class DefaultSuiteMigration {
                   var current = try? decoder.decode([StoredRequest].self, from: data),
                   let previous = try? decoder.decode([StoredRequest].self, from: sourceData) else { return false }
 
-            var seen = Set<ReportIdentity>()
-            for request in current where request.isPurchaseReport {
+            var reportIndices: [ReportIdentity: Int] = [:]
+            for (index, request) in current.enumerated() where request.isPurchaseReport {
                 guard let id = ReportIdentity(request) else { return false }
-                seen.insert(id)
+                reportIndices[id] = index
             }
-            let initialCount = current.count
-            for request in previous where request.isPurchaseReport {
-                guard let id = ReportIdentity(request) else { return false }
-                if seen.insert(id).inserted { current.append(request) }
+            let auxiliary = current.filter { !$0.isPurchaseReport }
+            var available = RequestsStorage.maxStoredRequests - auxiliary.count
+            var resources = Set(auxiliary.compactMap(\.dedupKey))
+            var unkeyed = auxiliary.filter { $0.dedupKey == nil }
+            var changed = false
+            for request in previous {
+                if request.isPurchaseReport {
+                    guard let id = ReportIdentity(request) else { return false }
+                    if let index = reportIndices[id] {
+                        if let updated = current[index].addingPrerequisites(from: request) {
+                            current[index] = updated
+                            changed = true
+                        }
+                        continue
+                    }
+                    reportIndices[id] = current.count
+                } else {
+                    if let key = request.dedupKey {
+                        guard resources.insert(key).inserted else { continue }
+                    } else if let index = unkeyed.firstIndex(of: request) {
+                        // An interrupted copy can leave the same queue in both
+                        // suites. Match each identical unkeyed row at most once.
+                        unkeyed.remove(at: index)
+                        continue
+                    }
+                    // Neither suite establishes global recency. Retry after
+                    // replay frees space rather than evicting either side.
+                    guard available > 0 else { return false }
+                    available -= 1
+                }
+                current.append(request)
+                changed = true
             }
-            if current.count == initialCount { return true }
+            guard changed else { return true }
             guard let data = try? JSONEncoder().encode(current) else { return false }
             result = data
         }
