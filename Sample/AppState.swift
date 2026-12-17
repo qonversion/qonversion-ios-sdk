@@ -51,16 +51,9 @@ final class AppState: ObservableObject {
     }
 
     private func observeEntitlementsUpdates() async {
-        while !Task.isCancelled {
-            let generation = identityGeneration
-            for await updated in Qonversion.shared.entitlementsUpdates {
-                // A subscription can still buffer the previous user's snapshots.
-                // Resubscribe to replay only the current user's updates.
-                guard generation == identityGeneration else { break }
-                entitlements = updated
-                addSDKEvent("Entitlements updated (\(updated.count))")
-            }
-            if generation == identityGeneration { return }
+        for await updated in Qonversion.shared.entitlementsUpdates {
+            entitlements = updated
+            addSDKEvent("Entitlements updated (\(updated.count))")
         }
     }
 
