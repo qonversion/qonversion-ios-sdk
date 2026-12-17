@@ -14,6 +14,7 @@ struct PurchaseReportResponse: Decodable {
 
     private enum CodingKeys: String, CodingKey {
         case userId = "user_id"
+        case error
     }
 
     init(userId: String?) {
@@ -22,6 +23,9 @@ struct PurchaseReportResponse: Decodable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        if container.contains(.error), try !container.decodeNil(forKey: .error) {
+            throw DecodingError.dataCorruptedError(forKey: .error, in: container, debugDescription: "A purchase error is not an acknowledgement.")
+        }
         userId = try container.decodeIfPresent(String.self, forKey: .userId)
     }
 }

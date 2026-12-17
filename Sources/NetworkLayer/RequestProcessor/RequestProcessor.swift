@@ -50,18 +50,9 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
         self.transactionAccess = transactionAccess
     }
 
-    /// Resends requests that failed on transport in previous sessions. A
-    /// delivered request (an HTTP answer of any status — resending would
-    /// duplicate) is removed from the queue one by one; a transport failure
-    /// keeps it for the next session. A latched critical error (revoked
-    /// project key) stops the replay without removing anything, so the entries
-    /// wait for a launch where the key works again.
-    ///
-    /// A purchase report also passes through the shared reports gate, which the
-    /// replay always hands back: released when the report did not land, marked
-    /// reported when it did. The replay is an HTTP resend with no StoreKit
-    /// context — it cannot finish the transaction or surface a deferred
-    /// purchase, so the launch sweep must still be able to claim it.
+    /// Replays pending writes with fresh headers. A purchase leaves the
+    /// queue only after a decoded acknowledgement or a terminal verdict.
+    /// The shared gate hands the outcome to any waiting StoreKit sweep.
     func processStoredRequests() {
         guard criticalError == nil else { return }
 
@@ -180,8 +171,13 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                             self.reportsGate.release(claim)
                         }
                     } else {
+                        // An optional owner is valid only inside a decoded
+                        // response. A decoding failure follows the retry path,
+                        // even for another UID's report with no active claim.
+                        let ownerId = stored.isPurchaseReport && accepted
+                            ? try self.decoder.decode(PurchaseReportResponse.self, from: data).userId
+                            : nil
                         if let claim {
-                            let ownerId = try? self.decoder.decode(PurchaseReportResponse.self, from: data).userId
                             await self.reportsGate.completeReplay(
                                 claim, userId: stored.purchaseUserId,
                                 result: rejected ? .rejected : .accepted(ownerId: ownerId)
@@ -340,6 +336,30 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
             throw error!
         }
         
+        // A proxy can answer 200 with HTML, an error envelope, or a
+        // truncated response. Keep the signed report until the backend
+        // acknowledges it, even if a caller discards the response model.
+        let result: T
+        do {
+            if request.kind == .createPurchase {
+                guard (200..<300).contains(responseCode) else { throw QonversionError(type: .invalidResponse) }
+                if T.self != PurchaseReportResponse.self {
+                    _ = try decoder.decode(PurchaseReportResponse.self, from: responseBody)
+                }
+            }
+
+            // No-response endpoints tolerate an empty success body.
+            if T.self is EmptyApiResponse.Type && (responseCode == ResponseCode.noContent.rawValue || ((200...299).contains(responseCode) && responseBody.isEmpty)) {
+                return EmptyApiResponse() as! T
+            }
+            result = try decoder.decode(responseType, from: responseBody)
+        } catch {
+            if request.replayTransactionId != nil && retriableRequestKinds.contains(request.kind) {
+                queueForReplay(request, as: urlRequest, trigger: trigger, attempt: attemptsMade.total, ifGenerationIs: generation)
+            }
+            throw QonversionError(type: .invalidResponse, error: error)
+        }
+
         // Evict only the original UID's exact transaction. A successful
         // delivery for another account is not proof this one was processed.
         if case let .createPurchase(userId, _, _, _) = request, let transactionId = request.replayTransactionId {
@@ -354,18 +374,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
             }
         }
 
-        // No-response requests tolerate any 2xx with an empty body.
-        if T.self is EmptyApiResponse.Type && (responseCode == ResponseCode.noContent.rawValue || ((200...299).contains(responseCode) && responseBody.isEmpty)) {
-            return EmptyApiResponse() as! T
-        }
-
-        do {
-            let result: T = try decoder.decode(responseType, from: responseBody)
-
-            return result
-        } catch {
-            throw QonversionError(type: .invalidResponse, error: error)
-        }
+        return result
     }
 
     // MARK: - Transport retries

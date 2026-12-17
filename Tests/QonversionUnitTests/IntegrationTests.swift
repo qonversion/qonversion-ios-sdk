@@ -433,6 +433,37 @@ final class IntegrationTests: XCTestCase {
 
     // MARK: - 7b. launch replay vs the unfinished-transaction sweep
 
+    func testInvalidPurchaseAcknowledgementCannotConfirmTheOwnerOrFinishTheTransaction() async throws {
+        let sdk = SdkWorld(userDefaults: TestDefaults.makeIsolated(), launchMode: .subscriptionManagement)
+        sdk.stubHappyUser()
+        let misc = sdk.assembly.servicesAssembly.miscAssembly
+        let queue = misc.requestsStorage()
+        let access = TransactionAccess(localStorage: misc.localStorage())
+        let transaction = Qonversion.Transaction(id: "unconfirmed", productId: "paid", jws: "verified")
+        sdk.network.stub("POST", "/v4/users/*/purchases", body: "<html>Proxy</html>")
+        let reported = await sdk.purchasesManager.handle(transactions: [transaction])
+        XCTAssertFalse(reported)
+        let queued = try XCTUnwrap(queue.fetchRequests().first)
+
+        sdk.assembly.replayStoredRequests()
+        for _ in 0..<200 where queue.fetchRequests().first?.attempt == queued.attempt {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(queue.fetchRequests().first?.attempt, queued.attempt + 1)
+        XCTAssertTrue(access.snapshot().queued.contains("unconfirmed"))
+        XCTAssertFalse(misc.transactionReportsGate().wasReported("unconfirmed"))
+        XCTAssertTrue(sdk.storeKit.finishedTransactions.isEmpty)
+
+        sdk.network.stub("POST", "/v4/users/*/purchases", body: #"{"user_id":"QON_owner"}"#)
+        sdk.assembly.replayStoredRequests()
+        for _ in 0..<200 where !queue.fetchRequests().isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(queue.fetchRequests().isEmpty)
+        XCTAssertEqual(access.owner(of: "unconfirmed"), "QON_owner")
+        XCTAssertFalse(access.snapshot().queued.contains("unconfirmed"))
+    }
+
     func testRejectedReplayIsFinishedWithoutSurfacingASuccessfulDeferredPurchase() async throws {
         let sdk = SdkWorld(userDefaults: TestDefaults.makeIsolated(), launchMode: .subscriptionManagement)
         sdk.stubHappyUser()

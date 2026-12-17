@@ -303,6 +303,56 @@ final class RequestProcessorTests: XCTestCase {
         XCTAssertNotNil(reportsGate.tryTake("tx1"))
     }
 
+    func testUnparseablePurchaseReplayRetainsProofAndReleasesClaimUntilOwnerOptionalAck() async throws {
+        let gate = TransactionReportsGate()
+        let processor = makeProcessor(reportsGate: gate)
+        let proof = Data("proof".utf8)
+        requestsStorage.append(StoredRequest(
+            url: baseURL + "v4/users/u/purchases", method: "POST", body: proof,
+            dedupKey: "createPurchase-u-tx1", transactionId: "tx1"
+        ))
+        networkProvider.response = makeHTTPResponse(statusCode: 200)
+        for (index, invalid) in ["<html>Proxy</html>", "{", "", #"{"user_id":42}"#, #"{"error":{"code":"unknown"}}"#].enumerated() {
+            networkProvider.responseData = Data(invalid.utf8)
+            processor.processStoredRequests()
+            await waitUntil { self.requestsStorage.storedRequests.first?.attempt == index + 2 || self.requestsStorage.storedRequests.isEmpty }
+
+            let stored = try XCTUnwrap(requestsStorage.storedRequests.first)
+            XCTAssertEqual(stored.attempt, index + 2)
+            XCTAssertEqual(stored.body, proof)
+            XCTAssertFalse(gate.wasReported("tx1"))
+        }
+
+        networkProvider.responseData = Data(#"{"user_id":null}"#.utf8)
+        processor.processStoredRequests()
+        await waitUntil { self.requestsStorage.storedRequests.isEmpty }
+        XCTAssertTrue(requestsStorage.storedRequests.isEmpty)
+        XCTAssertTrue(gate.wasReported("tx1"))
+    }
+
+    func testLivePurchaseDecodeFailureQueuesAndDoesNotEvictEarlierProof() async throws {
+        let processor = makeProcessor(retriableRequestKinds: [.createPurchase])
+        let request = Request.createPurchase(userId: "u", body: ["store_data": ["transaction_id": "tx1", "receipt": "proof"] as RequestBodyDict])
+        networkProvider.response = makeHTTPResponse(statusCode: 200)
+        for response in ["<html>Proxy</html>", "{", "", #"{"user_id":42}"#, #"{"error":{"code":"unknown"}}"#] {
+            networkProvider.responseData = Data(response.utf8)
+            do {
+                _ = try await processor.process(request: request, responseType: PurchaseReportResponse.self)
+                XCTFail("An invalid acknowledgement must not confirm delivery")
+            } catch {
+                XCTAssertEqual((error as? QonversionError)?.type, .invalidResponse)
+            }
+            XCTAssertEqual(requestsStorage.storedRequests.compactMap(\.transactionId), ["tx1"])
+            let body = try JSONSerialization.jsonObject(with: XCTUnwrap(requestsStorage.storedRequests.first?.body)) as? [String: Any]
+            XCTAssertEqual((body?["store_data"] as? [String: Any])?["receipt"] as? String, "proof")
+        }
+
+        networkProvider.responseData = Data("{}".utf8)
+        let delivered = try await processor.process(request: request, responseType: PurchaseReportResponse.self)
+        XCTAssertNil(delivered.userId)
+        XCTAssertTrue(requestsStorage.storedRequests.isEmpty)
+    }
+
     func testADeliveredReplayHandsTheTransactionBackToTheSweepAsAlreadyReported() async {
         // The replay only POSTs — it never finishes the StoreKit transaction
         // and never surfaces a deferred purchase. Holding the id would strand
@@ -316,6 +366,7 @@ final class RequestProcessorTests: XCTestCase {
             transactionId: "tx1"
         ))
         networkProvider.response = makeHTTPResponse(statusCode: 200)
+        networkProvider.responseData = Data("{}".utf8)
         let processor = makeProcessor(reportsGate: reportsGate)
 
         processor.processStoredRequests()
@@ -487,7 +538,11 @@ final class RequestProcessorTests: XCTestCase {
 
         networkProvider.responseData = Data()
         _ = try? await processor.process(request: Request.createPurchase(userId: "OLD_UID", body: body), responseType: EmptyApiResponse.self)
-        XCTAssertTrue(requestsStorage.storedRequests.isEmpty, "an exact match is delivered even with an empty response")
+        XCTAssertEqual(requestsStorage.storedRequests.count, 1, "an empty body cannot confirm a purchase")
+
+        networkProvider.responseData = Data("{}".utf8)
+        _ = try? await processor.process(request: Request.createPurchase(userId: "OLD_UID", body: body), responseType: PurchaseReportResponse.self)
+        XCTAssertTrue(requestsStorage.storedRequests.isEmpty, "an exact match with an acknowledged response clears the queue")
     }
 
     func testDeliveredReportDoesNotEvictAnUnrelatedPurchaseOfAHostileUid() async {
