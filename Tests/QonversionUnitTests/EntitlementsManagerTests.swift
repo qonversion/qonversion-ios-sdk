@@ -642,15 +642,29 @@ final class EntitlementsManagerTests: XCTestCase {
 
     // MARK: - in-flight coalescing
 
+    // Every caller checks freshness before joining a resolution. Hold the
+    // response until they have all missed the cache, or a late caller could
+    // simply read the cached answer and make the call count pass.
+    private func expectFreshnessChecks(_ count: Int) -> XCTestExpectation {
+        let checks = XCTestExpectation(description: "Callers checked entitlement freshness")
+        checks.expectedFulfillmentCount = count
+        storage.onDoubleRead = { key in
+            if key == "qonversion.keys.entitlementsBackendTimestamp" { checks.fulfill() }
+        }
+        return checks
+    }
+
     func testConcurrentCallsShareOneRequest() async throws {
+        let checks = expectFreshnessChecks(3)
         service.entitlementsResult = [serverEntitlement(id: "premium")]
-        let gate = EntitlementsAsyncGate()
+        let gate = TestGate()
         service.onEntitlements = { await gate.wait() }
 
         async let first: [String: Qonversion.Entitlement] = manager.entitlements()
         async let second: [String: Qonversion.Entitlement] = manager.entitlements()
         async let third: [String: Qonversion.Entitlement] = manager.entitlements()
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        try await requireCheckpoint(gate.entered)
+        try await requireCheckpoint(checks)
         await gate.open()
         let results: [[String: Qonversion.Entitlement]] = try await [first, second, third]
 
@@ -665,49 +679,56 @@ final class EntitlementsManagerTests: XCTestCase {
         // afterwards would start a THIRD concurrent resolution instead of
         // joining B, which is the single-flight silently degrading on every
         // identify/logout.
-        service.entitlementsResult = [serverEntitlement(id: "premium")]
-        let gateA = EntitlementsAsyncGate()
-        let gateB = EntitlementsAsyncGate()
+        let gateA = TestGate("old user")
+        let gateB = TestGate("new user")
+        // A must fail to reach cleanup without re-resolving for the new user.
+        service.error = QonversionError(type: .internal)
         service.onEntitlements = { await gateA.wait() }
 
-        async let runA: [String: Qonversion.Entitlement] = manager.entitlements()
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        async let runA = manager.entitlements()
+        try await requireCheckpoint(gateA.entered)
 
         manager.userDidChange()
+        service.error = nil
+        service.entitlementsResult = [serverEntitlement(id: "premium")]
         service.onEntitlements = { await gateB.wait() }
-        async let runB: [String: Qonversion.Entitlement] = manager.entitlements()
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        async let runB = manager.entitlements()
+        try await requireCheckpoint(gateB.entered)
         XCTAssertEqual(service.entitlementsCalls.count, 2, "the user switch must start a run of its own")
 
-        // A fails on its way out: a successful A would be rejected by the
-        // generation guard and re-resolve, adding a request this test does not
-        // measure. What matters is only that A reaches its cleanup.
-        let outdatedRunFailure = QonversionError(type: .internal)
-        service.error = outdatedRunFailure
         await gateA.open()
-        _ = try? await runA
-        service.error = nil
+        do {
+            _ = try await runA
+            XCTFail("The old user's request should fail")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .internal)
+        }
 
-        // The joining caller: B is still in flight, so this must cost nothing.
-        async let runC: [String: Qonversion.Entitlement] = manager.entitlements()
-        try? await Task.sleep(nanoseconds: 200_000_000)
-
-        XCTAssertEqual(service.entitlementsCalls.count, 2, "the caller after the switch must join the run in flight, not start a third one")
+        // Keep B suspended while the joining caller has a chance to start
+        // another request if A incorrectly cleared the single-flight slot.
+        let joiningCaller = expectFreshnessChecks(1)
+        let thirdRequest = XCTestExpectation(description: "Unexpected third resolution")
+        thirdRequest.isInverted = true
+        service.onEntitlements = { thirdRequest.fulfill() }
+        async let runC = manager.entitlements()
+        try await requireCheckpoint(joiningCaller)
+        await fulfillment(of: [thirdRequest], timeout: 0.2)
 
         await gateB.open()
-        _ = try? await runB
-        _ = try? await runC
+        let results = try await [runB, runC]
+        XCTAssertEqual(results.map { $0.keys.sorted() }, [["premium"], ["premium"]])
+        XCTAssertEqual(service.entitlementsCalls.count, 2, "the caller after the switch must join the run in flight, not start a third one")
     }
 
     // MARK: - user switch during the fetch
 
     func testEntitlementsOfThePreviousUserAreNotPersistedAfterASwitch() async throws {
         service.entitlementsResult = [serverEntitlement(id: "premium")]
-        let gate = EntitlementsAsyncGate()
+        let gate = TestGate()
         service.onEntitlements = { await gate.wait() }
 
         async let staleFetch: [String: Qonversion.Entitlement] = manager.entitlements()
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        try await requireCheckpoint(gate.entered)
         manager.userDidChange()
         // The re-resolve the rejected persist triggers answers for the NEW
         // user; the old user's entitlements must reach nobody.
@@ -726,11 +747,11 @@ final class EntitlementsManagerTests: XCTestCase {
     func testLocalFallbackOfThePreviousUserIsNotPersistedAfterASwitch() async throws {
         service.error = QonversionError(type: .internal)
         setupLocalCalculationContext()
-        let gate = EntitlementsAsyncGate()
+        let gate = TestGate()
         service.onEntitlements = { await gate.wait() }
 
         async let staleFetch: [String: Qonversion.Entitlement] = manager.entitlements()
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        try await requireCheckpoint(gate.entered)
         manager.userDidChange()
         await gate.open()
         _ = try? await staleFetch
@@ -805,29 +826,4 @@ final class EntitlementsManagerTests: XCTestCase {
 
         await assertNothingServed(.internal)
     }
-}
-
-/// A reusable async gate: wait() suspends until open() is called.
-private actor EntitlementsGateStorage {
-    var isOpen = false
-    var waiters: [CheckedContinuation<Void, Never>] = []
-
-    func open() {
-        isOpen = true
-        waiters.forEach { $0.resume() }
-        waiters.removeAll()
-    }
-
-    func wait() async {
-        if isOpen { return }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
-        }
-    }
-}
-
-private final class EntitlementsAsyncGate: @unchecked Sendable {
-    private let storage = EntitlementsGateStorage()
-    func open() async { await storage.open() }
-    func wait() async { await storage.wait() }
 }

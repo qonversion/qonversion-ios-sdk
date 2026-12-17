@@ -427,12 +427,12 @@ final class PurchasesManagerTests: XCTestCase {
     func testConcurrentPurchaseOfTheSameProductIsRefused() async throws {
         manager = makeManager(launchMode: .subscriptionManagement)
         entitlementsManager.entitlementsResult = [:]
-        let gate = PurchasesAsyncGate()
+        let gate = TestGate()
         facade.purchaseResult = makeTransaction(id: "slow-1")
         facade.onPurchase = { await gate.wait() }
 
         async let first = manager.purchase(makeProduct(), options: nil)
-        await waitUntil { self.facade.purchasedStoreIds.count >= 1 }
+        try await requireCheckpoint(gate.entered)
 
         do {
             _ = try await manager.purchase(makeProduct(), options: nil)
@@ -565,17 +565,17 @@ final class PurchasesManagerTests: XCTestCase {
     // MARK: - restore single-flight
 
     func testConcurrentRestoresShareOneStoreRun() async throws {
-        let gate = PurchasesAsyncGate()
+        let gate = TestGate()
         facade.onRestore = { await gate.wait() }
         entitlementsManager.entitlementsResult = [:]
 
         async let first: [String: Qonversion.Entitlement] = manager.restore()
-        await waitUntil { self.facade.facadeRestoreCallsCount >= 1 }
-        async let second: [String: Qonversion.Entitlement] = manager.restore()
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        try await requireCheckpoint(gate.entered)
+        // Join synchronously while the first restore is still at the store.
+        let second = manager.joinedRestoreTask()
         await gate.open()
         _ = try await first
-        _ = try await second
+        _ = try await second.value
 
         XCTAssertEqual(facade.facadeRestoreCallsCount, 1, "concurrent restore() calls must join the in-flight run")
     }
@@ -1097,10 +1097,19 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertTrue(facade.finishedTransactions.isEmpty, "the host app owns the transaction lifecycle here")
     }
 
-    func testHistoricalSyncSkipsATransactionTheBackendRejectedForGood() async {
+    // Recording a send precedes the mock reading its error. Wait for the
+    // manager to persist the refusal before changing the stub or the user.
+    private func requireRecordedRejection(_ id: String) async throws {
+        try await requireCacheCheckpoint {
+            let rejected = try? localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self)
+            return rejected?.contains(id) == true
+        }
+    }
+
+    func testHistoricalSyncSkipsATransactionTheBackendRejectedForGood() async throws {
         service.error = unacceptablePurchaseError()
         manager.transactionUpdated(makeTransaction(id: "rejected-1"))
-        await waitUntil { self.service.sentTransactions.count >= 1 }
+        try await requireRecordedRejection("rejected-1")
 
         service.error = nil
         facade.historicalDataResult = [makeTransaction(id: "rejected-1")]
@@ -1111,11 +1120,11 @@ final class PurchasesManagerTests: XCTestCase {
                       "skipping a rejected transaction leaves nothing to retry")
     }
 
-    func testUserChangeForgetsRejectedTransactionsSoTheNewUsersAttemptIsNotSkipped() async {
+    func testUserChangeForgetsRejectedTransactionsSoTheNewUsersAttemptIsNotSkipped() async throws {
         manager = makeManager(launchMode: .analytics)
         service.error = unacceptablePurchaseError()
         manager.transactionUpdated(makeTransaction(id: "rejected-1"))
-        await waitUntil { self.service.sentTransactions.count >= 1 }
+        try await requireRecordedRejection("rejected-1")
 
         manager.userDidChange()
         service.error = nil

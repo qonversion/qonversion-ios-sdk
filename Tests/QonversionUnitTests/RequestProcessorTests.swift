@@ -584,9 +584,13 @@ final class RequestProcessorTests: XCTestCase {
         XCTAssertNil(stored.trigger)
     }
 
-    private func waitUntil(timeout: TimeInterval = 3.0, _ condition: @escaping () -> Bool) async {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !condition() && Date() < deadline {
+    private func waitUntil(file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async {
+        let deadline = DispatchTime.now() + 3
+        while !condition() {
+            guard DispatchTime.now() < deadline else {
+                XCTFail("Request processor checkpoint was not reached", file: file, line: line)
+                return
+            }
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
     }

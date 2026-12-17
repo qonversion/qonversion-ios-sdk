@@ -296,34 +296,47 @@ final class MockRateLimiter: RateLimiterInterface {
 
 final class MockRequestsStorage: RequestsStorageInterface {
 
-    private(set) var storedRequests: [StoredRequest] = []
-    private(set) var cleanCallsCount = 0
-    private(set) var cleanGeneration = 0
+    private let lock = NSLock()
+    private var requests: [StoredRequest] = []
+    private var generation = 0
+
+    var storedRequests: [StoredRequest] { lock.withLock { requests } }
+    var cleanGeneration: Int { lock.withLock { generation } }
+    var cleanCallsCount: Int { cleanGeneration }
 
     func append(_ request: StoredRequest, ifGenerationIs generation: Int) {
-        guard request.isPurchaseReport || cleanGeneration == generation else { return }
-        if let dedupKey = request.dedupKey, storedRequests.contains(where: { $0.dedupKey == dedupKey }) {
-            return
+        lock.withLock {
+            guard request.isPurchaseReport || self.generation == generation else { return }
+            if let dedupKey = request.dedupKey, requests.contains(where: { $0.dedupKey == dedupKey }) {
+                return
+            }
+            requests.append(request)
         }
-        storedRequests.append(request)
     }
 
     func remove(_ request: StoredRequest) {
-        if let index = storedRequests.firstIndex(of: request) {
-            storedRequests.remove(at: index)
+        lock.withLock {
+            if let index = requests.firstIndex(of: request) {
+                requests.remove(at: index)
+            }
         }
     }
 
     func replace(_ request: StoredRequest, with replacement: StoredRequest, ifGenerationIs generation: Int) {
-        guard request.isPurchaseReport || cleanGeneration == generation, let index = storedRequests.firstIndex(of: request) else { return }
+        lock.withLock {
+            guard request.isPurchaseReport || self.generation == generation,
+                  let index = requests.firstIndex(of: request) else { return }
 
-        storedRequests[index] = replacement
+            requests[index] = replacement
+        }
     }
 
     func removeAll(ifGenerationIs generation: Int, where shouldRemove: @Sendable (StoredRequest) -> Bool) {
-        guard cleanGeneration == generation else { return }
+        lock.withLock {
+            guard self.generation == generation else { return }
 
-        storedRequests.removeAll(where: shouldRemove)
+            requests.removeAll(where: shouldRemove)
+        }
     }
 
     func fetchRequests() -> [StoredRequest] {
@@ -331,9 +344,10 @@ final class MockRequestsStorage: RequestsStorageInterface {
     }
 
     func clean() {
-        cleanCallsCount += 1
-        cleanGeneration += 1
-        storedRequests.removeAll { !$0.isPurchaseReport }
+        lock.withLock {
+            generation += 1
+            requests.removeAll { !$0.isPurchaseReport }
+        }
     }
 }
 
@@ -344,9 +358,12 @@ final class MockRequestsStorage: RequestsStorageInterface {
 /// TestDefaults.makeIsolated() when the storage behavior itself matters.
 final class MockLocalStorage: LocalStorageInterface {
 
-    private(set) var storage: [String: Any] = [:]
+    private let lock = NSLock()
+    private var values: [String: Any] = [:]
+    var storage: [String: Any] { lock.withLock { values } }
     var setError: Error?
     var objectError: Error?
+    var onDoubleRead: ((String) -> Void)?
 
     private let jsonEncoder = JSONEncoder()
     private let jsonDecoder = JSONDecoder()
@@ -359,28 +376,33 @@ final class MockLocalStorage: LocalStorageInterface {
 
     func set(_ value: Encodable?, forKey key: String) throws {
         if let setError { throw setError }
-        guard let value else {
-            storage.removeValue(forKey: key)
-            return
-        }
-        storage[key] = try jsonEncoder.encode(value)
+        let data = try value.map { try jsonEncoder.encode($0) }
+        store(data, forKey: key)
     }
 
-    func removeObject(forKey key: String) { storage.removeValue(forKey: key) }
+    private func store(_ value: Any?, forKey key: String) {
+        lock.withLock { values[key] = value }
+    }
+
+    func removeObject(forKey key: String) { store(nil, forKey: key) }
     func string(forKey key: String) -> String? { storage[key] as? String }
     func array(forKey key: String) -> [Any]? { storage[key] as? [Any] }
     func dictionary(forKey key: String) -> [String: Any]? { storage[key] as? [String: Any] }
     func data(forKey key: String) -> Data? { storage[key] as? Data }
     func integer(forKey key: String) -> Int { storage[key] as? Int ?? 0 }
     func float(forKey key: String) -> Float { storage[key] as? Float ?? 0 }
-    func double(forKey key: String) -> Double { storage[key] as? Double ?? 0 }
+    func double(forKey key: String) -> Double {
+        let value = storage[key] as? Double ?? 0
+        onDoubleRead?(key)
+        return value
+    }
     func bool(forKey key: String) -> Bool { storage[key] as? Bool ?? false }
     func url(forKey key: String) -> URL? { storage[key] as? URL }
-    func set(string: String, forKey key: String) { storage[key] = string }
-    func set(integer: Int, forKey key: String) { storage[key] = integer }
-    func set(float: Float, forKey key: String) { storage[key] = float }
-    func set(double: Double, forKey key: String) { storage[key] = double }
-    func set(bool: Bool, forKey key: String) { storage[key] = bool }
+    func set(string: String, forKey key: String) { store(string, forKey: key) }
+    func set(integer: Int, forKey key: String) { store(integer, forKey: key) }
+    func set(float: Float, forKey key: String) { store(float, forKey: key) }
+    func set(double: Double, forKey key: String) { store(double, forKey: key) }
+    func set(bool: Bool, forKey key: String) { store(bool, forKey: key) }
 }
 
 // MARK: - StoreKit
@@ -389,7 +411,8 @@ final class MockStoreKitFacade: StoreKitFacadeInterface {
 
     var productsResult: [StoreProductWrapper] = []
     var productsError: Error?
-    private(set) var requestedProductIds: [[String]] = []
+    private var _requestedProductIds: [[String]] = []
+    var requestedProductIds: [[String]] { facadeStateLock.withLock { _requestedProductIds } }
 
     var currentEntitlementsResult: [Qonversion.Transaction] = []
     var restoreResult: [Qonversion.Transaction] = []
@@ -408,8 +431,10 @@ final class MockStoreKitFacade: StoreKitFacadeInterface {
     private(set) var unfinishedTransactionsCallsCount = 0
     var purchaseResult: Qonversion.Transaction?
     var purchaseError: Error?
-    private(set) var purchasedStoreIds: [String] = []
-    private(set) var purchasedOptions: [Qonversion.PurchaseOptions] = []
+    private var _purchasedStoreIds: [String] = []
+    var purchasedStoreIds: [String] { facadeStateLock.withLock { _purchasedStoreIds } }
+    private var _purchasedOptions: [Qonversion.PurchaseOptions] = []
+    var purchasedOptions: [Qonversion.PurchaseOptions] { facadeStateLock.withLock { _purchasedOptions } }
     private let facadeStateLock = NSLock()
     private var _finishedTransactions: [Qonversion.Transaction] = []
     var finishedTransactions: [Qonversion.Transaction] {
@@ -423,8 +448,10 @@ final class MockStoreKitFacade: StoreKitFacadeInterface {
     var onPurchase: (() async -> Void)?
 
     func purchase(storeId: String, options: Qonversion.PurchaseOptions) async throws -> Qonversion.Transaction {
-        purchasedStoreIds.append(storeId)
-        purchasedOptions.append(options)
+        facadeStateLock.withLock {
+            _purchasedStoreIds.append(storeId)
+            _purchasedOptions.append(options)
+        }
         await onPurchase?()
         if let purchaseError { throw purchaseError }
         guard let purchaseResult else { throw MockError.noStub }
@@ -432,7 +459,7 @@ final class MockStoreKitFacade: StoreKitFacadeInterface {
     }
 
     func products(for ids: [String]) async throws -> [StoreProductWrapper] {
-        requestedProductIds.append(ids)
+        facadeStateLock.withLock { _requestedProductIds.append(ids) }
         if let productsError { throw productsError }
         return productsResult
     }
@@ -504,11 +531,12 @@ final class MockStoreKitFacade: StoreKitFacadeInterface {
         }
     }
 
-    private(set) var facadeRestoreCallsCount = 0
+    private var _facadeRestoreCallsCount: Int = 0
+    var facadeRestoreCallsCount: Int { facadeStateLock.withLock { _facadeRestoreCallsCount } }
     var onRestore: (() async -> Void)?
 
     func restore() async throws -> [Qonversion.Transaction] {
-        facadeRestoreCallsCount += 1
+        facadeStateLock.withLock { _facadeRestoreCallsCount += 1 }
         await onRestore?()
         if let restoreError { throw restoreError }
         return restoreResult
@@ -682,13 +710,16 @@ final class MockProductsService: ProductsServiceInterface {
     var error: Error?
     var productPermissionsResult: [String: [String]] = [:]
     var productPermissionsError: Error?
-    private(set) var productsCallsCount = 0
-    private(set) var productPermissionsCallsCount = 0
+    private let lock = NSLock()
+    private var _productsCallsCount = 0
+    private var _productPermissionsCallsCount = 0
+    var productsCallsCount: Int { lock.withLock { _productsCallsCount } }
+    var productPermissionsCallsCount: Int { lock.withLock { _productPermissionsCallsCount } }
 
     var onProducts: (() async -> Void)?
 
     func products() async throws -> [Qonversion.Product] {
-        productsCallsCount += 1
+        lock.withLock { _productsCallsCount += 1 }
         await onProducts?()
         if let error { throw error }
         return productsResult
@@ -697,7 +728,7 @@ final class MockProductsService: ProductsServiceInterface {
     var onProductPermissions: (() async -> Void)?
 
     func productPermissions() async throws -> [String: [String]] {
-        productPermissionsCallsCount += 1
+        lock.withLock { _productPermissionsCallsCount += 1 }
         await onProductPermissions?()
         if let productPermissionsError { throw productPermissionsError }
         return productPermissionsResult
@@ -963,9 +994,13 @@ final class MockFallbackService: FallbackServiceInterface {
 
 final class MockPurchasesService: PurchasesServiceInterface {
 
-    var error: Error?
-    var onSend: (() async -> Void)?
     private let serviceStateLock = NSLock()
+    private var _error: Error?
+    var error: Error? {
+        get { serviceStateLock.withLock { _error } }
+        set { serviceStateLock.withLock { _error = newValue } }
+    }
+    var onSend: (() async -> Void)?
     private var _sentTransactions: [(transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?)] = []
     var sentTransactions: [(transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?)] {
         serviceStateLock.lock()
@@ -1019,13 +1054,18 @@ final class MockEntitlementsService: EntitlementsServiceInterface {
     var entitlementsResult: [Qonversion.Entitlement] = []
     var error: Error?
     var onEntitlements: (() async -> Void)?
-    private(set) var entitlementsCalls: [String] = []
+    private let lock = NSLock()
+    private var _entitlementsCalls: [String] = []
+    var entitlementsCalls: [String] { lock.withLock { _entitlementsCalls } }
 
     func entitlements(userId: String) async throws -> [Qonversion.Entitlement] {
-        entitlementsCalls.append(userId)
+        lock.withLock { _entitlementsCalls.append(userId) }
+        // A suspended request keeps its original user's answer.
+        let result = entitlementsResult
+        let failure = error
         await onEntitlements?()
-        if let error { throw error }
-        return entitlementsResult
+        if let failure { throw failure }
+        return result
     }
 }
 
@@ -1099,9 +1139,12 @@ final class MockEntitlementsManager: EntitlementsManagerInterface {
     var localFallbackResult: [String: Qonversion.Entitlement] = [:]
     /// The provenance resolvedEntitlements() reports on success.
     var entitlementsSource: Qonversion.DeferredPurchase.EntitlementsSource = .backend
-    private(set) var entitlementsCallsCount = 0
-    private(set) var localFallbackTransactions: [[Qonversion.Transaction]] = []
-    private(set) var calls: [Call] = []
+    private let lock = NSLock()
+    private var _localFallbackTransactions: [[Qonversion.Transaction]] = []
+    private var _calls: [Call] = []
+    var localFallbackTransactions: [[Qonversion.Transaction]] { lock.withLock { _localFallbackTransactions } }
+    var calls: [Call] { lock.withLock { _calls } }
+    var entitlementsCallsCount: Int { calls.filter { $0 == .resolvedEntitlements }.count }
 
     var invalidationCallsCount: Int { calls.filter { $0 == .invalidateFreshBackendCache }.count }
 
@@ -1110,15 +1153,16 @@ final class MockEntitlementsManager: EntitlementsManagerInterface {
     }
 
     func resolvedEntitlements() async throws -> ResolvedEntitlements {
-        entitlementsCallsCount += 1
-        calls.append(.resolvedEntitlements)
+        lock.withLock { _calls.append(.resolvedEntitlements) }
         if let entitlementsError { throw entitlementsError }
         return ResolvedEntitlements(entitlements: entitlementsResult, source: entitlementsSource)
     }
 
     func localFallbackEntitlements(for transactions: [Qonversion.Transaction]) async -> [String: Qonversion.Entitlement] {
-        localFallbackTransactions.append(transactions)
-        calls.append(.localFallback)
+        lock.withLock {
+            _localFallbackTransactions.append(transactions)
+            _calls.append(.localFallback)
+        }
         return localFallbackResult
     }
 
@@ -1128,7 +1172,7 @@ final class MockEntitlementsManager: EntitlementsManagerInterface {
     }
 
     func invalidateFreshBackendCache() {
-        calls.append(.invalidateFreshBackendCache)
+        lock.withLock { _calls.append(.invalidateFreshBackendCache) }
     }
 }
 
