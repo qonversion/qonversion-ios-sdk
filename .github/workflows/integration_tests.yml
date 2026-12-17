@@ -2,6 +2,11 @@ name: Planned tests
 
 on:
   workflow_dispatch:
+    inputs:
+      stage_contract:
+        description: Run the v4 contract tests against the seeded staging project
+        type: boolean
+        default: false
   schedule:
     - cron: '0 3 * * *'
 
@@ -14,3 +19,27 @@ jobs:
 
       - name: Tests
         run: swift test
+
+  stage-contract:
+    if: github.event_name == 'workflow_dispatch' && inputs.stage_contract
+    runs-on: macos-latest
+    environment: staging
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run v4 contract tests
+        env:
+          QON_CONTRACT_BASE_URL: ${{ vars.QON_CONTRACT_BASE_URL }}
+          QON_CONTRACT_API_KEY: ${{ secrets.QON_CONTRACT_API_KEY }}
+        run: |
+          : "${QON_CONTRACT_BASE_URL:?Configure the staging gateway URL}"
+          : "${QON_CONTRACT_API_KEY:?Configure the staging fixture project key}"
+          swift test --filter QonversionContractTests --xunit-output contract-results.xml
+          python3 - <<'PYTHON'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("contract-results.xml").findall(".//testcase")
+          if not cases or any(case.find("skipped") is not None for case in cases):
+              raise SystemExit("Expected the staging contract suite to execute without skips")
+          print(f"Executed {len(cases)} staging contract tests")
+          PYTHON

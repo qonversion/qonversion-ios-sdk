@@ -19,6 +19,14 @@ swift test --filter QonversionContractTests
 Without `QON_CONTRACT_BASE_URL` every test **skips**, so a plain `swift test`
 stays a fully offline run.
 
+To run this suite in GitHub Actions, dispatch **Planned tests** on the Swift SDK
+branch with **stage_contract** enabled. In its `staging` environment set the
+`QON_CONTRACT_BASE_URL` variable to the gateway and the `QON_CONTRACT_API_KEY`
+secret to the disposable fixture project's key. Seed that project with the
+fixtures listed below. The tests create users and change experiment and remote
+configuration assignments. The staging job requires both settings and checks
+that the tests ran without skips.
+
 ## Why this layer exists
 
 The unit and integration suites stub HTTP. They prove the SDK behaves correctly
