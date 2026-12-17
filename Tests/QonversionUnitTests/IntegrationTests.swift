@@ -489,6 +489,58 @@ final class IntegrationTests: XCTestCase {
         XCTAssertTrue(manager.deferredPurchasesMulticast.clearBacklog().isEmpty)
     }
 
+    func testColdReportSkipsARejectionOrTransferDuringUserCreation() async {
+        for rejected in [false, true] {
+            let sdk = SdkWorld(userDefaults: TestDefaults.makeIsolated())
+            let services = sdk.assembly.servicesAssembly
+            let access = TransactionAccess(localStorage: services.miscAssembly.localStorage())
+            let queue = services.miscAssembly.requestsStorage()
+            let id = "tx-cold"
+            queue.append(StoredRequest(url: "https://api/v4/users/\(sdk.uid)/purchases", method: "POST", body: Data("proof".utf8),
+                                      dedupKey: "createPurchase-\(sdk.uid)-\(id)", transactionId: id, requiresUserCreation: true))
+            sdk.network.stub("POST", "/v4/users", body: #"{"id":"\#(sdk.uid)","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#) { _ in
+                if rejected {
+                    access.reject(id)
+                } else {
+                    access.confirm(id, ownerId: "another-user")
+                }
+            }
+
+            await services.requestProcessor().processStoredRequests()?.value
+
+            XCTAssertEqual(sdk.network.recordedRequests("POST", "/v4/users").count, 1)
+            XCTAssertTrue(sdk.network.recordedRequests("POST", "/v4/users/*/purchases").isEmpty)
+            XCTAssertEqual(queue.fetchRequests().compactMap(\.transactionId), rejected ? [] : [id])
+        }
+    }
+
+    func testTransientReplayHandsOffOnceToAnAlreadyWaitingStoreKitSweep() async {
+        for (replayStatus, retryStatus) in [(200, 200), (503, 503)] {
+            let sdk = SdkWorld(userDefaults: TestDefaults.makeIsolated(), launchMode: .subscriptionManagement)
+            sdk.stubHappyUser()
+            let network = sdk.network
+            let route = "/v4/users/*/purchases"
+            let tx = Qonversion.Transaction(id: "tx-held", originalId: "tx-held", productId: "paid", jws: "verified")
+            sdk.storeKit.fetchUnfinishedResult = [tx]
+            let queue = sdk.assembly.servicesAssembly.miscAssembly.requestsStorage()
+            queue.append(StoredRequest(url: "https://api/v4/users/\(sdk.uid)/purchases", method: "POST", body: Data("proof".utf8),
+                                      dedupKey: "createPurchase-\(sdk.uid)-tx-held", transactionId: "tx-held"))
+            network.stub("GET", "/v4/users/*/entitlements", body: #"{"data":[]}"#)
+            let manager = sdk.purchasesManager
+            let outage = replayStatus == 200 ? URLError(.networkConnectionLost) : nil
+            network.stub("POST", route, status: replayStatus, transportError: outage) { _ in
+                network.stub("POST", route, status: retryStatus)
+                await manager.processUnfinishedTransactions()
+            }
+
+            await sdk.assembly.servicesAssembly.requestProcessor().processStoredRequests()?.value
+
+            XCTAssertEqual(network.recordedRequests("POST", route).count, 2)
+            XCTAssertEqual(sdk.storeKit.finishedTransactions.compactMap(\.id), retryStatus == 200 ? ["tx-held"] : [])
+            XCTAssertEqual(queue.fetchRequests().compactMap(\.transactionId), retryStatus == 200 ? [] : ["tx-held"])
+        }
+    }
+
     func testAQueuedReportAndTheSameUnfinishedTransactionArePostedOnce() async throws {
         // What initialize() does: the offline replay and the unfinished sweep
         // start concurrently. Both hold the same purchase — the backend must

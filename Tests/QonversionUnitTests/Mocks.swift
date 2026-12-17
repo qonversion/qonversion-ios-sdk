@@ -137,8 +137,10 @@ final class MockRequestProcessor: RequestProcessorInterface {
     }
 
     private(set) var processStoredRequestsCallsCount = 0
-    func processStoredRequests() {
+    @discardableResult
+    func processStoredRequests() -> Task<Void, Never>? {
         processStoredRequestsCallsCount += 1
+        return nil
     }
 }
 
@@ -1017,6 +1019,7 @@ final class MockPurchasesService: PurchasesServiceInterface {
     var promotionalOfferResult: Qonversion.PromotionalOffer?
     private(set) var promotionalOfferCalls: [(userId: String, offerId: String, productStoreId: String, appAccountToken: UUID?)] = []
 
+    var onEnqueueForUserCreation: ((String?) -> Void)?
     private var _pendingPurchases: [(transaction: Qonversion.Transaction, userId: String, trigger: RequestTrigger)] = []
     var pendingPurchases: [(transaction: Qonversion.Transaction, userId: String, trigger: RequestTrigger)] {
         serviceStateLock.withLock { _pendingPurchases }
@@ -1026,6 +1029,7 @@ final class MockPurchasesService: PurchasesServiceInterface {
         serviceStateLock.withLock {
             _pendingPurchases.append((transaction, userId, trigger))
         }
+        onEnqueueForUserCreation?(transaction.id)
     }
 
     var reportedOwnerUserId: String?

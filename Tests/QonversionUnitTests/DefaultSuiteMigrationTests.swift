@@ -12,6 +12,37 @@ final class DefaultSuiteMigrationTests: XCTestCase {
         destination = TestDefaults.makeIsolated("migration-destination")
     }
 
+    private final class ObservedDefaults: UserDefaults, @unchecked Sendable {
+        var beforeFirstRemoval: (() -> Void)?
+
+        override func removeObject(forKey defaultName: String) {
+            let observer = beforeFirstRemoval
+            beforeFirstRemoval = nil
+            observer?()
+            super.removeObject(forKey: defaultName)
+        }
+    }
+
+    func testAllCopiesExistBeforeAnInterruptionCanEraseTheSourceIdentity() throws {
+        let suite = "migration-interruption-" + UUID().uuidString
+        let observed = try XCTUnwrap(ObservedDefaults(suiteName: suite))
+        defer { observed.removePersistentDomain(forName: suite) }
+        let uid = "qonversion.keys.userId"
+        let queue = SDKStorageKeys.requests(forApiKey: "project")
+        observed.set("buyer", forKey: uid)
+        observed.set("project", forKey: SDKStorageKeys.apiKey)
+        observed.set(Data("paid".utf8), forKey: queue)
+        observed.beforeFirstRemoval = {
+            XCTAssertEqual(self.destination.string(forKey: uid), "buyer")
+            XCTAssertEqual(self.destination.string(forKey: SDKStorageKeys.apiKey), "project")
+            XCTAssertEqual(self.destination.data(forKey: queue), Data("paid".utf8))
+        }
+
+        DefaultSuiteMigration(source: observed, destination: destination).move(keys: [uid, queue, SDKStorageKeys.apiKey])
+        XCTAssertNil(observed.beforeFirstRemoval)
+        XCTAssertNil(observed.object(forKey: queue))
+    }
+
     func testMigrationMovesOnlyAllowlistedKeys() {
         source.set("owned-value", forKey: "owned")
         source.set("host-value", forKey: "host")

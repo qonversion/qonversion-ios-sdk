@@ -43,7 +43,7 @@ final class RequestProcessorTests: XCTestCase {
         super.tearDown()
     }
 
-    private func makeProcessor(retriableRequestKinds: [Request.Kind] = [], reportsGate: TransactionReportsGate = TransactionReportsGate(), criticalErrorLatch: CriticalErrorLatch = CriticalErrorLatch(), networkProvider: NetworkProviderInterface? = nil, rateLimiter: RateLimiterInterface? = nil, transportRetryDelayCeiling: TimeInterval = 0, transactionAccess: TransactionAccess? = nil) -> RequestProcessor {
+    private func makeProcessor(retriableRequestKinds: [Request.Kind] = [], reportsGate: TransactionReportsGate = TransactionReportsGate(), criticalErrorLatch: CriticalErrorLatch = CriticalErrorLatch(), networkProvider: NetworkProviderInterface? = nil, rateLimiter: RateLimiterInterface? = nil, transportRetryDelayCeiling: TimeInterval = 0, transactionAccess: TransactionAccess? = nil, monotonicNanoseconds: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_MONOTONIC) }) -> RequestProcessor {
         let provider: NetworkProviderInterface = networkProvider ?? self.networkProvider
         let limiter: RateLimiterInterface = rateLimiter ?? self.rateLimiter
 
@@ -62,7 +62,8 @@ final class RequestProcessorTests: XCTestCase {
             transportRetryDelayCeiling: transportRetryDelayCeiling,
             reportsGate: reportsGate,
             criticalErrorLatch: criticalErrorLatch,
-            transactionAccess: transactionAccess
+            transactionAccess: transactionAccess,
+            monotonicNanoseconds: monotonicNanoseconds
         )
     }
 
@@ -136,12 +137,27 @@ final class RequestProcessorTests: XCTestCase {
         networkProvider.errorSequence = [URLError(.networkConnectionLost), nil]
         networkProvider.responseData = Data(#"{"id":"abc"}"#.utf8)
         networkProvider.response = makeHTTPResponse(statusCode: 200)
-        _ = try await makeProcessor().process(request: .getUser(id: "u"), responseType: ProcessorTestPayload.self)
+        let network = try XCTUnwrap(networkProvider)
+        let processor = makeProcessor(monotonicNanoseconds: { UInt64(network.sentRequests.count) * 4_000_000_000 })
+        _ = try await processor.process(request: .getUser(id: "u"), responseType: ProcessorTestPayload.self)
 
-        let budgets = networkProvider.sentRequests.map(\.timeoutInterval)
-        XCTAssertEqual(budgets.count, 2)
-        XCTAssertTrue(budgets.allSatisfy { $0 > 0 && $0 <= RequestProcessor.transportBudget })
-        XCTAssertLessThanOrEqual(try XCTUnwrap(budgets.last), try XCTUnwrap(budgets.first))
+        let budgets = network.sentRequests.map(\.timeoutInterval)
+        XCTAssertEqual(budgets, [RequestProcessor.transportBudget, RequestProcessor.transportBudget - 4])
+    }
+
+    func testAnExhaustedTransportBudgetPreventsAnotherAttempt() async throws {
+        let network = try XCTUnwrap(networkProvider)
+        network.error = URLError(.networkConnectionLost)
+        let processor = makeProcessor(monotonicNanoseconds: {
+            network.sentRequests.isEmpty ? 0 : UInt64(RequestProcessor.transportBudget * 1_000_000_000)
+        })
+        do {
+            _ = try await processor.process(request: .getUser(id: "u"), responseType: ProcessorTestPayload.self)
+            XCTFail("The connection failure should reach the caller once the budget is spent")
+        } catch {
+            XCTAssertEqual((error as? QonversionError)?.type, .networkConnectionFailed)
+        }
+        XCTAssertEqual(network.sentRequests.count, 1)
     }
 
     func testAnErrorResponseIsNeverRetried() async {
@@ -278,9 +294,9 @@ final class RequestProcessorTests: XCTestCase {
         )
         let processor = makeProcessor(reportsGate: reportsGate)
 
-        processor.processStoredRequests()
-        await waitUntil { self.requestsStorage.storedRequests.isEmpty }
+        await processor.processStoredRequests()?.value
 
+        XCTAssertTrue(requestsStorage.storedRequests.isEmpty)
         XCTAssertEqual(networkProvider.sentRequests.count, 1)
         XCTAssertFalse(reportsGate.wasReported("tx1"))
         XCTAssertNotNil(reportsGate.tryTake("tx1"))
@@ -299,19 +315,14 @@ final class RequestProcessorTests: XCTestCase {
         ))
         networkProvider.responseData = Data("{}".utf8)
 
-        processor.processStoredRequests()
-        await waitUntil {
-            guard self.requestsStorage.storedRequests.first?.attempt == 2, let claim = gate.tryTake("tx") else { return false }
-            gate.release(claim)
-            return true
-        }
+        await processor.processStoredRequests()?.value
+        XCTAssertEqual(requestsStorage.storedRequests.first?.attempt, 2)
         XCTAssertEqual(requestsStorage.storedRequests.first?.body, Data("proof".utf8))
         XCTAssertTrue(access.snapshot().queued.contains("tx"))
         XCTAssertFalse(gate.wasReported("tx"))
 
         local.setError = nil
-        processor.processStoredRequests()
-        await waitUntil { self.requestsStorage.storedRequests.isEmpty }
+        await processor.processStoredRequests()?.value
         XCTAssertTrue(requestsStorage.storedRequests.isEmpty)
         XCTAssertFalse(access.snapshot().queued.contains("tx"))
         XCTAssertTrue(gate.wasReported("tx"))
@@ -339,8 +350,8 @@ final class RequestProcessorTests: XCTestCase {
         errorHandler.errorToReturn = QonversionError(type: .invalidRequest, message: "invalid data")
         let processor = makeProcessor(reportsGate: reportsGate)
 
-        processor.processStoredRequests()
-        await waitUntil { self.requestsStorage.storedRequests.first?.attempt == 2 }
+        await processor.processStoredRequests()?.value
+        XCTAssertEqual(requestsStorage.storedRequests.first?.attempt, 2)
 
         XCTAssertEqual(requestsStorage.storedRequests.first?.transactionId, "tx1")
         XCTAssertFalse(reportsGate.wasReported("tx1"))
@@ -358,8 +369,7 @@ final class RequestProcessorTests: XCTestCase {
         networkProvider.response = makeHTTPResponse(statusCode: 200)
         for (index, invalid) in ["<html>Proxy</html>", "{", "", #"{"user_id":42}"#, #"{"error":{"code":"unknown"}}"#].enumerated() {
             networkProvider.responseData = Data(invalid.utf8)
-            processor.processStoredRequests()
-            await waitUntil { self.requestsStorage.storedRequests.first?.attempt == index + 2 || self.requestsStorage.storedRequests.isEmpty }
+            await processor.processStoredRequests()?.value
 
             let stored = try XCTUnwrap(requestsStorage.storedRequests.first)
             XCTAssertEqual(stored.attempt, index + 2)
@@ -368,8 +378,7 @@ final class RequestProcessorTests: XCTestCase {
         }
 
         networkProvider.responseData = Data(#"{"user_id":null}"#.utf8)
-        processor.processStoredRequests()
-        await waitUntil { self.requestsStorage.storedRequests.isEmpty }
+        await processor.processStoredRequests()?.value
         XCTAssertTrue(requestsStorage.storedRequests.isEmpty)
         XCTAssertTrue(gate.wasReported("tx1"))
     }
@@ -413,9 +422,9 @@ final class RequestProcessorTests: XCTestCase {
         networkProvider.responseData = Data("{}".utf8)
         let processor = makeProcessor(reportsGate: reportsGate)
 
-        processor.processStoredRequests()
-        await waitUntil { self.requestsStorage.storedRequests.isEmpty }
+        await processor.processStoredRequests()?.value
 
+        XCTAssertTrue(requestsStorage.storedRequests.isEmpty)
         XCTAssertEqual(networkProvider.sentRequests.count, 1)
         XCTAssertTrue(reportsGate.wasReported("tx1"), "the delivery must be recorded so nobody posts it twice")
         XCTAssertNotNil(reportsGate.tryTake("tx1"), "the sweep must still be able to finish and surface it")
@@ -476,8 +485,8 @@ final class RequestProcessorTests: XCTestCase {
         networkProvider.error = URLError(.notConnectedToInternet)
         let processor = makeProcessor(reportsGate: reportsGate)
 
-        processor.processStoredRequests()
-        await waitUntil { self.requestsStorage.storedRequests.first?.attempt == 2 }
+        await processor.processStoredRequests()?.value
+        XCTAssertEqual(requestsStorage.storedRequests.first?.attempt, 2)
 
         XCTAssertNotNil(reportsGate.tryTake("tx1"), "an undelivered report must not block the sweep")
     }
@@ -539,8 +548,7 @@ final class RequestProcessorTests: XCTestCase {
         let processor = makeProcessor()
         networkProvider.response = makeHTTPResponse(statusCode: 500)
 
-        processor.processStoredRequests()
-        await waitUntil { self.requestsStorage.storedRequests.first?.attempt == 2 }
+        await processor.processStoredRequests()?.value
 
         XCTAssertEqual(requestsStorage.storedRequests.count, 1)
         XCTAssertEqual(requestsStorage.storedRequests.first?.attempt, 2, "the next replay must report the true attempt number")
@@ -568,7 +576,7 @@ final class RequestProcessorTests: XCTestCase {
         XCTAssertNotNil(result, "an acknowledged no-response request must not fail on an empty body")
     }
 
-    func testDeliveredPurchaseReportRemovesItsQueuedCopy() async {
+    func testDeliveredPurchaseReportRemovesItsQueuedCopy() async throws {
         // Entries written before the separate transactionId field still
         // match by exact dedup key and original owner.
         requestsStorage.append(StoredRequest(url: "https://api2.qonversion.io/v4/users/OLD_UID/purchases", method: "POST", body: nil, dedupKey: "createPurchase-OLD_UID-tx42"))
@@ -577,15 +585,20 @@ final class RequestProcessorTests: XCTestCase {
         networkProvider.responseData = Data("{}".utf8)
         let body: RequestBodyDict = ["store_data": ["transaction_id": "tx42"] as RequestBodyDict]
 
-        _ = try? await processor.process(request: Request.createPurchase(userId: "NEW_UID", body: body), responseType: EmptyApiResponse.self)
+        _ = try await processor.process(request: Request.createPurchase(userId: "NEW_UID", body: body), responseType: EmptyApiResponse.self)
         XCTAssertEqual(requestsStorage.storedRequests.count, 1, "an unrelated UID must not clear the report")
 
         networkProvider.responseData = Data()
-        _ = try? await processor.process(request: Request.createPurchase(userId: "OLD_UID", body: body), responseType: EmptyApiResponse.self)
+        do {
+            _ = try await processor.process(request: Request.createPurchase(userId: "OLD_UID", body: body), responseType: EmptyApiResponse.self)
+            XCTFail("An empty acknowledgement cannot confirm a purchase")
+        } catch {
+            XCTAssertEqual((error as? QonversionError)?.type, .invalidResponse)
+        }
         XCTAssertEqual(requestsStorage.storedRequests.count, 1, "an empty body cannot confirm a purchase")
 
         networkProvider.responseData = Data("{}".utf8)
-        _ = try? await processor.process(request: Request.createPurchase(userId: "OLD_UID", body: body), responseType: PurchaseReportResponse.self)
+        _ = try await processor.process(request: Request.createPurchase(userId: "OLD_UID", body: body), responseType: PurchaseReportResponse.self)
         XCTAssertTrue(requestsStorage.storedRequests.isEmpty, "an exact match with an acknowledged response clears the queue")
     }
 

@@ -124,15 +124,22 @@ final class TransactionReportsGate: @unchecked Sendable {
         await resume?()
     }
 
-    private func resolveReplay(_ claim: Claim, userId: String?, result: ReplayResult) -> Observation? {
+    /// Resume at most one sweep already waiting for this transaction.
+    /// No new replay is scheduled. A reset invalidates the parked closure.
+    func handOffFailedReplay(_ claim: Claim) async {
+        let resume = resolveReplay(claim, userId: nil, result: nil)
+        await resume?()
+    }
+
+    private func resolveReplay(_ claim: Claim, userId: String?, result: ReplayResult?) -> Observation? {
         lock.lock()
         defer { lock.unlock() }
         let id = claim.transactionId
         guard claims[id] === claim else { return nil }
-        if let userId {
+        if let userId, let result {
             replayObserver?(id, userId, result)
         }
-        if case .accepted = result {
+        if case .accepted? = result {
             reportedIds.insert(id)
         }
         claims.removeValue(forKey: id)

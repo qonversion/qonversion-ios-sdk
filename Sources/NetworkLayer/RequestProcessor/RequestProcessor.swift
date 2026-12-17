@@ -20,6 +20,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
     let rateLimiter: RateLimiterInterface
     private let delayCalculator: IncrementalDelayCalculator
     private let transportRetryDelayCeiling: TimeInterval
+    private let monotonicNanoseconds: @Sendable () -> UInt64
     /// Shared with the purchases manager: the launch replay and the
     /// unfinished-transaction sweep run concurrently and must not both post
     /// the same purchase.
@@ -33,7 +34,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
         return criticalErrorLatch.error
     }
 
-    init(baseURL: String, networkProvider: NetworkProviderInterface, headersBuilder: HeadersBuilderInterface, errorHandler: NetworkErrorHandlerInterface, decoder: ResponseDecoderInterface, retriableRequestKinds: [Request.Kind], requestsStorage: RequestsStorageInterface, rateLimiter: RateLimiterInterface, delayCalculator: IncrementalDelayCalculator = IncrementalDelayCalculator(), transportRetryDelayCeiling: TimeInterval = RequestProcessor.defaultTransportRetryDelayCeiling, reportsGate: TransactionReportsGate = TransactionReportsGate(), criticalErrorLatch: CriticalErrorLatch = CriticalErrorLatch(), userIdProvider: UserIdProvider? = nil, transactionAccess: TransactionAccess? = nil) {
+    init(baseURL: String, networkProvider: NetworkProviderInterface, headersBuilder: HeadersBuilderInterface, errorHandler: NetworkErrorHandlerInterface, decoder: ResponseDecoderInterface, retriableRequestKinds: [Request.Kind], requestsStorage: RequestsStorageInterface, rateLimiter: RateLimiterInterface, delayCalculator: IncrementalDelayCalculator = IncrementalDelayCalculator(), transportRetryDelayCeiling: TimeInterval = RequestProcessor.defaultTransportRetryDelayCeiling, reportsGate: TransactionReportsGate = TransactionReportsGate(), criticalErrorLatch: CriticalErrorLatch = CriticalErrorLatch(), userIdProvider: UserIdProvider? = nil, transactionAccess: TransactionAccess? = nil, monotonicNanoseconds: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_MONOTONIC) }) {
         self.baseURL = baseURL
         self.networkProvider = networkProvider
         self.headersBuilder = headersBuilder
@@ -44,6 +45,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
         self.rateLimiter = rateLimiter
         self.delayCalculator = delayCalculator
         self.transportRetryDelayCeiling = transportRetryDelayCeiling
+        self.monotonicNanoseconds = monotonicNanoseconds
         self.reportsGate = reportsGate
         self.criticalErrorLatch = criticalErrorLatch
         self.userIdProvider = userIdProvider
@@ -53,12 +55,13 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
     /// Replays pending writes with fresh headers. A purchase leaves the
     /// queue only after a decoded acknowledgement or a terminal verdict.
     /// The shared gate hands the outcome to any waiting StoreKit sweep.
-    func processStoredRequests() {
-        guard criticalError == nil else { return }
+    @discardableResult
+    func processStoredRequests() -> Task<Void, Never>? {
+        guard criticalError == nil else { return nil }
 
         let generation: Int = requestsStorage.cleanGeneration
         let requests = requestsStorage.fetchRequests()
-        guard !requests.isEmpty else { return }
+        guard !requests.isEmpty else { return nil }
 
         // Seed the ownership journal before launching the parallel sweep,
         // including older queues and a restored project partition.
@@ -73,7 +76,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
         // processor, and a weak capture would let it deallocate before the
         // task runs — the replay would silently do nothing. The task holds
         // the processor exactly until the replay finishes.
-        Task {
+        return Task {
             // A cold-start purchase depends on its original UID, even if an
             // auxiliary createUser request was evicted or cleared by identify.
             let coldUsers = Set(requests.filter(\.requiresUserCreation).compactMap(\.purchaseUserId))
@@ -101,6 +104,12 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                 if let key = stored.dedupKey, creationKeys.contains(key) { continue }
                 if stored.requiresUserCreation {
                     guard let uid = stored.purchaseUserId, readyUsers.contains(uid) else { continue }
+                    // Staging and user creation can outlive a restore or a
+                    // terminal rejection. Never post that stale assignment.
+                    if let id = stored.transactionId, let state = self.transactionAccess?.snapshot(), state.excludes(id, userId: uid) {
+                        if state.denials.contains(id) { self.requestsStorage.remove(stored) }
+                        continue
+                    }
                 }
                 // The snapshot is not the queue: another path (the launch
                 // sweep delivering the same purchase, a live report
@@ -168,7 +177,13 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                     if Self.isRetriableStatusCode(statusCode) || (stored.isPurchaseReport && !accepted && !rejected) {
                         self.bumpAttempt(of: stored, ifGenerationIs: generation)
                         if let claim {
-                            self.reportsGate.release(claim)
+                            if statusCode >= 500 {
+                                await self.reportsGate.handOffFailedReplay(claim)
+                            } else {
+                                // Respect throttling and avoid repeating a
+                                // malformed request against the same server.
+                                self.reportsGate.release(claim)
+                            }
                         }
                     } else {
                         // An optional owner is valid only inside a decoded
@@ -193,7 +208,11 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                     // Kept in the queue for the next session.
                     self.bumpAttempt(of: stored, ifGenerationIs: generation)
                     if let claim {
-                        self.reportsGate.release(claim)
+                        if Self.isTransportFailure(error) {
+                            await self.reportsGate.handOffFailedReplay(claim)
+                        } else {
+                            self.reportsGate.release(claim)
+                        }
                     }
                 }
             }
@@ -452,9 +471,9 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
     private func sendWithTransportRetries(_ request: URLRequest, attemptsMade: AttemptCounter) async throws -> (Data, URLResponse) {
         var attempt: Int = 1
         var attemptedRequest: URLRequest = request
-        let start = clock_gettime_nsec_np(CLOCK_MONOTONIC)
+        let start = monotonicNanoseconds()
         func remainingBudget() -> TimeInterval {
-            let elapsed = clock_gettime_nsec_np(CLOCK_MONOTONIC) - start
+            let elapsed = monotonicNanoseconds() - start
             return Self.transportBudget - TimeInterval(elapsed) / 1_000_000_000
         }
 

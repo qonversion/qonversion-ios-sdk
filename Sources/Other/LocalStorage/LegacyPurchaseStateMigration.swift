@@ -294,14 +294,15 @@ struct LegacyPurchaseReportMigration {
         guard !candidates.isEmpty, let history = try? await store.historicalData() else { return }
 
         let byId = Dictionary(grouping: candidates, by: \.transaction_id)
-        let state = access.snapshot()
         for transaction in history {
-            guard let id = transaction.id, !staged.contains(id), !state.denials.contains(id),
+            guard let id = transaction.id, !staged.contains(id),
                   let matches = byId[id], matches.count == 1, let purchase = matches.first,
                   transaction.originalId == purchase.original_transaction_id,
                   transaction.productId == purchase.product, transaction.revocationDate == nil,
                   transaction.jws?.isEmpty == false else { continue }
-            if let owner = state.owners[id], owner != userId { continue }
+            // A concurrent restore, listener or launch sweep can decide the
+            // next entry while this loop is staging the previous one.
+            guard !access.snapshot().excludes(id, userId: userId) else { continue }
 
             service.enqueueForUserCreation(transaction, userId: userId, options: nil, trigger: .handleStoreKit2Transactions)
             // Claim the transfer only once its new durable copy exists.

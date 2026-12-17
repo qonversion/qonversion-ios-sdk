@@ -29,6 +29,10 @@ final class DefaultSuiteMigration {
                 }
             }
 
+            // Keep the entire identity snapshot in the source until every
+            // pending write has a destination. An interruption during copy
+            // can then resume without failing the account check above.
+            var copied: [String] = []
             for key in Set(keys) {
                 guard let sourceValue = source.object(forKey: key) else {
                     continue
@@ -37,6 +41,9 @@ final class DefaultSuiteMigration {
                 if destination.object(forKey: key) == nil {
                     destination.set(sourceValue, forKey: key)
                 }
+                copied.append(key)
+            }
+            for key in copied {
                 source.removeObject(forKey: key)
             }
         }

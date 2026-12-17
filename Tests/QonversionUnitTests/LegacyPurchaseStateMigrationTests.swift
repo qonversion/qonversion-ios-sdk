@@ -406,6 +406,23 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
         }
     }
 
+    func testStagingRechecksDenialsAndOwnershipAsEachCandidateIsReached() async throws {
+        let ids = ["first", "denied", "transferred"]
+        host.set(try archive(ids.map { try request($0, product: "coins") }), forKey: mixed)
+        store.historicalDataResult = ids.map { .init(id: $0, originalId: $0, productId: "coins", jws: "verified") }
+        let migration = LegacyPurchaseReportMigration(host: host, mirror: mirror, apiKey: "project", userId: "buyer")
+        let access = TransactionAccess(localStorage: MockLocalStorage())
+        let service = MockPurchasesService()
+        service.onEnqueueForUserCreation = { id in
+            guard id == "first" else { return }
+            access.reject("denied")
+            access.confirm("transferred", ownerId: "other")
+        }
+
+        await migration.stage(store: store, service: service, queue: MockRequestsStorage(), access: access)
+        XCTAssertEqual(service.pendingPurchases.compactMap(\.transaction.id), ["first"])
+    }
+
     func testLaunchReplaysBothQueuesAsV4AfterAUserCreationOutage() async throws {
         host.set("buyer", forKey: LegacyDefaults.userIdKey)
         host.set(try archive(["1": request("1", product: "test.lifetime")]), forKey: keyed)
@@ -442,6 +459,8 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
         }
 
         let outage = try await launch(offline: true)
+        XCTAssertEqual(outage.recordedRequests("POST", "/v4/users").count, 1)
+        XCTAssertEqual(outage.recordedRequests("POST", "/v4/devices").count, 1)
         XCTAssertTrue(outage.recordedRequests("POST", "/v4/users/*/purchases").isEmpty)
         let recovered = try await launch(offline: false)
         XCTAssertEqual(recovered.recordedRequests("POST", "/v4/users/buyer/purchases").count, 2)
