@@ -9,6 +9,8 @@
 #import <OCMock/OCMock.h>
 #import "QONRemoteConfigManager.h"
 #import "QONRemoteConfigService.h"
+#import "QNAPIClient.h"
+#import "QONFallbackMapper.h"
 #import "QONRemoteConfigLoadingState.h"
 #import "QNProductCenterManager.h"
 #import "QNUserPropertiesManager.h"
@@ -87,6 +89,86 @@
       flushCompletion();
     }
   });
+}
+
+- (void)testNullPayloadIsNilInMixedListAndCachedSingleRead {
+  [self stubUserStableAndImmediatePropertiesFlush];
+  id api = OCMStrictClassMock([QNAPIClient class]);
+  QONRemoteConfigService *service = [QONRemoteConfigService new];
+  service.apiClient = api;
+  self.manager.remoteConfigService = service;
+  NSArray *keys = @[@"hero", @"keep"];
+  NSDictionary *control = @{
+    @"source": @{@"context_key": @"hero", @"type": @"experiment_control_group", @"uid": @"exp", @"assignment_type": @"auto"},
+    @"payload": NSNull.null
+  };
+  NSDictionary *neighbor = @{
+    @"source": @{@"context_key": @"keep", @"type": @"remote_configuration", @"uid": @"other", @"assignment_type": @"auto"},
+    @"payload": @{@"nested": NSNull.null, @"enabled": @NO}
+  };
+  id respond = [OCMArg invokeBlockWithArgs:@[control, neighbor], NSNull.null, nil];
+  OCMStub([api loadRemoteConfigListForContextKeys:keys includeEmptyContextKey:NO completion:respond]);
+
+  __block QONRemoteConfigList *list = nil;
+  [self.manager obtainRemoteConfigListWithContextKeys:keys includeEmptyContextKey:NO
+                                           completion:^(QONRemoteConfigList *value, NSError *error) {
+    XCTAssertNil(error);
+    list = value;
+  }];
+  XCTAssertEqual(list.remoteConfigs.count, 2u);
+  QONRemoteConfig *hero = [list remoteConfigForContextKey:@"hero"];
+  XCTAssertNotNil(hero);
+  XCTAssertEqual(hero.source.type, QONRemoteConfigurationSourceTypeExperimentControlGroup);
+  XCTAssertNil(hero.payload);
+  XCTAssertEqualObjects([list remoteConfigForContextKey:@"keep"].payload, neighbor[@"payload"]);
+
+  __block QONRemoteConfig *cached = nil;
+  [self.manager obtainRemoteConfigWithContextKey:@"hero" completion:^(QONRemoteConfig *value, NSError *error) {
+    XCTAssertNil(error);
+    cached = value;
+  }];
+  XCTAssertNotNil(cached);
+  XCTAssertNil(cached.payload);
+  XCTAssertNoThrow((void)cached.payload[@"enabled"]);
+  [api stopMocking];
+}
+
+- (void)testSingleReadDoesNotExposeNonDictionaryPayloads {
+  QONRemoteConfigService *service = [QONRemoteConfigService new];
+  for (id payload in @[NSNull.null, @[], @NO, @"unexpected"]) {
+    id api = OCMStrictClassMock([QNAPIClient class]);
+    service.apiClient = api;
+    NSDictionary *row = @{
+      @"source": @{@"type": @"remote_configuration", @"uid": @"rc", @"assignment_type": @"auto"},
+      @"payload": payload
+    };
+    id respond = [OCMArg invokeBlockWithArgs:row, NSNull.null, nil];
+    OCMStub([api loadRemoteConfig:nil completion:respond]);
+    __block QONRemoteConfig *result = nil;
+    [service loadRemoteConfig:nil completion:^(QONRemoteConfig *value, NSError *error) {
+      XCTAssertNil(error);
+      result = value;
+    }];
+    XCTAssertNotNil(result);
+    XCTAssertNil(result.payload);
+    [api stopMocking];
+  }
+}
+
+- (void)testFallbackKeepsNullMissingAndEmptyPayloadRows {
+  NSDictionary *source = @{@"type": @"remote_configuration", @"uid": @"rc", @"assignment_type": @"auto"};
+  NSArray *rows = @[
+    @{@"source": source, @"payload": NSNull.null},
+    @{@"source": source},
+    @{@"source": source, @"payload": @{}}
+  ];
+  QONFallbackObject *fallback = [[QONFallbackMapper new] mapFallbackData:@{@"remote_config_list": rows}];
+  NSArray<QONRemoteConfig *> *configs = fallback.remoteConfigList.remoteConfigs;
+  XCTAssertEqual(configs.count, 3u);
+  if (configs.count != 3) return;
+  XCTAssertNil(configs[0].payload);
+  XCTAssertNil(configs[1].payload);
+  XCTAssertEqualObjects(configs[2].payload, @{});
 }
 
 - (void)seedCachedConfigs {
