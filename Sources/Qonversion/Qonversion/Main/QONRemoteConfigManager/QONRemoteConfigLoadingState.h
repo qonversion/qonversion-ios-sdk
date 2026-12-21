@@ -15,6 +15,9 @@
 @property (nonatomic, strong, nonnull) NSMutableArray<QONRemoteConfigCompletionHandler> *completions;
 @property (nonatomic, assign) BOOL isInProgress;
 
+// Dispatch order of the last successful network response cached for this key.
+@property (nonatomic, assign) NSUInteger lastCachedRequest;
+
 // Last cache generation a superseded in-flight load was re-issued for.
 // Defense-in-depth against a concurrent re-entry: the retry count is bounded
 // structurally by the per-key isInProgress serialisation (one load, hence one
