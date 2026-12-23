@@ -63,7 +63,9 @@ NSString *const kRemoteConfigurationSourceTypeRemoteConfiguration = @"remote_con
   if (![remoteConfigData isKindOfClass:[NSDictionary class]]) {
     return nil;
   }
-  NSDictionary *payload = remoteConfigData[@"payload"];
+  // A control group can have a JSON null payload. Keep the row and its source.
+  id rawPayload = remoteConfigData[@"payload"];
+  NSDictionary *payload = [rawPayload isKindOfClass:[NSDictionary class]] ? rawPayload : nil;
   NSDictionary *experimentData = remoteConfigData[@"experiment"];
   NSDictionary *remoteConfigurationSourceData = remoteConfigData[@"source"];
   
