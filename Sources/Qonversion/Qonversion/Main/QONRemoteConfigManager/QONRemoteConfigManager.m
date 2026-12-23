@@ -33,6 +33,7 @@ static NSString *const kEmptyContextKey = @"";
 // in-flight response evaluated before the invalidating event must not be
 // re-cached as fresh. Completions are still delivered either way.
 @property (atomic, assign) NSUInteger cacheGeneration;
+@property (nonatomic, assign) NSUInteger requestSequence;
 
 @end
 
@@ -111,6 +112,22 @@ static NSString *const kEmptyContextKey = @"";
   }
 }
 
+// Number network loads after the properties flush, immediately before dispatch.
+// A late response can still populate keys the newer request did not return.
+- (NSUInteger)nextRequest {
+  @synchronized (self) {
+    return ++_requestSequence;
+  }
+}
+
+// Called under the manager lock. Never suppress the request's own completion.
+- (void)cacheConfig:(QONRemoteConfig *)config inState:(QONRemoteConfigLoadingState *)state request:(NSUInteger)request {
+  if (request >= state.lastCachedRequest) {
+    state.loadedConfig = config;
+    state.lastCachedRequest = request;
+  }
+}
+
 - (void)obtainRemoteConfigWithContextKey:(NSString * _Nullable)contextKey completion:(QONRemoteConfigCompletionHandler)completion {
   QONRemoteConfigLoadingState *loadingState = [self loadingStateForContextKey:contextKey];
   if (loadingState == nil) {
@@ -149,6 +166,7 @@ static NSString *const kEmptyContextKey = @"";
   __block __weak QONRemoteConfigManager *weakSelf = self;
 
   [self.userPropertiesManager forceSendProperties:^{
+    NSUInteger request = [weakSelf nextRequest];
     [weakSelf.remoteConfigService loadRemoteConfig:contextKey completion:^(QONRemoteConfig * _Nullable remoteConfig, NSError * _Nullable error) {
       loadingState.isInProgress = NO;
       if (error) {
@@ -166,21 +184,21 @@ static NSString *const kEmptyContextKey = @"";
             // targeting evaluation — a silently served bundle would let a
             // stale-config loop ship unnoticed.
             QONVERSION_LOG(@"⚠️ Serving the bundled fallback remote config for context key '%@' — not a fresh targeting evaluation (%@)", contextKey ?: @"", error.localizedDescription);
-            [weakSelf fireRemoteConfig:remoteConfig contextKey:contextKey loadingState:loadingState error:nil generation:generationAtStart isFallback:YES completion:completion];
+            [weakSelf fireRemoteConfig:remoteConfig contextKey:contextKey loadingState:loadingState error:nil generation:generationAtStart request:request isFallback:YES completion:completion];
           } else {
-            [weakSelf fireRemoteConfig:nil contextKey:contextKey loadingState:loadingState error:error generation:generationAtStart isFallback:NO completion:completion];
+            [weakSelf fireRemoteConfig:nil contextKey:contextKey loadingState:loadingState error:error generation:generationAtStart request:request isFallback:NO completion:completion];
           }
         } else {
-          [weakSelf fireRemoteConfig:nil contextKey:contextKey loadingState:loadingState error:error generation:generationAtStart isFallback:NO completion:completion];
+          [weakSelf fireRemoteConfig:nil contextKey:contextKey loadingState:loadingState error:error generation:generationAtStart request:request isFallback:NO completion:completion];
         }
       } else {
-        [weakSelf fireRemoteConfig:remoteConfig contextKey:contextKey loadingState:loadingState error:nil generation:generationAtStart isFallback:NO completion:completion];
+        [weakSelf fireRemoteConfig:remoteConfig contextKey:contextKey loadingState:loadingState error:nil generation:generationAtStart request:request isFallback:NO completion:completion];
       }
     }];
   }];
 }
 
-- (void)fireRemoteConfig:(QONRemoteConfig *)remoteConfig contextKey:(NSString *)contextKey loadingState:(QONRemoteConfigLoadingState *)loadingState error:(NSError *)error generation:(NSUInteger)generation isFallback:(BOOL)isFallback completion:(QONRemoteConfigCompletionHandler)completion {
+- (void)fireRemoteConfig:(QONRemoteConfig *)remoteConfig contextKey:(NSString *)contextKey loadingState:(QONRemoteConfigLoadingState *)loadingState error:(NSError *)error generation:(NSUInteger)generation request:(NSUInteger)request isFallback:(BOOL)isFallback completion:(QONRemoteConfigCompletionHandler)completion {
   if (error) {
     QONRemoteConfig *baseline = loadingState.retryBaseline;
     loadingState.retryBaseline = nil;
@@ -214,13 +232,16 @@ static NSString *const kEmptyContextKey = @"";
 
   // A successful (or delivered-as-is) response supersedes any stashed baseline.
   loadingState.retryBaseline = nil;
-  NSUInteger currentGeneration = self.cacheGeneration;
-  if (generation == currentGeneration) {
-    // Cache only when no invalidation happened while the load was in flight —
-    // a superseded evaluation must not be re-cached as fresh.
-    loadingState.loadedConfig = remoteConfig;
-  } else if ([self loadingStateForContextKey:contextKey] == loadingState &&
-             loadingState.reissuedForGeneration != currentGeneration) {
+  NSUInteger currentGeneration;
+  @synchronized (self) {
+    currentGeneration = self.cacheGeneration;
+    if (generation == currentGeneration) {
+      [self cacheConfig:remoteConfig inState:loadingState request:request];
+    }
+  }
+  if (generation != currentGeneration &&
+      [self loadingStateForContextKey:contextKey] == loadingState &&
+      loadingState.reissuedForGeneration != currentGeneration) {
     // The cache was invalidated while this load was in flight, so this
     // evaluation is already superseded. Re-issue the load once so the waiters
     // receive a fresh evaluation instead of the stale one. The state must
@@ -368,6 +389,7 @@ static NSString *const kEmptyContextKey = @"";
 }
 
 - (QONRemoteConfigListCompletionHandler)remoteConfigListCompletionWrapper:(QONRemoteConfigListCompletionHandler)completion contextKeys:(NSArray *)contextKeys includeEmptyContextKey:(BOOL)includeEmptyContextKey {
+  NSUInteger request = [self nextRequest];
   NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *localLoadingStates = self.loadingStates;
   NSUInteger generationAtStart = self.cacheGeneration;
 
@@ -395,15 +417,15 @@ static NSString *const kEmptyContextKey = @"";
       return;
     }
 
-    if (remoteConfigList && generationAtStart == weakSelf.cacheGeneration) {
-      // Cache only when no invalidation happened while the list load was in
-      // flight — pre-attach evaluations must not be re-cached as fresh. The
-      // list is still delivered below either way.
-      for (QONRemoteConfig *remoteConfig in remoteConfigList.remoteConfigs) {
-        NSString *contextKey = remoteConfig.source.contextKey ?: kEmptyContextKey;
-        QONRemoteConfigLoadingState *loadingState = localLoadingStates[contextKey] ?: [QONRemoteConfigLoadingState new];
-        loadingState.loadedConfig = remoteConfig;
-        localLoadingStates[contextKey] = loadingState;
+    QONRemoteConfigManager *manager = weakSelf;
+    @synchronized (manager) {
+      if (remoteConfigList && manager && generationAtStart == manager.cacheGeneration) {
+        for (QONRemoteConfig *remoteConfig in remoteConfigList.remoteConfigs) {
+          NSString *contextKey = remoteConfig.source.contextKey ?: kEmptyContextKey;
+          QONRemoteConfigLoadingState *state = localLoadingStates[contextKey] ?: [QONRemoteConfigLoadingState new];
+          [manager cacheConfig:remoteConfig inState:state request:request];
+          localLoadingStates[contextKey] = state;
+        }
       }
     }
 
