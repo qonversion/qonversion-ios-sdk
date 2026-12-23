@@ -839,6 +839,56 @@
   }];
   loads[0]([[QONRemoteConfigList alloc] initWithRemoteConfigs:@[[self evaluationForKey:nil]]], nil);
   [self assertCacheHitForKey:nil expected:next];
+  OCMVerify(times(1), [self.mockService loadRemoteConfig:nil completion:[OCMArg any]]);
+}
+
+- (void)testFilteredListUsesDispatchOrderWhenPropertyFlushesFinishInReverse {
+  OCMStub([self.mockProductCenterManager isUserStable]).andReturn(YES);
+  NSMutableArray<QONUserPropertiesEmptyCompletionHandler> *flushes = [NSMutableArray new];
+  OCMStub([self.mockUserPropertiesManager forceSendProperties:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QONUserPropertiesEmptyCompletionHandler flush = nil;
+    [invocation getArgument:&flush atIndex:2];
+    if (flush) {
+      [flushes addObject:[flush copy]];
+    }
+  });
+
+  NSArray<QONRemoteConfigListCompletionHandler> *full = [self captureListRequests];
+  __block QONRemoteConfigListCompletionHandler filtered = nil;
+  OCMStub([self.mockService loadRemoteConfigList:@[@"ctx"] includeEmptyContextKey:YES completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QONRemoteConfigListCompletionHandler reply = nil;
+    [invocation getArgument:&reply atIndex:4];
+    filtered = [reply copy];
+  });
+  NSMutableArray<QONRemoteConfigList *> *delivered = [NSMutableArray new];
+  QONRemoteConfigListCompletionHandler collect = ^(QONRemoteConfigList *list, NSError *error) {
+    XCTAssertNil(error);
+    [delivered addObject:list];
+  };
+  [self.manager obtainRemoteConfigListWithContextKeys:@[@"ctx"] includeEmptyContextKey:YES completion:collect];
+  [self.manager obtainRemoteConfigList:collect];
+  XCTAssertEqual(flushes.count, 2);
+  XCTAssertEqual(full.count, 0);
+  XCTAssertNil(filtered);
+
+  // The full list dispatches first even though it was requested second.
+  flushes[1]();
+  XCTAssertEqual(full.count, 1);
+  XCTAssertNil(filtered);
+  flushes[0]();
+  XCTAssertNotNil(filtered);
+
+  QONRemoteConfig *named = [self evaluationForKey:@"ctx"];
+  QONRemoteConfig *defaultConfig = [self evaluationForKey:nil];
+  QONRemoteConfigList *newer = [[QONRemoteConfigList alloc] initWithRemoteConfigs:@[named, defaultConfig]];
+  QONRemoteConfigList *older = [[QONRemoteConfigList alloc] initWithRemoteConfigs:@[[self evaluationForKey:@"ctx"], [self evaluationForKey:nil]]];
+  filtered(newer, nil);
+  full[0](older, nil);
+
+  XCTAssertEqualObjects(delivered, (@[newer, older]));
+  [self assertCacheHitForKey:@"ctx" expected:named];
+  [self assertCacheHitForKey:nil expected:defaultConfig];
+  OCMVerify(never(), [self.mockService loadRemoteConfig:[OCMArg any] completion:[OCMArg any]]);
 }
 
 - (void)testFailedNewerListDoesNotSuppressOlderSuccess {
