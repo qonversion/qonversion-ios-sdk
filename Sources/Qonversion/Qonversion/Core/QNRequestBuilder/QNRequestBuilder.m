@@ -3,6 +3,13 @@
 #import "QNDevice.h"
 #import "QNInternalConstants.h"
 
+// A context key is a literal query value. In particular, the server decodes a raw '+' as a space.
+static NSString *QONEncodedContextKey(NSString *key) {
+  NSCharacterSet *unreserved = [NSCharacterSet characterSetWithCharactersInString:
+      @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
+  return [key stringByAddingPercentEncodingWithAllowedCharacters:unreserved];
+}
+
 @interface QNRequestBuilder ()
 
 @property (nonatomic, copy) NSString *apiKey;
@@ -85,7 +92,7 @@
   NSMutableURLRequest *request = [[self makeGetRequestWithBaseURL:self.baseURL endpoint:kRemoteConfigEndpoint] mutableCopy];
   NSString *updatedURLString = [request.URL.absoluteString stringByAppendingString:[NSString stringWithFormat:@"?user_id=%@", userId]];
   if (contextKey) {
-    updatedURLString = [updatedURLString stringByAppendingString:[NSString stringWithFormat:@"&context_key=%@", contextKey]];
+    updatedURLString = [updatedURLString stringByAppendingString:[NSString stringWithFormat:@"&context_key=%@", QONEncodedContextKey(contextKey)]];
   }
   [request setURL:[NSURL URLWithString:updatedURLString]];
   
@@ -96,7 +103,7 @@
   NSMutableURLRequest *request = [[self makeGetRequestWithBaseURL:self.baseURL endpoint:kRemoteConfigListEndpoint] mutableCopy];
   NSString *updatedURLString = [request.URL.absoluteString stringByAppendingString:[NSString stringWithFormat:@"?user_id=%@&with_empty_context_key=%@", userId, includeEmptyContextKey ? @"true" : @"false"]];
   for (NSString *contextKey in contextKeys) {
-    updatedURLString = [updatedURLString stringByAppendingString:[NSString stringWithFormat:@"&context_key=%@", contextKey]];
+    updatedURLString = [updatedURLString stringByAppendingString:[NSString stringWithFormat:@"&context_key=%@", QONEncodedContextKey(contextKey)]];
   }
   [request setURL:[NSURL URLWithString:updatedURLString]];
   
