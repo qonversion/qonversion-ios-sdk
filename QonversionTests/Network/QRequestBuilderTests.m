@@ -59,13 +59,13 @@
 }
 
 - (void)testRemoteConfigListPreservesDistinctKeysAndEscapesLiteralPercent {
-  NSArray *keys = @[@"offer+A", @"offer A", @"offer%20A", @"promo&sale", @"tag#1", @"a_b-1.~"];
+  NSArray *keys = @[@"offer+A", @"offer A", @"offer%20A", @"promo&sale", @"tag#1", @"a_b-1.~", @"offer+A"];
   NSURLRequest *request = [_requestBuilder makeRemoteConfigListRequestForUserId:@"user"
                                                                     contextKeys:keys
                                                          includeEmptyContextKey:YES];
   XCTAssertEqualObjects(request.URL.query, @"user_id=user&with_empty_context_key=true&context_key=offer%2BA"
                         @"&context_key=offer%20A&context_key=offer%2520A&context_key=promo%26sale"
-                        @"&context_key=tag%231&context_key=a_b-1.~");
+                        @"&context_key=tag%231&context_key=a_b-1.~&context_key=offer%2BA");
   XCTAssertNil(request.URL.fragment);
 }
 
