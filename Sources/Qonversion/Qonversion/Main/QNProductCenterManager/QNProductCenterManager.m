@@ -332,9 +332,8 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   __block __weak QNProductCenterManager *weakSelf = self;
   [self.identityManager identify:identityId completion:^(NSString *result, NSError * _Nullable error) {
     NSArray *callbacks = [weakSelf finishIdentityCallbacks:completions];
-    weakSelf.identityInProgress = NO;
-    
     if (error) {
+      weakSelf.identityInProgress = NO;
       [weakSelf executeEntitlementsBlocksWithError:error];
       [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error attempt:attempt];
       [weakSelf fireIdentityError:error completions:callbacks];
@@ -354,12 +353,14 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       // must miss the cache, or queued completions would be served the
       // pre-identify evaluation and orphaned by the cache-hit path.
       [weakSelf.remoteConfigManager invalidateRemoteConfigsCache];
+      weakSelf.identityInProgress = NO;
       [weakSelf handlePendingRequests:nil];
       [weakSelf fireIdentitySuccess:callbacks];
     } else {
       [[QNAPIClient shared] setUserID:result];
       [weakSelf.remoteConfigManager userHasBeenChanged];
-
+      // Only admit stable reads after the previous user's state is gone.
+      weakSelf.identityInProgress = NO;
       [weakSelf resetActualPermissionsCache];
       [weakSelf launchWithTrigger:QONRequestTriggerIdentify completion:^(QONLaunchResult * _Nonnull result, NSError * _Nullable error) {
         if (error) {

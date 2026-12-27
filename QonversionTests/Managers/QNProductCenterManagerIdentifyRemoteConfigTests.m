@@ -659,4 +659,76 @@
   [service stopMocking];
 }
 
+- (void)checkSingleReadAcrossUserSwitchWithOldReply:(NSString *)order {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  QONRemoteConfigManager *configs = [self prepareIdentityAttempts:attempts];
+  id service = [self stubLoadForConfigs:configs];
+  id partial = OCMPartialMock(_manager);
+  OCMStub([partial launchWithTrigger:QONRequestTriggerIdentify completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+    [configs handlePendingRequests];
+  });
+
+  QONRemoteConfig *old = [QONRemoteConfig new];
+  QONRemoteConfig *fresh = [QONRemoteConfig new];
+  NSMutableArray *original = [NSMutableArray new];
+  NSMutableArray *during = [NSMutableArray new];
+  NSMutableArray *after = [NSMutableArray new];
+  void (^read)(NSMutableArray *) = ^(NSMutableArray *results) {
+    [configs obtainRemoteConfigWithContextKey:@"key" completion:^(QONRemoteConfig *config, NSError *error) {
+      XCTAssertNil(error);
+      [results addObject:config];
+    }];
+  };
+  if (order) {
+    read(original);
+    read(original);
+  }
+  QONRemoteConfigCompletionHandler oldReply = self.loadReply;
+  self.loadReply = nil;
+  [_manager identify:@"other" completion:nil];
+  read(during);
+  read(during);
+  XCTAssertNil(self.loadReply);
+  if ([order isEqualToString:@"during"] && oldReply) {
+    oldReply(old, nil);
+  }
+  XCTAssertEqual(during.count, 0u);
+  attempts.firstObject(@"new-local", nil);
+  XCTAssertNotNil(self.loadReply);
+  read(after);
+  if ([order isEqualToString:@"oldFirst"] && oldReply) {
+    oldReply(old, nil);
+  }
+  XCTAssertEqual(during.count, 0u);
+  XCTAssertEqual(after.count, 0u);
+  if (self.loadReply) {
+    self.loadReply(fresh, nil);
+  }
+  if ([order isEqualToString:@"newFirst"] && oldReply) {
+    oldReply(old, nil);
+  }
+  XCTAssertEqualObjects(original, (order ? @[old, old] : @[]));
+  XCTAssertEqualObjects(during, (@[fresh, fresh]));
+  XCTAssertEqualObjects(after, (@[fresh]));
+  [partial stopMocking];
+  [(id)configs.userPropertiesManager stopMocking];
+  [service stopMocking];
+}
+
+- (void)testSwitchReplaysQueuedSingleWithoutAnOldLoad {
+  [self checkSingleReadAcrossUserSwitchWithOldReply:nil];
+}
+
+- (void)testOldReplyWhileIdentifyingCannotCompleteTransitionReads {
+  [self checkSingleReadAcrossUserSwitchWithOldReply:@"during"];
+}
+
+- (void)testOldReplyAfterSwitchCannotStealTransitionReads {
+  [self checkSingleReadAcrossUserSwitchWithOldReply:@"oldFirst"];
+}
+
+- (void)testNewReplyBeforeOldLoadCompletesAllTransitionReads {
+  [self checkSingleReadAcrossUserSwitchWithOldReply:@"newFirst"];
+}
+
 @end

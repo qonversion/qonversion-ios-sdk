@@ -36,6 +36,9 @@ static NSError *LogoutCancellationError(void) {
 @interface QONRemoteConfigManager ()
 
 @property (nonatomic, strong) NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *loadingStates;
+// A read waiting for identity must not join an existing load for the old
+// user, even when both requests use the same context key.
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QONRemoteConfigCompletionHandler> *> *pendingSingles;
 @property (nonatomic, strong) NSMutableArray<QONRemoteConfigListRequestData *> *listRequests;
 @property (nonatomic, strong) QONFallbackObject *fallbackData;
 
@@ -58,6 +61,7 @@ static NSError *LogoutCancellationError(void) {
   if (self) {
     _remoteConfigService = [QONRemoteConfigService new];
     _loadingStates = [NSMutableDictionary new];
+    _pendingSingles = [NSMutableDictionary new];
     _listRequests = [NSMutableArray new];
     _fallbackService = [QONFallbackService new];
   }
@@ -67,20 +71,21 @@ static NSError *LogoutCancellationError(void) {
 
 - (void)handlePendingRequests {
   NSArray<QONRemoteConfigListRequestData *> *requestsToSend;
-  NSMutableArray<NSString *> *keys = [NSMutableArray new];
+  NSDictionary<NSString *, NSArray<QONRemoteConfigCompletionHandler> *> *singles;
   @synchronized (self) {
-    for (NSString *key in self.loadingStates) {
-      if (self.loadingStates[key].completions.count > 0) {
-        [keys addObject:key];
-      }
-    }
+    singles = self.pendingSingles;
+    self.pendingSingles = [NSMutableDictionary new];
     requestsToSend = [self.listRequests copy];
     [self.listRequests removeAllObjects];
   }
 
-  for (NSString *key in keys) {
-    [self obtainRemoteConfigWithContextKey:key
-                                completion:^(QONRemoteConfig * _Nullable remoteConfig, NSError * _Nullable error) {}];
+  for (NSString *key in singles) {
+    NSArray *callbacks = singles[key];
+    [self obtainRemoteConfigWithContextKey:key completion:^(QONRemoteConfig *config, NSError *error) {
+      for (QONRemoteConfigCompletionHandler callback in callbacks) {
+        callback(config, error);
+      }
+    }];
   }
   for (QONRemoteConfigListRequestData *listRequest in requestsToSend) {
     if (listRequest.contextKeys) {
@@ -113,6 +118,10 @@ static NSError *LogoutCancellationError(void) {
 // and must run outside the lock, after the transition is complete.
 - (dispatch_block_t)takePendingReadsWithError:(NSError *)error {
   NSMutableArray<QONRemoteConfigCompletionHandler> *singles = [NSMutableArray new];
+  for (NSArray *callbacks in self.pendingSingles.allValues) {
+    [singles addObjectsFromArray:callbacks];
+  }
+  [self.pendingSingles removeAllObjects];
   for (QONRemoteConfigLoadingState *state in self.loadingStates.allValues) {
     state.retryBaseline = nil;
     [singles addObjectsFromArray:state.completions];
@@ -199,15 +208,23 @@ static NSError *LogoutCancellationError(void) {
   QONRemoteConfigLoadingState *loadingState = nil;
   NSError *identityError = nil;
   @synchronized (self) {
-    BOOL stable = [self.productCenterManager isUserStable];
-    identityError = stable ? nil : [self pendingUserChangeError];
-    if (!identityError) {
-      loadingState = [self loadingStateForContextKey:contextKey];
+    NSString *key = contextKey ?: kEmptyContextKey;
+    if (![self.productCenterManager isUserStable]) {
+      identityError = [self pendingUserChangeError];
+      if (!identityError) {
+        if (!self.pendingSingles[key]) {
+          self.pendingSingles[key] = [NSMutableArray new];
+        }
+        [self.pendingSingles[key] addObject:completion];
+        return;
+      }
+    } else {
+      loadingState = self.loadingStates[key];
       if (!loadingState) {
         loadingState = [QONRemoteConfigLoadingState new];
-        self.loadingStates[contextKey ?: kEmptyContextKey] = loadingState;
+        self.loadingStates[key] = loadingState;
       }
-      if (!stable || loadingState.isInProgress) {
+      if (loadingState.isInProgress) {
         [loadingState.completions addObject:completion];
         return;
       }
