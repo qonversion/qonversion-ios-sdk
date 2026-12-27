@@ -329,8 +329,7 @@ typedef NS_ENUM(NSUInteger, QNPendingIdentityState) {
         return;
       }
       [self addIdentityCompletion:identityId completion:completion];
-      NSMutableArray *callbacks = self.pendingIdentityBlocks[identityId] ?: [NSMutableArray new];
-      [self.pendingIdentityBlocks removeObjectForKey:identityId];
+      NSMutableArray *callbacks = [self takeDeferredIdentityCallbacks:identityId] ?: [NSMutableArray new];
       // Also support bare init with injected services. All map access uses
       // the RC lock, including this lazy initialization.
       if (!self.joinableIdentityCallbacks) {
@@ -394,19 +393,31 @@ typedef NS_ENUM(NSUInteger, QNPendingIdentityState) {
     [weakSelf.userInfoService storeCustomIdentityUserID:identityId];
 
     NSArray *callbacks;
+    NSArray *satisfied = nil;
     @synchronized (weakSelf.remoteConfigManager) {
-      // A join or a failed repeat needs no replay once this store is
-      // visible. A separate dispatch still owns its pending marker
-      // until it replies. Never acknowledge a call made after logout.
+      // Reconcile the last matching call made during this store. The
+      // current-ID shortcut on replay cannot finish an unsent callback.
       if (weakSelf.identityLogoutGeneration == logoutGeneration &&
           [weakSelf.pendingIdentityUserID isEqualToString:identityId]) {
-        if (weakSelf.pendingIdentityState == QNPendingIdentityJoinedOrFailed) {
-          weakSelf.pendingIdentityUserID = nil;
-        } else if (weakSelf.pendingIdentityState == QNPendingIdentityDispatched) {
-          weakSelf.pendingIdentityState = QNPendingIdentityStoredAwaitingReply;
+        switch (weakSelf.pendingIdentityState) {
+          case QNPendingIdentityDeferred:
+            satisfied = [weakSelf takeDeferredIdentityCallbacks:identityId];
+            weakSelf.pendingIdentityUserID = nil;
+            break;
+          case QNPendingIdentityJoinedOrFailed:
+            weakSelf.pendingIdentityUserID = nil;
+            break;
+          case QNPendingIdentityDispatched:
+          case QNPendingIdentityStoredAwaitingReply:
+            weakSelf.pendingIdentityState = QNPendingIdentityStoredAwaitingReply;
+            break;
         }
       }
       callbacks = [weakSelf finishIdentityCallbacks:completions identity:identityId];
+    }
+    if (satisfied.count) {
+      // Resolve through the same userInfo or relaunch result as the store.
+      callbacks = [callbacks arrayByAddingObjectsFromArray:satisfied];
     }
 
     if ([currentUserID isEqualToString:result]) {
@@ -1597,6 +1608,14 @@ typedef NS_ENUM(NSUInteger, QNPendingIdentityState) {
         self.pendingIdentityBlocks[identityId] = completions;
     }
     [completions addObject:completion];
+}
+
+// Under the RC lock, transfer the queue to exactly one owner: a new
+// dispatch or a successful overlapping store for this ID.
+- (NSMutableArray<QONUserInfoCompletionHandler> *)takeDeferredIdentityCallbacks:(NSString *)identityId {
+  NSMutableArray *callbacks = self.pendingIdentityBlocks[identityId];
+  [self.pendingIdentityBlocks removeObjectForKey:identityId];
+  return callbacks;
 }
 
 - (NSArray<QONUserInfoCompletionHandler> *)finishIdentityCallbacks:(NSArray<QONUserInfoCompletionHandler> *)callbacks

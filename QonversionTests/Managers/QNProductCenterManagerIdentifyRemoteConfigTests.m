@@ -1143,6 +1143,104 @@
   [self checkIndependentFailureDuringStore:NO logout:YES];
 }
 
+// A failed dispatch closes its joinable batch before calling the app.
+// A retry from that callback can therefore be genuinely unsent when
+// the older store publishes. Its own callback still needs a result.
+- (void)checkRetryAfterBatchClosedDuringStore:(BOOL)logout {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  QONRemoteConfigManager *configs = [self prepareIdentityAttempts:attempts];
+  id service = [self stubLoadForConfigs:configs];
+  id storeKit = [self stubStoreKitForRestore];
+  __block NSString *storedIdentity = @"previous";
+  __block NSUInteger originals = 0, failures = 0, retries = 0, reads = 0, entitlements = 0;
+  NSError *failure = [NSError errorWithDomain:@"identify" code:7 userInfo:nil];
+  NSError *restoreError = [NSError errorWithDomain:@"restore" code:8 userInfo:nil];
+  NSError *replayError = [NSError errorWithDomain:@"replay" code:9 userInfo:nil];
+  OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(YES);
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andDo(^(NSInvocation *invocation) {
+    NSString *value = storedIdentity;
+    [invocation setReturnValue:&value];
+  });
+  QONRemoteConfig *fresh = [QONRemoteConfig new];
+  OCMStub([_mockUserInfoService storeCustomIdentityUserID:@"same"]).andDo(^(NSInvocation *invocation) {
+    [self.manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+      XCTAssertEqual(error, failure);
+      failures++;
+      if (logout) {
+        storedIdentity = @"same";
+        [self.manager logout];
+        storedIdentity = nil;
+      }
+      [self.manager identify:@"same" completion:^(QONUser *retryUser, NSError *retryError) {
+        XCTAssertEqual(retryError, logout ? replayError : nil);
+        XCTAssertEqualObjects(retryUser.identityId, logout ? nil : @"same");
+        retries++;
+      }];
+      [configs obtainRemoteConfigWithContextKey:@"key" completion:^(QONRemoteConfig *config, NSError *readError) {
+        XCTAssertEqual(readError, logout ? replayError : nil);
+        XCTAssertEqual(config, logout ? nil : fresh);
+        reads++;
+      }];
+      [self.manager checkEntitlements:^(NSDictionary *result, NSError *entitlementError) {
+        XCTAssertEqual(entitlementError, logout ? replayError : restoreError);
+        entitlements++;
+      }];
+    }];
+    [self.manager restoreTransactions:^(NSDictionary *result, NSError *error) {
+      XCTAssertEqual(error, restoreError);
+    }];
+    attempts.lastObject(nil, failure);
+    XCTAssertEqual(failures, 1u);
+    XCTAssertEqual(retries + reads + entitlements, 0u);
+    XCTAssertTrue([self.manager hasPendingIdentity]);
+    if (!logout) {
+      storedIdentity = @"same";
+    }
+  });
+  [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+    XCTAssertNil(error);
+    originals++;
+  }];
+  attempts.firstObject(@"local", nil);
+  XCTAssertEqual(originals, 1u);
+  XCTAssertEqual(attempts.count, 2u);
+  XCTAssertEqual([_manager hasPendingIdentity], logout);
+  XCTAssertEqual(retries, logout ? 0u : 1u);
+  XCTAssertEqual(reads + entitlements, 0u);
+  [_manager handleRestoreCompletedTransactionsFailed:restoreError];
+  XCTAssertEqual(attempts.count, logout ? 3u : 2u);
+  if (logout && attempts.count == 3) {
+    attempts.lastObject(nil, replayError);
+  }
+  XCTAssertEqual(self.loadReply != nil, !logout);
+  if (self.loadReply) {
+    self.loadReply(fresh, nil);
+  }
+  XCTAssertEqual(reads, 1u);
+  XCTAssertEqual(entitlements, 1u);
+  XCTAssertEqual([_manager isUserStable], !logout);
+  XCTAssertEqual(retries, 1u);
+  // A later failure must not find any of the original callbacks.
+  storedIdentity = @"previous";
+  [_manager identify:@"same" completion:nil];
+  attempts.lastObject(nil, replayError);
+  XCTAssertEqual(retries, 1u);
+  XCTAssertEqual(failures, 1u);
+  XCTAssertEqual(originals, 1u);
+  XCTAssertEqual(reads + entitlements, 2u);
+  [(id)configs.userPropertiesManager stopMocking];
+  [service stopMocking];
+  [storeKit stopMocking];
+}
+
+- (void)testUnsentRetryFromFailureCallbackCompletesWithOverlappingStore {
+  [self checkRetryAfterBatchClosedDuringStore:NO];
+}
+
+- (void)testUnsentRetryAfterLogoutWaitsForItsOwnDispatch {
+  [self checkRetryAfterBatchClosedDuringStore:YES];
+}
+
 - (void)checkDeferredArrivalDuringStorageForIdentity:(NSString *)identity independentlyDispatched:(BOOL)independent {
   NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
   [self prepareIdentityAttempts:attempts];
