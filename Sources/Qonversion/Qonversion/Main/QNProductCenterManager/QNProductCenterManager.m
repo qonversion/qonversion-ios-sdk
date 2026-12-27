@@ -35,6 +35,16 @@ static NSString * const kLaunchResult = @"qonversion.launch.result";
 static NSString * const kLaunchResultTimeStamp = @"qonversion.launch.result.timestamp";
 static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.suite";
 
+// The marker controls replay, independently of callback ownership.
+// Only an independent dispatch must wait for its own reply as well as
+// an overlapping successful store of the same identity.
+typedef NS_ENUM(NSUInteger, QNPendingIdentityState) {
+  QNPendingIdentityDeferred,
+  QNPendingIdentityDispatched,
+  QNPendingIdentityStoredAwaitingReply,
+  QNPendingIdentityJoinedOrFailed,
+};
+
 @interface QNProductCenterManager() <QNStoreKitServiceDelegate>
 
 @property (nonatomic, strong) id<QONDeferredPurchasesListener> deferredPurchasesListener;
@@ -75,9 +85,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 @property (nonatomic, assign) BOOL identityInProgress;
 @property (nonatomic, assign) BOOL unhandledLogoutAvailable;
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
-// A successful store can satisfy a deferred join in the same login,
-// but cannot retire a separate dispatch or a request made after logout.
-@property (nonatomic, assign) BOOL pendingIdentityIsJoin;
+@property (nonatomic, assign) QNPendingIdentityState pendingIdentityState;
 @property (nonatomic, assign) NSUInteger identityLogoutGeneration;
 // Each dispatch retains its own batch. The per-ID entry controls admission
 // only, so another ID cannot close it and a newer same-ID dispatch replaces it.
@@ -237,7 +245,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 - (void)setPendingIdentityUserID:(NSString *)pendingIdentityUserID {
   @synchronized (self.remoteConfigManager) {
     _pendingIdentityUserID = [pendingIdentityUserID copy];
-    _pendingIdentityIsJoin = NO;
+    _pendingIdentityState = QNPendingIdentityDeferred;
     [self.remoteConfigManager clearUserChangeError];
   }
 }
@@ -303,7 +311,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       if (deferred && joinableCallbacks) {
         BOOL stored = [currentIdentityId isEqualToString:identityId];
         self.pendingIdentityUserID = stored ? nil : identityId;
-        self.pendingIdentityIsJoin = !stored;
+        if (!stored) {
+          self.pendingIdentityState = QNPendingIdentityJoinedOrFailed;
+        }
         if (completion) {
           [joinableCallbacks addObject:completion];
         }
@@ -327,6 +337,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
         self.joinableIdentityCallbacks = [NSMutableDictionary new];
       }
       self.joinableIdentityCallbacks[identityId] = callbacks;
+      self.pendingIdentityState = QNPendingIdentityDispatched;
       completions = callbacks;
       attempt = [self.remoteConfigManager beginUserChange];
       break;
@@ -384,12 +395,16 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
     NSArray *callbacks;
     @synchronized (weakSelf.remoteConfigManager) {
-      // A caller may have joined another open batch before the write
-      // became visible. Its callback still belongs to that batch, but
-      // this store satisfied the marker. Never clear a newer dispatch.
-      if (weakSelf.identityLogoutGeneration == logoutGeneration && weakSelf.pendingIdentityIsJoin &&
+      // A join or a failed repeat needs no replay once this store is
+      // visible. A separate dispatch still owns its pending marker
+      // until it replies. Never acknowledge a call made after logout.
+      if (weakSelf.identityLogoutGeneration == logoutGeneration &&
           [weakSelf.pendingIdentityUserID isEqualToString:identityId]) {
-        weakSelf.pendingIdentityUserID = nil;
+        if (weakSelf.pendingIdentityState == QNPendingIdentityJoinedOrFailed) {
+          weakSelf.pendingIdentityUserID = nil;
+        } else if (weakSelf.pendingIdentityState == QNPendingIdentityDispatched) {
+          weakSelf.pendingIdentityState = QNPendingIdentityStoredAwaitingReply;
+        }
       }
       callbacks = [weakSelf finishIdentityCallbacks:completions identity:identityId];
     }
@@ -1592,6 +1607,15 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     // dispatch, or logout may already have changed the map.
     if (self.joinableIdentityCallbacks[identityId] == callbacks) {
       [self.joinableIdentityCallbacks removeObjectForKey:identityId];
+      // The reply and an overlapping store can arrive in either order.
+      // Keep a failure retryable unless the same identity was stored.
+      if ([self.pendingIdentityUserID isEqualToString:identityId]) {
+        if (self.pendingIdentityState == QNPendingIdentityStoredAwaitingReply) {
+          self.pendingIdentityUserID = nil;
+        } else if (self.pendingIdentityState == QNPendingIdentityDispatched) {
+          self.pendingIdentityState = QNPendingIdentityJoinedOrFailed;
+        }
+      }
     }
     return [callbacks copy];
   }
