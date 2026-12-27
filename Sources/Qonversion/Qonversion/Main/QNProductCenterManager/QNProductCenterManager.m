@@ -266,6 +266,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   }
   
   [self addIdentityCompletion:identityId completion:completion];
+  NSUInteger attempt = [self.remoteConfigManager beginUserChange];
   self.pendingIdentityUserID = identityId;
   if (!self.launchingFinished || self.restoreInProgress) {
     return;
@@ -279,17 +280,17 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       if (error) {
         weakSelf.identityInProgress = NO;
         [weakSelf executeEntitlementsBlocksWithError:error];
-        [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error];
+        [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error attempt:attempt];
       } else {
-        [weakSelf processIdentity:identityId];
+        [weakSelf processIdentity:identityId remoteConfigAttempt:attempt];
       }
     }];
   } else {
-    [self processIdentity:identityId];
+    [self processIdentity:identityId remoteConfigAttempt:attempt];
   }
 }
 
-- (void)processIdentity:(NSString *)identityId {
+- (void)processIdentity:(NSString *)identityId remoteConfigAttempt:(NSUInteger)attempt {
   NSString *currentUserID = [self.userInfoService obtainUserID];
   
   __block __weak QNProductCenterManager *weakSelf = self;
@@ -298,7 +299,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     
     if (error) {
       [weakSelf executeEntitlementsBlocksWithError:error];
-      [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error];
+      [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error attempt:attempt];
       [weakSelf fireIdentityError:error identityId:identityId];
       return;
     }
@@ -335,6 +336,11 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 }
 
 - (void)logout {
+  // A no-op logout cannot cancel an outstanding identify. Its waiters
+  // still need the result, including an error, from that attempt.
+  if (!self.identityInProgress) {
+    [self.remoteConfigManager beginUserChange];
+  }
   self.pendingIdentityUserID = nil;
   BOOL isLogoutNeeded = [self.identityManager logoutIfNeeded];
   

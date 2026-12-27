@@ -21,7 +21,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong) QNProductCenterManager *productCenterManager;
 @property (nonatomic, strong) QNUserPropertiesManager *userPropertiesManager;
 
-- (void)userChangingRequestFailedWithError:(NSError *)error;
+// An older identify failure must not complete reads waiting on a retry.
+- (NSUInteger)beginUserChange;
+- (void)userChangingRequestFailedWithError:(NSError *)error attempt:(NSUInteger)attempt;
 - (void)handlePendingRequests;
 - (void)obtainRemoteConfigWithContextKey:(NSString * _Nullable)contextKey completion:(QONRemoteConfigCompletionHandler)completion;
 - (void)obtainRemoteConfigListWithContextKeys:(NSArray<NSString *> *)contextKeys includeEmptyContextKey:(BOOL)includeEmptyContextKey completion:(QONRemoteConfigListCompletionHandler)completion;

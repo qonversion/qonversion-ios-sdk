@@ -542,7 +542,8 @@
   userStable = NO;
   QONRemoteConfig *supersededConfig = OCMClassMock([QONRemoteConfig class]);
   serviceCompletion(supersededConfig, nil);
-  [self.manager userChangingRequestFailedWithError:[NSError errorWithDomain:@"test" code:1 userInfo:nil]];
+  [self.manager userChangingRequestFailedWithError:[NSError errorWithDomain:@"test" code:1 userInfo:nil]
+                                          attempt:[self.manager beginUserChange]];
 
   // the snapshot belt still serves the original caller with the baseline
   XCTAssertEqual(deliveredA, supersededConfig);
