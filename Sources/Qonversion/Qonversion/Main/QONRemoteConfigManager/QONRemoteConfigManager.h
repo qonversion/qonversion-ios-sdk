@@ -24,6 +24,8 @@ NS_ASSUME_NONNULL_BEGIN
 // An older identify failure must not complete reads waiting on a retry.
 - (NSUInteger)beginUserChange;
 - (void)clearUserChangeError;
+// Compatibility notification for the current user-change attempt.
+- (void)userChangingRequestFailedWithError:(NSError *)error;
 - (void)userChangingRequestFailedWithError:(NSError *)error attempt:(NSUInteger)attempt;
 - (void)handlePendingRequests;
 - (void)obtainRemoteConfigWithContextKey:(NSString * _Nullable)contextKey completion:(QONRemoteConfigCompletionHandler)completion;

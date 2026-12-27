@@ -149,6 +149,14 @@ static NSError *LogoutCancellationError(void) {
   }
 }
 
+- (void)userChangingRequestFailedWithError:(NSError *)error {
+  NSUInteger attempt;
+  @synchronized (self) {
+    attempt = self.userChangeAttempt;
+  }
+  [self userChangingRequestFailedWithError:error attempt:attempt];
+}
+
 - (void)userChangingRequestFailedWithError:(NSError *)error attempt:(NSUInteger)attempt {
   dispatch_block_t deliver;
   @synchronized (self) {
