@@ -86,9 +86,14 @@ static NSString *const kEmptyContextKey = @"";
   }
 }
 
+// Read under the queue lock. An unrelated launch can also make the
+// user unstable, but it must never replay a previous identify error.
+- (NSError *)pendingUserChangeError {
+  return [self.productCenterManager hasPendingIdentity] ? self.userChangeError : nil;
+}
+
 - (NSUInteger)beginUserChange {
   @synchronized (self) {
-    self.userChangeError = nil;
     return ++_userChangeAttempt;
   }
 }
@@ -169,9 +174,8 @@ static NSString *const kEmptyContextKey = @"";
   NSError *identityError = nil;
   @synchronized (self) {
     BOOL stable = [self.productCenterManager isUserStable];
-    if (!stable && self.userChangeError) {
-      identityError = self.userChangeError;
-    } else {
+    identityError = stable ? nil : [self pendingUserChangeError];
+    if (!identityError) {
       loadingState = [self loadingStateForContextKey:contextKey];
       if (!loadingState) {
         loadingState = [QONRemoteConfigLoadingState new];
@@ -329,7 +333,7 @@ static NSString *const kEmptyContextKey = @"";
     if ([self.productCenterManager isUserStable]) {
       return NO;
     }
-    error = self.userChangeError;
+    error = [self pendingUserChangeError];
     if (!error) {
       [self.listRequests addObject:request];
       return YES;

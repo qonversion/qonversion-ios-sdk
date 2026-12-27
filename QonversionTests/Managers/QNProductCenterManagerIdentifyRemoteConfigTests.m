@@ -376,4 +376,39 @@
   XCTAssertEqualObjects(results, (@[next]));
 }
 
+- (void)testSuccessAfterNewerFailureDoesNotLeakErrorIntoUnrelatedLaunch {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  QONRemoteConfigManager *configs = [self prepareIdentityAttempts:attempts];
+  [_manager identify:@"first" completion:nil];
+  [_manager identify:@"second" completion:nil];
+  XCTAssertEqual(attempts.count, 2u);
+  NSError *failure = [NSError errorWithDomain:@"test" code:17 userInfo:nil];
+  attempts.lastObject(nil, failure);
+  NSMutableArray *results = [NSMutableArray new];
+  QONRemoteConfigListCompletionHandler list = ^(QONRemoteConfigList *result, NSError *error) {
+    XCTAssertNil(result);
+    [results addObject:error];
+  };
+  [configs obtainRemoteConfigList:list];
+  XCTAssertEqualObjects(results, (@[failure]));
+  attempts.firstObject(@"local", nil);
+  XCTAssertTrue([_manager isUserStable]);
+  _manager.launchingFinished = NO;
+  [configs obtainRemoteConfigWithContextKey:@"single" completion:^(QONRemoteConfig *result, NSError *error) {
+    XCTAssertNil(result);
+    [results addObject:error];
+  }];
+  [configs obtainRemoteConfigListWithContextKeys:@[@"selected"] includeEmptyContextKey:NO completion:list];
+  [configs obtainRemoteConfigList:list];
+  XCTAssertEqualObjects(results, (@[failure]));
+  // The requests are actually queued, not discarded. Only the next
+  // identify failure may complete them with an error.
+  _manager.launchingFinished = YES;
+  [_manager identify:@"next" completion:nil];
+  XCTAssertEqual(attempts.count, 3u);
+  NSError *next = [NSError errorWithDomain:@"test" code:18 userInfo:nil];
+  attempts.lastObject(nil, next);
+  XCTAssertEqualObjects(results, (@[failure, next, next, next]));
+}
+
 @end
