@@ -22,7 +22,6 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong) QNUserPropertiesManager *userPropertiesManager;
 
 // An older identify failure must not complete reads waiting on a retry.
-@property (nonatomic, assign, readonly) NSUInteger userChangeAttempt;
 - (NSUInteger)beginUserChange;
 - (void)clearUserChangeError;
 - (void)userChangingRequestFailedWithError:(NSError *)error attempt:(NSUInteger)attempt;

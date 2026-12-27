@@ -75,6 +75,10 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 @property (nonatomic, assign) BOOL identityInProgress;
 @property (nonatomic, assign) BOOL unhandledLogoutAvailable;
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
+// A dispatched request retains its own batch until its response. This slot
+// only determines which batch a deferred call may still join.
+@property (nonatomic, copy) NSString *activeIdentityID;
+@property (nonatomic, strong) NSMutableArray<QONUserInfoCompletionHandler> *activeIdentityCallbacks;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QONUserInfoCompletionHandler> *> *pendingIdentityBlocks;
 
 @end
@@ -282,16 +286,23 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   NSUInteger attempt;
   NSArray<QONUserInfoCompletionHandler> *completions;
   @synchronized (self.remoteConfigManager) {
-    [self addIdentityCompletion:identityId completion:completion];
     self.pendingIdentityUserID = identityId;
     if (!self.launchingFinished || self.restoreInProgress) {
-      // A deferred identify must not supersede the only active attempt.
+      // Join the active request now, not when it replies. Later calls may
+      // belong to a different attempt even if the ID is the same.
+      if (completion && [self.activeIdentityID isEqualToString:identityId]) {
+        [self.activeIdentityCallbacks addObject:completion];
+      } else {
+        [self addIdentityCompletion:identityId completion:completion];
+      }
       return;
     }
-    // Only deferred calls share a queue. Once dispatched, an attempt owns
-    // its callbacks even if another identify for the same ID starts.
+    [self addIdentityCompletion:identityId completion:completion];
+    self.activeIdentityID = identityId;
+    self.activeIdentityCallbacks = self.pendingIdentityBlocks[identityId] ?: [NSMutableArray new];
+    [self.pendingIdentityBlocks removeObjectForKey:identityId];
+    completions = self.activeIdentityCallbacks;
     attempt = [self.remoteConfigManager beginUserChange];
-    completions = [self takeIdentityCompletions:identityId attempt:attempt addingTo:@[]];
   }
   self.identityInProgress = YES;
   if (self.launchError) {
@@ -299,7 +310,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
     [weakSelf launch:QONRequestTriggerIdentify completion:^(QONLaunchResult * _Nullable result, NSError * _Nullable error) {
       if (error) {
-        NSArray *callbacks = [weakSelf takeIdentityCompletions:identityId attempt:attempt addingTo:completions];
+        NSArray *callbacks = [weakSelf finishIdentityCallbacks:completions];
         weakSelf.identityInProgress = NO;
         [weakSelf executeEntitlementsBlocksWithError:error];
         [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error attempt:attempt];
@@ -320,7 +331,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   
   __block __weak QNProductCenterManager *weakSelf = self;
   [self.identityManager identify:identityId completion:^(NSString *result, NSError * _Nullable error) {
-    NSArray *callbacks = [weakSelf takeIdentityCompletions:identityId attempt:attempt addingTo:completions];
+    NSArray *callbacks = [weakSelf finishIdentityCallbacks:completions];
     weakSelf.identityInProgress = NO;
     
     if (error) {
@@ -368,6 +379,8 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     self.pendingIdentityUserID = nil;
     if (isLogoutNeeded) {
       self.unhandledLogoutAvailable = YES;
+      self.activeIdentityID = nil;
+      self.activeIdentityCallbacks = nil;
       cancelReads = [self.remoteConfigManager prepareForLogout];
     }
   }
@@ -1516,20 +1529,15 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     [completions addObject:completion];
 }
 
-// A same-ID call deferred during a launch or restore may still be waiting
-// when the active request finishes. Include it before invoking app code.
-// Separately dispatched calls already own their own snapshots.
-- (NSArray<QONUserInfoCompletionHandler> *)takeIdentityCompletions:(NSString *)identityId
-                                                          attempt:(NSUInteger)attempt
-                                                         addingTo:(NSArray<QONUserInfoCompletionHandler> *)sent {
+- (NSArray<QONUserInfoCompletionHandler> *)finishIdentityCallbacks:(NSArray<QONUserInfoCompletionHandler> *)callbacks {
   @synchronized (self.remoteConfigManager) {
-    // A logout or newer attempt owns any calls deferred since the switch.
-    if (attempt != self.remoteConfigManager.userChangeAttempt) {
-      return sent;
+    // Switching users stops admission to this batch, not delivery to
+    // callers already in it. Never detach a newer request's callbacks.
+    if (self.activeIdentityCallbacks == callbacks) {
+      self.activeIdentityID = nil;
+      self.activeIdentityCallbacks = nil;
     }
-    NSArray *pending = self.pendingIdentityBlocks[identityId];
-    [self.pendingIdentityBlocks removeObjectForKey:identityId];
-    return pending.count ? [sent arrayByAddingObjectsFromArray:pending] : sent;
+    return [callbacks copy];
   }
 }
 

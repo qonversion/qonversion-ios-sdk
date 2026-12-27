@@ -482,6 +482,54 @@
   XCTAssertEqualObjects(results, (@[failure]));
 }
 
+- (void)checkDeferredCompletionBeforeSwitchWithLogout:(BOOL)logout {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  [self prepareIdentityAttempts:attempts];
+  NSMutableArray *results = [NSMutableArray new];
+  NSError *first = [NSError errorWithDomain:@"test" code:1 userInfo:nil];
+  NSError *next = [NSError errorWithDomain:@"test" code:2 userInfo:nil];
+  [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+    XCTAssertEqual(error, first);
+    [results addObject:@"sent"];
+  }];
+  _manager.launchingFinished = NO;
+  [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+    XCTAssertEqual(error, first);
+    [results addObject:@"deferred"];
+  }];
+  XCTAssertEqual(attempts.count, 1u);
+  if (logout) {
+    OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(YES);
+    [_manager logout];
+  } else {
+    _manager.launchingFinished = YES;
+    [_manager identify:@"other" completion:nil];
+  }
+  _manager.launchingFinished = NO;
+  [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+    XCTAssertEqual(error, next);
+    [results addObject:@"following"];
+  }];
+  XCTAssertEqual(results.count, 0u);
+  attempts.firstObject(nil, first);
+  XCTAssertEqualObjects(results, (@[@"sent", @"deferred"]));
+  if (!logout) {
+    attempts.lastObject(nil, [NSError errorWithDomain:@"test" code:3 userInfo:nil]);
+  }
+  _manager.launchingFinished = YES;
+  [_manager identify:@"same" completion:nil];
+  attempts.lastObject(nil, next);
+  XCTAssertEqualObjects(results, (@[@"sent", @"deferred", @"following"]));
+}
+
+- (void)testDeferredCompletionBeforeRealLogoutStaysWithItsAttempt {
+  [self checkDeferredCompletionBeforeSwitchWithLogout:YES];
+}
+
+- (void)testDeferredCompletionBeforeDifferentIdentifyStaysWithItsAttempt {
+  [self checkDeferredCompletionBeforeSwitchWithLogout:NO];
+}
+
 - (void)testAbandonedIdentityCannotTakeDeferredCompletionAfterLogout {
   NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
   [self prepareIdentityAttempts:attempts];
