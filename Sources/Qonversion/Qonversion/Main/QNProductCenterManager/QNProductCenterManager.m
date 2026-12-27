@@ -222,6 +222,10 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   return offerings;
 }
 
+- (BOOL)hasPendingIdentity {
+  return self.pendingIdentityUserID.length > 0;
+}
+
 - (BOOL)isUserStable {
   return self.launchingFinished && !self.identityInProgress && self.pendingIdentityUserID.length == 0 && !self.unhandledLogoutAvailable;
 }
@@ -266,12 +270,15 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   }
   
   [self addIdentityCompletion:identityId completion:completion];
-  NSUInteger attempt = [self.remoteConfigManager beginUserChange];
   self.pendingIdentityUserID = identityId;
   if (!self.launchingFinished || self.restoreInProgress) {
+    // A deferred identify does not supersede the only request that can
+    // still report a failure to Remote Config.
+    [self.remoteConfigManager clearUserChangeError];
     return;
   }
-  
+
+  NSUInteger attempt = [self.remoteConfigManager beginUserChange];
   self.identityInProgress = YES;
   if (self.launchError) {
     __block __weak QNProductCenterManager *weakSelf = self;
@@ -336,12 +343,8 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 }
 
 - (void)logout {
-  // A no-op logout cannot cancel an outstanding identify. Its waiters
-  // still need the result, including an error, from that attempt.
-  if (!self.identityInProgress) {
-    [self.remoteConfigManager beginUserChange];
-  }
   self.pendingIdentityUserID = nil;
+  [self.remoteConfigManager clearUserChangeError];
   BOOL isLogoutNeeded = [self.identityManager logoutIfNeeded];
   
   if (isLogoutNeeded) {

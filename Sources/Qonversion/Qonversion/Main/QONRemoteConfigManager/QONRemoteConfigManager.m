@@ -80,6 +80,12 @@ static NSString *const kEmptyContextKey = @"";
   }
 }
 
+- (void)clearUserChangeError {
+  @synchronized (self) {
+    self.userChangeError = nil;
+  }
+}
+
 - (NSUInteger)beginUserChange {
   @synchronized (self) {
     self.userChangeError = nil;
@@ -97,7 +103,7 @@ static NSString *const kEmptyContextKey = @"";
     // A failed identify leaves the identity pending for retry. A subsequent
     // read (including one started by a callback) has no outstanding request
     // to wait for until the next attempt.
-    self.userChangeError = [self.productCenterManager isUserStable] ? nil : error;
+    self.userChangeError = [self.productCenterManager hasPendingIdentity] ? error : nil;
     for (QONRemoteConfigLoadingState *state in self.loadingStates.allValues) {
       // Do not let a superseded evaluation mask an unrelated later failure.
       state.retryBaseline = nil;
