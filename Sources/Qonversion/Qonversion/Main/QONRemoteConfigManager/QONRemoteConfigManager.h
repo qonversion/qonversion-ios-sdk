@@ -22,6 +22,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong) QNUserPropertiesManager *userPropertiesManager;
 
 // An older identify failure must not complete reads waiting on a retry.
+@property (nonatomic, assign, readonly) NSUInteger userChangeAttempt;
 - (NSUInteger)beginUserChange;
 - (void)clearUserChangeError;
 - (void)userChangingRequestFailedWithError:(NSError *)error attempt:(NSUInteger)attempt;
@@ -34,6 +35,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)attachUserToRemoteConfiguration:(NSString *)remoteConfigurationId completion:(QONRemoteConfigurationAttachCompletionHandler)completion;
 - (void)detachUserFromRemoteConfiguration:(NSString *)remoteConfigurationId completion:(QONRemoteConfigurationAttachCompletionHandler)completion;
 - (void)userHasBeenChanged;
+// Detach the prior user's reads now. Invoke the returned block after logout,
+// outside the queue lock, once the new user is installed.
+- (dispatch_block_t)prepareForLogout;
 
 /**
  Marks every cached remote config stale so the next load fetches a fresh

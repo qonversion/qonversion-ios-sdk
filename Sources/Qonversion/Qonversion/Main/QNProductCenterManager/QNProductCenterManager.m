@@ -279,15 +279,19 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     return;
   }
   
-  [self addIdentityCompletion:identityId completion:completion];
   NSUInteger attempt;
+  NSArray<QONUserInfoCompletionHandler> *completions;
   @synchronized (self.remoteConfigManager) {
+    [self addIdentityCompletion:identityId completion:completion];
     self.pendingIdentityUserID = identityId;
     if (!self.launchingFinished || self.restoreInProgress) {
       // A deferred identify must not supersede the only active attempt.
       return;
     }
+    // Only deferred calls share a queue. Once dispatched, an attempt owns
+    // its callbacks even if another identify for the same ID starts.
     attempt = [self.remoteConfigManager beginUserChange];
+    completions = [self takeIdentityCompletions:identityId attempt:attempt addingTo:@[]];
   }
   self.identityInProgress = YES;
   if (self.launchError) {
@@ -295,29 +299,34 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
     [weakSelf launch:QONRequestTriggerIdentify completion:^(QONLaunchResult * _Nullable result, NSError * _Nullable error) {
       if (error) {
+        NSArray *callbacks = [weakSelf takeIdentityCompletions:identityId attempt:attempt addingTo:completions];
         weakSelf.identityInProgress = NO;
         [weakSelf executeEntitlementsBlocksWithError:error];
         [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error attempt:attempt];
+        [weakSelf fireIdentityError:error completions:callbacks];
       } else {
-        [weakSelf processIdentity:identityId remoteConfigAttempt:attempt];
+        [weakSelf processIdentity:identityId remoteConfigAttempt:attempt completions:completions];
       }
     }];
   } else {
-    [self processIdentity:identityId remoteConfigAttempt:attempt];
+    [self processIdentity:identityId remoteConfigAttempt:attempt completions:completions];
   }
 }
 
-- (void)processIdentity:(NSString *)identityId remoteConfigAttempt:(NSUInteger)attempt {
+- (void)processIdentity:(NSString *)identityId
+    remoteConfigAttempt:(NSUInteger)attempt
+            completions:(NSArray<QONUserInfoCompletionHandler> *)completions {
   NSString *currentUserID = [self.userInfoService obtainUserID];
   
   __block __weak QNProductCenterManager *weakSelf = self;
   [self.identityManager identify:identityId completion:^(NSString *result, NSError * _Nullable error) {
+    NSArray *callbacks = [weakSelf takeIdentityCompletions:identityId attempt:attempt addingTo:completions];
     weakSelf.identityInProgress = NO;
     
     if (error) {
       [weakSelf executeEntitlementsBlocksWithError:error];
       [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error attempt:attempt];
-      [weakSelf fireIdentityError:error identityId:identityId];
+      [weakSelf fireIdentityError:error completions:callbacks];
       return;
     }
     
@@ -335,7 +344,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       // pre-identify evaluation and orphaned by the cache-hit path.
       [weakSelf.remoteConfigManager invalidateRemoteConfigsCache];
       [weakSelf handlePendingRequests:nil];
-      [weakSelf fireIdentitySuccess:identityId];
+      [weakSelf fireIdentitySuccess:callbacks];
     } else {
       [[QNAPIClient shared] setUserID:result];
       [weakSelf.remoteConfigManager userHasBeenChanged];
@@ -343,9 +352,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       [weakSelf resetActualPermissionsCache];
       [weakSelf launchWithTrigger:QONRequestTriggerIdentify completion:^(QONLaunchResult * _Nonnull result, NSError * _Nullable error) {
         if (error) {
-          [weakSelf fireIdentityError:error identityId:identityId];
+          [weakSelf fireIdentityError:error completions:callbacks];
         } else {
-          [weakSelf fireIdentitySuccess:identityId];
+          [weakSelf fireIdentitySuccess:callbacks];
         }
       }];
     }
@@ -353,17 +362,25 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 }
 
 - (void)logout {
-  self.pendingIdentityUserID = nil;
   BOOL isLogoutNeeded = [self.identityManager logoutIfNeeded];
-  
+  dispatch_block_t cancelReads = nil;
+  @synchronized (self.remoteConfigManager) {
+    self.pendingIdentityUserID = nil;
+    if (isLogoutNeeded) {
+      self.unhandledLogoutAvailable = YES;
+      cancelReads = [self.remoteConfigManager prepareForLogout];
+    }
+  }
+
   if (isLogoutNeeded) {
     [self.userInfoService storeCustomIdentityUserID:nil];
-    self.unhandledLogoutAvailable = YES;
-    [self.remoteConfigManager userHasBeenChanged];
     NSString *userID = [self.userInfoService obtainUserID];
     [[QNAPIClient shared] setUserID:userID];
-    
     [self resetActualPermissionsCache];
+    // Application code may immediately issue reads for the new user.
+    if (cancelReads) {
+      cancelReads();
+    }
   }
 }
 
@@ -1499,12 +1516,27 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     [completions addObject:completion];
 }
 
-- (void)fireIdentitySuccess:(NSString *)identityId {
-    NSMutableArray *completions = self.pendingIdentityBlocks[identityId];
-    if (!completions) {
+// A same-ID call deferred during a launch or restore may still be waiting
+// when the active request finishes. Include it before invoking app code.
+// Separately dispatched calls already own their own snapshots.
+- (NSArray<QONUserInfoCompletionHandler> *)takeIdentityCompletions:(NSString *)identityId
+                                                          attempt:(NSUInteger)attempt
+                                                         addingTo:(NSArray<QONUserInfoCompletionHandler> *)sent {
+  @synchronized (self.remoteConfigManager) {
+    // A logout or newer attempt owns any calls deferred since the switch.
+    if (attempt != self.remoteConfigManager.userChangeAttempt) {
+      return sent;
+    }
+    NSArray *pending = self.pendingIdentityBlocks[identityId];
+    [self.pendingIdentityBlocks removeObjectForKey:identityId];
+    return pending.count ? [sent arrayByAddingObjectsFromArray:pending] : sent;
+  }
+}
+
+- (void)fireIdentitySuccess:(NSArray<QONUserInfoCompletionHandler> *)completions {
+    if (!completions.count) {
         return;
     }
-    self.pendingIdentityBlocks[identityId] = nil;
 
     [self userInfo:^(QONUser * _Nullable user, NSError * _Nullable error) {
         for (QONUserInfoCompletionHandler completion in completions) {
@@ -1513,12 +1545,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     }];
 }
 
-- (void)fireIdentityError:(NSError * _Nullable)error identityId:(NSString *)identityId {
-    NSMutableArray *completions = self.pendingIdentityBlocks[identityId];
-    if (!completions) {
-        return;
-    }
-    self.pendingIdentityBlocks[identityId] = nil;
+- (void)fireIdentityError:(NSError *)error completions:(NSArray<QONUserInfoCompletionHandler> *)completions {
     for (QONUserInfoCompletionHandler completion in completions) {
         run_block_on_main(completion, nil, error);
     }

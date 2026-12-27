@@ -22,6 +22,17 @@
 
 static NSString *const kEmptyContextKey = @"";
 
+// Identify the SDK's own cancellation by instance. A transport cancellation
+// during an ordinary retry still permits the original evaluation.
+static NSError *LogoutCancellationError(void) {
+  static NSError *error;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil];
+  });
+  return error;
+}
+
 @interface QONRemoteConfigManager ()
 
 @property (nonatomic, strong) NSMutableDictionary<NSString *, QONRemoteConfigLoadingState *> *loadingStates;
@@ -98,34 +109,49 @@ static NSString *const kEmptyContextKey = @"";
   }
 }
 
-- (void)userChangingRequestFailedWithError:(NSError *)error attempt:(NSUInteger)attempt {
+// Called under the queue lock. The returned delivery owns both snapshots
+// and must run outside the lock, after the transition is complete.
+- (dispatch_block_t)takePendingReadsWithError:(NSError *)error {
   NSMutableArray<QONRemoteConfigCompletionHandler> *singles = [NSMutableArray new];
-  NSArray<QONRemoteConfigListRequestData *> *lists;
+  for (QONRemoteConfigLoadingState *state in self.loadingStates.allValues) {
+    state.retryBaseline = nil;
+    [singles addObjectsFromArray:state.completions];
+    [state.completions removeAllObjects];
+  }
+  NSArray<QONRemoteConfigListRequestData *> *lists = [self.listRequests copy];
+  [self.listRequests removeAllObjects];
+  return ^{
+    for (QONRemoteConfigCompletionHandler completion in singles) {
+      completion(nil, error);
+    }
+    for (QONRemoteConfigListRequestData *request in lists) {
+      request.completion(nil, error);
+    }
+  };
+}
+
+- (dispatch_block_t)prepareForLogout {
+  @synchronized (self) {
+    ++_userChangeAttempt;
+    self.userChangeError = nil;
+    dispatch_block_t cancel = [self takePendingReadsWithError:LogoutCancellationError()];
+    [self userHasBeenChanged];
+    return cancel;
+  }
+}
+
+- (void)userChangingRequestFailedWithError:(NSError *)error attempt:(NSUInteger)attempt {
+  dispatch_block_t deliver;
   @synchronized (self) {
     if (attempt != self.userChangeAttempt) {
       return;
     }
     // A failed identify leaves the identity pending for retry. A subsequent
-    // read (including one started by a callback) has no outstanding request
-    // to wait for until the next attempt.
+    // read has no outstanding request to wait for until the next attempt.
     self.userChangeError = [self.productCenterManager hasPendingIdentity] ? error : nil;
-    for (QONRemoteConfigLoadingState *state in self.loadingStates.allValues) {
-      // Do not let a superseded evaluation mask an unrelated later failure.
-      state.retryBaseline = nil;
-      [singles addObjectsFromArray:state.completions];
-      [state.completions removeAllObjects];
-    }
-    lists = [self.listRequests copy];
-    [self.listRequests removeAllObjects];
+    deliver = [self takePendingReadsWithError:error];
   }
-
-  // Detach both queues before any callback can start a new identify.
-  for (QONRemoteConfigCompletionHandler completion in singles) {
-    completion(nil, error);
-  }
-  for (QONRemoteConfigListRequestData *request in lists) {
-    request.completion(nil, error);
-  }
+  deliver();
 }
 
 // Public cache invalidation seam (DEV-1236 B4). Deliberately synchronous on
@@ -206,7 +232,7 @@ static NSString *const kEmptyContextKey = @"";
     // completion queued while the user was unstable meets a warm cache on
     // replay) — drain them together with the direct caller, or they never
     // fire at all.
-    [self executeRemoteConfigCompletionsWithContextKey:contextKey remoteConfig:cachedConfig error:nil];
+    [self executeRemoteConfigCompletionsForState:loadingState remoteConfig:cachedConfig error:nil];
     return completion(cachedConfig, nil);
   }
   
@@ -256,11 +282,11 @@ static NSString *const kEmptyContextKey = @"";
       // A failed retry of a superseded load degrades to the baseline — a
       // real user-specific evaluation seconds old — for everyone, including
       // callers who joined during the retry window.
-      [self executeRemoteConfigCompletionsWithContextKey:contextKey remoteConfig:baseline error:nil];
+      [self executeRemoteConfigCompletionsForState:loadingState remoteConfig:baseline error:nil];
       completion(baseline, nil);
       return;
     }
-    [self executeRemoteConfigCompletionsWithContextKey:contextKey remoteConfig:nil error:error];
+    [self executeRemoteConfigCompletionsForState:loadingState remoteConfig:nil error:error];
     completion(nil, error);
     return;
   }
@@ -275,7 +301,7 @@ static NSString *const kEmptyContextKey = @"";
     QONRemoteConfig *baseline = loadingState.retryBaseline;
     loadingState.retryBaseline = nil;
     QONRemoteConfig *result = baseline ?: remoteConfig;
-    [self executeRemoteConfigCompletionsWithContextKey:contextKey remoteConfig:result error:nil];
+    [self executeRemoteConfigCompletionsForState:loadingState remoteConfig:result error:nil];
     completion(result, nil);
     return;
   }
@@ -314,16 +340,19 @@ static NSString *const kEmptyContextKey = @"";
     NSArray<QONRemoteConfigCompletionHandler> *waiters = [self takeCompletions:loadingState];
     QONRemoteConfig *baseline = remoteConfig;
     QONRemoteConfigCompletionHandler deliverToAll = ^(QONRemoteConfig * _Nullable freshConfig, NSError * _Nullable retryError) {
-      QONRemoteConfig *result = freshConfig ?: baseline;
+      // A retry queued across logout must not revive the old user's baseline.
+      BOOL cancelled = retryError && retryError == LogoutCancellationError();
+      QONRemoteConfig *result = cancelled ? nil : (freshConfig ?: baseline);
+      NSError *errorToDeliver = cancelled ? retryError : nil;
       for (QONRemoteConfigCompletionHandler waiter in waiters) {
-        waiter(result, nil);
+        waiter(result, errorToDeliver);
       }
-      completion(result, nil);
+      completion(result, errorToDeliver);
     };
     [self obtainRemoteConfigWithContextKey:contextKey completion:deliverToAll];
     return;
   }
-  [self executeRemoteConfigCompletionsWithContextKey:contextKey remoteConfig:remoteConfig error:nil];
+  [self executeRemoteConfigCompletionsForState:loadingState remoteConfig:remoteConfig error:nil];
   completion(remoteConfig, nil);
 }
 
@@ -440,8 +469,10 @@ static NSString *const kEmptyContextKey = @"";
   }
 }
 
-- (void)executeRemoteConfigCompletionsWithContextKey:(NSString *)contextKey remoteConfig:(QONRemoteConfig *)remoteConfig error:(NSError *)error {
-  NSArray *completions = [self takeCompletions:[self loadingStateForContextKey:contextKey]];
+// A late load may only drain its own state. The same key can already
+// belong to a different user in the current map.
+- (void)executeRemoteConfigCompletionsForState:(QONRemoteConfigLoadingState *)state remoteConfig:(QONRemoteConfig *)remoteConfig error:(NSError *)error {
+  NSArray *completions = [self takeCompletions:state];
   for (QONRemoteConfigCompletionHandler completion in completions) {
     completion(remoteConfig, error);
   }

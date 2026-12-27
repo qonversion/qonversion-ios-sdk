@@ -14,7 +14,7 @@
 #import "QONRequestTrigger.h"
 
 /*
- * Contract tests for -[QNProductCenterManager processIdentity:remoteConfigAttempt:].
+ * Contract tests for -[QNProductCenterManager processIdentity:remoteConfigAttempt:completions:].
  *
  * NOTE: these tests pin the behaviour of the host-driven
  * `Qonversion.identify(userID:)` path only. They are NOT part of the Web 2 App
@@ -35,7 +35,7 @@
  * defers or skips the launch step, identify-based user switching silently
  * breaks — these tests fail CI in that case.
  *
- * Source of truth: -[QNProductCenterManager processIdentity:remoteConfigAttempt:].
+ * Source of truth: -[QNProductCenterManager processIdentity:remoteConfigAttempt:completions:].
  */
 
 @interface QNProductCenterManager (IdentifyContractPrivate)
@@ -46,7 +46,7 @@
 @property (nonatomic, assign) BOOL launchingFinished;
 @property (nonatomic, assign) BOOL identityInProgress;
 
-- (void)processIdentity:(NSString *)identityId remoteConfigAttempt:(NSUInteger)attempt;
+- (void)processIdentity:(NSString *)identityId remoteConfigAttempt:(NSUInteger)attempt completions:(NSArray<QONUserInfoCompletionHandler> *)completions;
 - (void)resetActualPermissionsCache;
 
 @end
@@ -125,7 +125,7 @@
   OCMExpect([_partialManagerMock launchWithTrigger:QONRequestTriggerIdentify completion:[OCMArg any]]);
 
   // When
-  [_partialManagerMock processIdentity:identityId remoteConfigAttempt:1];
+  [_partialManagerMock processIdentity:identityId remoteConfigAttempt:1 completions:@[]];
 
   // Then
   OCMVerify([_mockClient setUserID:mergedUid]);
@@ -152,7 +152,7 @@
   OCMReject([_partialManagerMock launchWithTrigger:QONRequestTriggerIdentify completion:[OCMArg any]]);
 
   // When
-  [_partialManagerMock processIdentity:identityId remoteConfigAttempt:1];
+  [_partialManagerMock processIdentity:identityId remoteConfigAttempt:1 completions:@[]];
 
   // Then — if either rejected call fired, OCMReject already failed the test.
   OCMVerifyAll(_partialManagerMock);
@@ -176,7 +176,7 @@
   OCMReject([_mockClient setUserID:[OCMArg any]]);
 
   // When
-  [_partialManagerMock processIdentity:identityId remoteConfigAttempt:1];
+  [_partialManagerMock processIdentity:identityId remoteConfigAttempt:1 completions:@[]];
 
   // Then
   OCMVerifyAll(_partialManagerMock);

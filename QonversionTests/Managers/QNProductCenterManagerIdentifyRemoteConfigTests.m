@@ -14,6 +14,9 @@
 #import "QNLocalStorage.h"
 #import "QONFallbackService.h"
 #import "QONRemoteConfigManager.h"
+#import "QONRemoteConfigService.h"
+#import "QONRemoteConfig.h"
+#import "QNUserPropertiesManager.h"
 
 /*
  * Contract tests for the same-uid identify -> remote config cache
@@ -37,7 +40,7 @@
 @property (nonatomic, assign) BOOL launchingFinished;
 @property (nonatomic, strong) NSError *launchError;
 
-- (void)processIdentity:(NSString *)identityId remoteConfigAttempt:(NSUInteger)attempt;
+- (void)processIdentity:(NSString *)identityId remoteConfigAttempt:(NSUInteger)attempt completions:(NSArray<QONUserInfoCompletionHandler> *)completions;
 
 @end
 
@@ -48,6 +51,7 @@
 @property (nonatomic, strong) id mockIdentityManager;
 @property (nonatomic, strong) id mockRemoteConfigManager;
 @property (nonatomic, strong) QNProductCenterManager *manager;
+@property (nonatomic, copy) QONRemoteConfigCompletionHandler loadReply;
 
 @end
 
@@ -101,7 +105,7 @@
 
   // When - launchingFinished stays NO, so handlePendingRequests: returns
   // early and fireIdentitySuccess no-ops on the empty pending blocks
-  [_manager processIdentity:identityId remoteConfigAttempt:1];
+  [_manager processIdentity:identityId remoteConfigAttempt:1 completions:@[]];
 
   // Then - deleting the invalidation call in the same-uid branch fails here
   OCMVerify([_mockRemoteConfigManager invalidateRemoteConfigsCache]);
@@ -129,7 +133,7 @@
   });
 
   // When
-  [_manager processIdentity:identityId remoteConfigAttempt:1];
+  [_manager processIdentity:identityId remoteConfigAttempt:1 completions:@[]];
 
   // Then - the replay must observe an already-invalidated cache; the reversed
   // order serves queued completions the pre-identify evaluation and orphans
@@ -149,7 +153,7 @@
   OCMReject([_mockRemoteConfigManager userHasBeenChanged]);
 
   // When
-  [_manager processIdentity:identityId remoteConfigAttempt:1];
+  [_manager processIdentity:identityId remoteConfigAttempt:1 completions:@[]];
 
   // Then - the error is propagated to the RC manager without cache changes
   OCMVerify([_mockRemoteConfigManager userChangingRequestFailedWithError:identityError attempt:1]);
@@ -271,7 +275,10 @@
     [invocation getArgument:&completion atIndex:3];
     reply = [completion copy];
   });
-  [_manager identify:@"external" completion:nil];
+  NSMutableArray *identityErrors = [NSMutableArray new];
+  [_manager identify:@"external" completion:^(QONUser *user, NSError *error) {
+    [identityErrors addObject:error];
+  }];
   NSMutableArray *results = [NSMutableArray new];
   [configs obtainRemoteConfigList:^(QONRemoteConfigList *result, NSError *error) {
     XCTAssertNil(result);
@@ -283,6 +290,7 @@
     reply(nil, failure);
   }
   XCTAssertEqualObjects(results, (@[failure]));
+  XCTAssertEqualObjects(identityErrors, (@[failure]));
   XCTAssertEqual(attempts.count, 0u);
   [partial stopMocking];
 }
@@ -409,6 +417,198 @@
   NSError *next = [NSError errorWithDomain:@"test" code:18 userInfo:nil];
   attempts.lastObject(nil, next);
   XCTAssertEqualObjects(results, (@[failure, next, next, next]));
+}
+
+- (void)testListCallbackRetryOfSameIdentityKeepsItsOwnCompletion {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  QONRemoteConfigManager *configs = [self prepareIdentityAttempts:attempts];
+  NSError *first = [NSError errorWithDomain:@"test" code:1 userInfo:nil];
+  NSError *second = [NSError errorWithDomain:@"test" code:2 userInfo:nil];
+  NSMutableArray *original = [NSMutableArray new];
+  NSMutableArray *retry = [NSMutableArray new];
+  [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+    XCTAssertNil(user);
+    [original addObject:error];
+  }];
+  [configs obtainRemoteConfigList:^(QONRemoteConfigList *result, NSError *error) {
+    XCTAssertEqual(error, first);
+    [self.manager identify:@"same" completion:^(QONUser *user, NSError *retryError) {
+      XCTAssertNil(user);
+      [retry addObject:retryError];
+    }];
+  }];
+  attempts.firstObject(nil, first);
+  XCTAssertEqualObjects(original, (@[first]));
+  XCTAssertEqual(attempts.count, 2u);
+  XCTAssertEqual(retry.count, 0u);
+  attempts.lastObject(nil, second);
+  XCTAssertEqualObjects(original, (@[first]));
+  XCTAssertEqualObjects(retry, (@[second]));
+}
+
+- (void)testOverlappingSameIdentityAttemptsCompleteIndependently {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  [self prepareIdentityAttempts:attempts];
+  NSMutableArray *errors = [NSMutableArray new];
+  for (NSUInteger i = 0; i < 2; i++) {
+    [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+      XCTAssertEqual(error.code, (NSInteger)i);
+      [errors addObject:@(error.code)];
+    }];
+  }
+  XCTAssertEqual(attempts.count, 2u);
+  attempts.lastObject(nil, [NSError errorWithDomain:@"test" code:1 userInfo:nil]);
+  XCTAssertEqualObjects(errors, (@[@1]));
+  attempts.firstObject(nil, [NSError errorWithDomain:@"test" code:0 userInfo:nil]);
+  XCTAssertEqualObjects(errors, (@[@1, @0]));
+}
+
+- (void)testDeferredCallForTheSameIdentityStillJoinsTheActiveResult {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  [self prepareIdentityAttempts:attempts];
+  NSMutableArray *results = [NSMutableArray new];
+  [_manager identify:@"same" completion:nil];
+  _manager.launchingFinished = NO;
+  [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+    [results addObject:error];
+  }];
+  _manager.launchingFinished = YES;
+  XCTAssertEqual(attempts.count, 1u);
+  NSError *failure = [NSError errorWithDomain:@"test" code:1 userInfo:nil];
+  attempts.firstObject(nil, failure);
+  XCTAssertEqualObjects(results, (@[failure]));
+  [_manager identify:@"same" completion:nil];
+  attempts.lastObject(nil, [NSError errorWithDomain:@"test" code:2 userInfo:nil]);
+  XCTAssertEqualObjects(results, (@[failure]));
+}
+
+- (void)testAbandonedIdentityCannotTakeDeferredCompletionAfterLogout {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  [self prepareIdentityAttempts:attempts];
+  OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(YES);
+  [_manager identify:@"same" completion:nil];
+  [_manager logout];
+  _manager.launchingFinished = NO;
+  NSMutableArray *results = [NSMutableArray new];
+  [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+    [results addObject:error];
+  }];
+  attempts.firstObject(nil, [NSError errorWithDomain:@"test" code:1 userInfo:nil]);
+  XCTAssertEqual(results.count, 0u);
+  _manager.launchingFinished = YES;
+  [_manager identify:@"same" completion:nil];
+  NSError *next = [NSError errorWithDomain:@"test" code:2 userInfo:nil];
+  attempts.lastObject(nil, next);
+  XCTAssertEqualObjects(results, (@[next]));
+}
+
+- (void)testRealLogoutSeparatesPendingReadsFromNextUser {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  QONRemoteConfigManager *configs = [self prepareIdentityAttempts:attempts];
+  OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(YES);
+  NSMutableArray<NSError *> *before = [NSMutableArray new];
+  NSMutableArray<NSError *> *after = [NSMutableArray new];
+  void (^enqueue)(NSMutableArray *) = ^(NSMutableArray *errors) {
+    [configs obtainRemoteConfigWithContextKey:@"single" completion:^(QONRemoteConfig *result, NSError *error) {
+      XCTAssertNil(result);
+      [errors addObject:error];
+    }];
+    QONRemoteConfigListCompletionHandler list = ^(QONRemoteConfigList *result, NSError *error) {
+      XCTAssertNil(result);
+      [errors addObject:error];
+    };
+    [configs obtainRemoteConfigListWithContextKeys:@[@"selected"] includeEmptyContextKey:NO completion:list];
+    [configs obtainRemoteConfigList:list];
+  };
+  [_manager identify:@"old" completion:nil];
+  enqueue(before);
+  XCTAssertEqual(before.count, 0u);
+  [_manager logout];
+  XCTAssertEqual(before.count, 3u);
+  for (NSError *error in before) {
+    XCTAssertEqualObjects(error.domain, NSURLErrorDomain);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+  }
+  enqueue(after);
+  attempts.firstObject(nil, [NSError errorWithDomain:@"test" code:1 userInfo:nil]);
+  XCTAssertEqual(after.count, 0u);
+  [_manager identify:@"new" completion:nil];
+  NSError *next = [NSError errorWithDomain:@"test" code:2 userInfo:nil];
+  attempts.lastObject(nil, next);
+  XCTAssertEqualObjects(after, (@[next, next, next]));
+  XCTAssertEqual(before.count, 3u);
+}
+
+- (id)stubLoadForConfigs:(QONRemoteConfigManager *)configs {
+  id service = OCMClassMock([QONRemoteConfigService class]);
+  id properties = OCMClassMock([QNUserPropertiesManager class]);
+  configs.remoteConfigService = service;
+  configs.userPropertiesManager = properties;
+  OCMStub([properties forceSendProperties:[OCMArg invokeBlock]]);
+  __weak typeof(self) weakSelf = self;
+  OCMStub([service loadRemoteConfig:@"key" completion:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained QONRemoteConfigCompletionHandler completion;
+    [invocation getArgument:&completion atIndex:3];
+    weakSelf.loadReply = completion;
+  });
+  return service;
+}
+
+- (void)testLogoutCancelsQueuedRetryWithoutServingPriorEvaluation {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  QONRemoteConfigManager *configs = [self prepareIdentityAttempts:attempts];
+  OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(YES);
+  id service = [self stubLoadForConfigs:configs];
+  __block NSUInteger calls = 0;
+  [configs obtainRemoteConfigWithContextKey:@"key" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertNil(config);
+    XCTAssertEqualObjects(error.domain, NSURLErrorDomain);
+    XCTAssertEqual(error.code, NSURLErrorCancelled);
+    calls++;
+  }];
+  [configs invalidateRemoteConfigsCache];
+  [_manager identify:@"old" completion:nil];
+  XCTAssertNotNil(self.loadReply);
+  if (self.loadReply) {
+    self.loadReply(OCMClassMock([QONRemoteConfig class]), nil);
+  }
+  XCTAssertEqual(calls, 0u);
+  [_manager logout];
+  XCTAssertEqual(calls, 1u);
+  attempts.firstObject(nil, [NSError errorWithDomain:@"test" code:1 userInfo:nil]);
+  XCTAssertEqual(calls, 1u);
+  [(id)configs.userPropertiesManager stopMocking];
+  [service stopMocking];
+}
+
+- (void)testOldLoadCannotDrainTheSameKeyAfterLogout {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  QONRemoteConfigManager *configs = [self prepareIdentityAttempts:attempts];
+  OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(YES);
+  id service = [self stubLoadForConfigs:configs];
+  NSMutableArray *original = [NSMutableArray new];
+  NSMutableArray *following = [NSMutableArray new];
+  [configs obtainRemoteConfigWithContextKey:@"key" completion:^(QONRemoteConfig *config, NSError *error) {
+    [original addObject:error];
+  }];
+  [_manager identify:@"old" completion:nil];
+  [_manager logout];
+  [configs obtainRemoteConfigWithContextKey:@"key" completion:^(QONRemoteConfig *config, NSError *error) {
+    [following addObject:error];
+  }];
+  NSError *loadError = [NSError errorWithDomain:@"test" code:400 userInfo:nil];
+  XCTAssertNotNil(self.loadReply);
+  if (self.loadReply) {
+    self.loadReply(nil, loadError);
+  }
+  XCTAssertEqualObjects(original, (@[loadError]));
+  XCTAssertEqual(following.count, 0u);
+  [_manager identify:@"new" completion:nil];
+  NSError *next = [NSError errorWithDomain:@"test" code:2 userInfo:nil];
+  attempts.lastObject(nil, next);
+  XCTAssertEqualObjects(following, (@[next]));
+  [(id)configs.userPropertiesManager stopMocking];
+  [service stopMocking];
 }
 
 @end
