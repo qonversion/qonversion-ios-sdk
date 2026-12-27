@@ -21,7 +21,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, strong) QNProductCenterManager *productCenterManager;
 @property (nonatomic, strong) QNUserPropertiesManager *userPropertiesManager;
 
+// An older identify failure must not complete reads waiting on a retry.
+- (NSUInteger)beginUserChange;
+- (void)clearUserChangeError;
+// Compatibility notification for the current user-change attempt.
 - (void)userChangingRequestFailedWithError:(NSError *)error;
+- (void)userChangingRequestFailedWithError:(NSError *)error attempt:(NSUInteger)attempt;
 - (void)handlePendingRequests;
 - (void)obtainRemoteConfigWithContextKey:(NSString * _Nullable)contextKey completion:(QONRemoteConfigCompletionHandler)completion;
 - (void)obtainRemoteConfigListWithContextKeys:(NSArray<NSString *> *)contextKeys includeEmptyContextKey:(BOOL)includeEmptyContextKey completion:(QONRemoteConfigListCompletionHandler)completion;
@@ -31,6 +36,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)attachUserToRemoteConfiguration:(NSString *)remoteConfigurationId completion:(QONRemoteConfigurationAttachCompletionHandler)completion;
 - (void)detachUserFromRemoteConfiguration:(NSString *)remoteConfigurationId completion:(QONRemoteConfigurationAttachCompletionHandler)completion;
 - (void)userHasBeenChanged;
+// Detach the prior user's reads now. Invoke the returned block after logout,
+// outside the queue lock, once the new user is installed.
+- (dispatch_block_t)prepareForLogout;
 
 /**
  Marks every cached remote config stale so the next load fetches a fresh

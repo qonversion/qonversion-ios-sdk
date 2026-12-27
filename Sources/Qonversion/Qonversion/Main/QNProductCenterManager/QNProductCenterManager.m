@@ -35,6 +35,16 @@ static NSString * const kLaunchResult = @"qonversion.launch.result";
 static NSString * const kLaunchResultTimeStamp = @"qonversion.launch.result.timestamp";
 static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.suite";
 
+// The marker controls replay, independently of callback ownership.
+// Only an independent dispatch must wait for its own reply as well as
+// an overlapping successful store of the same identity.
+typedef NS_ENUM(NSUInteger, QNPendingIdentityState) {
+  QNPendingIdentityDeferred,
+  QNPendingIdentityDispatched,
+  QNPendingIdentityStoredAwaitingReply,
+  QNPendingIdentityJoinedOrFailed,
+};
+
 @interface QNProductCenterManager() <QNStoreKitServiceDelegate>
 
 @property (nonatomic, strong) id<QONDeferredPurchasesListener> deferredPurchasesListener;
@@ -75,6 +85,13 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 @property (nonatomic, assign) BOOL identityInProgress;
 @property (nonatomic, assign) BOOL unhandledLogoutAvailable;
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
+@property (nonatomic, assign) QNPendingIdentityState pendingIdentityState;
+@property (nonatomic, assign) NSUInteger identityLogoutGeneration;
+// Each dispatch retains its own batch. The per-ID entry controls admission
+// only, so another ID cannot close it and a newer same-ID dispatch replaces it.
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QONUserInfoCompletionHandler> *> *joinableIdentityCallbacks;
+// Validate an identity read against batch closure without locking storage.
+@property (nonatomic, assign) NSUInteger identityAdmissionGeneration;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QONUserInfoCompletionHandler> *> *pendingIdentityBlocks;
 
 @end
@@ -222,6 +239,21 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   return offerings;
 }
 
+// An identify error belongs to this pending identity only. Reset it on
+// every transition, including a retry of the same ID and a late success.
+// Use the same lock as RC queue admission and failure delivery.
+- (void)setPendingIdentityUserID:(NSString *)pendingIdentityUserID {
+  @synchronized (self.remoteConfigManager) {
+    _pendingIdentityUserID = [pendingIdentityUserID copy];
+    _pendingIdentityState = QNPendingIdentityDeferred;
+    [self.remoteConfigManager clearUserChangeError];
+  }
+}
+
+- (BOOL)hasPendingIdentity {
+  return self.pendingIdentityUserID.length > 0;
+}
+
 - (BOOL)isUserStable {
   return self.launchingFinished && !self.identityInProgress && self.pendingIdentityUserID.length == 0 && !self.unhandledLogoutAvailable;
 }
@@ -256,57 +288,150 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
 - (void)identify:(NSString *)identityId completion:(nullable QONUserInfoCompletionHandler)completion {
   self.unhandledLogoutAvailable = NO;
-  
-  NSString *currentIdentityId = [self.userInfoService obtainCustomIdentityUserID];
-  if ([currentIdentityId isEqualToString:identityId]) {
+
+  NSUInteger attempt = 0;
+  NSArray<QONUserInfoCompletionHandler> *completions = nil;
+  BOOL useCurrentIdentity = NO;
+  while (YES) {
+    NSUInteger generation;
+    @synchronized (self.remoteConfigManager) {
+      generation = self.identityAdmissionGeneration;
+    }
+    NSString *currentIdentityId = [self.userInfoService obtainCustomIdentityUserID];
+    @synchronized (self.remoteConfigManager) {
+      // Storage is read outside the queue lock. If a response closed its
+      // batch meanwhile, the old ID must not create an orphaned pending call.
+      if (generation != self.identityAdmissionGeneration) {
+        continue;
+      }
+      BOOL deferred = !self.launchingFinished || self.restoreInProgress;
+      // Storage may already expose the new ID before its write returns.
+      // Deferred callers still belong to this batch until it closes.
+      NSMutableArray<QONUserInfoCompletionHandler> *joinableCallbacks = self.joinableIdentityCallbacks[identityId];
+      if (deferred && joinableCallbacks) {
+        BOOL stored = [currentIdentityId isEqualToString:identityId];
+        self.pendingIdentityUserID = stored ? nil : identityId;
+        if (!stored) {
+          self.pendingIdentityState = QNPendingIdentityJoinedOrFailed;
+        }
+        if (completion) {
+          [joinableCallbacks addObject:completion];
+        }
+        return;
+      }
+      if ([currentIdentityId isEqualToString:identityId]) {
+        useCurrentIdentity = YES;
+        break;
+      }
+      self.pendingIdentityUserID = identityId;
+      if (deferred) {
+        [self addIdentityCompletion:identityId completion:completion];
+        return;
+      }
+      [self addIdentityCompletion:identityId completion:completion];
+      NSMutableArray *callbacks = [self takeDeferredIdentityCallbacks:identityId] ?: [NSMutableArray new];
+      // Also support bare init with injected services. All map access uses
+      // the RC lock, including this lazy initialization.
+      if (!self.joinableIdentityCallbacks) {
+        self.joinableIdentityCallbacks = [NSMutableDictionary new];
+      }
+      self.joinableIdentityCallbacks[identityId] = callbacks;
+      self.pendingIdentityState = QNPendingIdentityDispatched;
+      completions = callbacks;
+      attempt = [self.remoteConfigManager beginUserChange];
+      break;
+    }
+  }
+  if (useCurrentIdentity) {
     if (completion) {
       [self userInfo:completion];
     }
     return;
   }
-  
-  [self addIdentityCompletion:identityId completion:completion];
-  self.pendingIdentityUserID = identityId;
-  if (!self.launchingFinished || self.restoreInProgress) {
-    return;
-  }
-  
   self.identityInProgress = YES;
   if (self.launchError) {
     __block __weak QNProductCenterManager *weakSelf = self;
 
     [weakSelf launch:QONRequestTriggerIdentify completion:^(QONLaunchResult * _Nullable result, NSError * _Nullable error) {
       if (error) {
+        NSArray *callbacks = [weakSelf finishIdentityCallbacks:completions identity:identityId];
         weakSelf.identityInProgress = NO;
         [weakSelf executeEntitlementsBlocksWithError:error];
-        [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error];
+        [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error attempt:attempt];
+        [weakSelf fireIdentityError:error completions:callbacks];
       } else {
-        [weakSelf processIdentity:identityId];
+        [weakSelf processIdentity:identityId remoteConfigAttempt:attempt completions:completions];
       }
     }];
   } else {
-    [self processIdentity:identityId];
+    [self processIdentity:identityId remoteConfigAttempt:attempt completions:completions];
   }
 }
 
-- (void)processIdentity:(NSString *)identityId {
+- (void)processIdentity:(NSString *)identityId
+    remoteConfigAttempt:(NSUInteger)attempt
+            completions:(NSArray<QONUserInfoCompletionHandler> *)completions {
+  // Bind the response to the login that issued the identity request,
+  // even when a newer same-ID request has replaced its joinable batch.
+  NSUInteger logoutGeneration;
+  @synchronized (self.remoteConfigManager) {
+    logoutGeneration = self.identityLogoutGeneration;
+  }
   NSString *currentUserID = [self.userInfoService obtainUserID];
   
   __block __weak QNProductCenterManager *weakSelf = self;
   [self.identityManager identify:identityId completion:^(NSString *result, NSError * _Nullable error) {
-    weakSelf.identityInProgress = NO;
-    
     if (error) {
+      NSArray *callbacks = [weakSelf finishIdentityCallbacks:completions identity:identityId];
+      weakSelf.identityInProgress = NO;
       [weakSelf executeEntitlementsBlocksWithError:error];
-      [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error];
-      [weakSelf fireIdentityError:error identityId:identityId];
+      [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error attempt:attempt];
+      [weakSelf fireIdentityError:error completions:callbacks];
       return;
     }
     
-    weakSelf.pendingIdentityUserID = nil;
-    
+    @synchronized (weakSelf.remoteConfigManager) {
+      // A newer batch may already have failed and queued an unsent retry.
+      // Keep that queue eligible for the same handoff as arrivals during
+      // storage. A response from a previous login cannot take it.
+      BOOL resolvesDeferred = weakSelf.identityLogoutGeneration == logoutGeneration &&
+          weakSelf.pendingIdentityState == QNPendingIdentityDeferred &&
+          [weakSelf.pendingIdentityUserID isEqualToString:identityId];
+      if (!resolvesDeferred) {
+        weakSelf.pendingIdentityUserID = nil;
+      }
+    }
+
     [weakSelf.userInfoService storeCustomIdentityUserID:identityId];
-    
+
+    NSArray *callbacks;
+    NSArray *satisfied = nil;
+    @synchronized (weakSelf.remoteConfigManager) {
+      // Reconcile matching calls queued before or during this store.
+      // The current-ID shortcut cannot finish an unsent callback.
+      if (weakSelf.identityLogoutGeneration == logoutGeneration &&
+          [weakSelf.pendingIdentityUserID isEqualToString:identityId]) {
+        switch (weakSelf.pendingIdentityState) {
+          case QNPendingIdentityDeferred:
+            satisfied = [weakSelf takeDeferredIdentityCallbacks:identityId];
+            weakSelf.pendingIdentityUserID = nil;
+            break;
+          case QNPendingIdentityJoinedOrFailed:
+            weakSelf.pendingIdentityUserID = nil;
+            break;
+          case QNPendingIdentityDispatched:
+          case QNPendingIdentityStoredAwaitingReply:
+            weakSelf.pendingIdentityState = QNPendingIdentityStoredAwaitingReply;
+            break;
+        }
+      }
+      callbacks = [weakSelf finishIdentityCallbacks:completions identity:identityId];
+    }
+    if (satisfied.count) {
+      // Resolve through the same userInfo or relaunch result as the store.
+      callbacks = [callbacks arrayByAddingObjectsFromArray:satisfied];
+    }
+
     if ([currentUserID isEqualToString:result]) {
       // The uid did not change, but the identity did — user properties and the
       // external identity are now attached, so cached configs may no longer
@@ -316,18 +441,20 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       // must miss the cache, or queued completions would be served the
       // pre-identify evaluation and orphaned by the cache-hit path.
       [weakSelf.remoteConfigManager invalidateRemoteConfigsCache];
+      weakSelf.identityInProgress = NO;
       [weakSelf handlePendingRequests:nil];
-      [weakSelf fireIdentitySuccess:identityId];
+      [weakSelf fireIdentitySuccess:callbacks];
     } else {
       [[QNAPIClient shared] setUserID:result];
       [weakSelf.remoteConfigManager userHasBeenChanged];
-
+      // Only admit stable reads after the previous user's state is gone.
+      weakSelf.identityInProgress = NO;
       [weakSelf resetActualPermissionsCache];
       [weakSelf launchWithTrigger:QONRequestTriggerIdentify completion:^(QONLaunchResult * _Nonnull result, NSError * _Nullable error) {
         if (error) {
-          [weakSelf fireIdentityError:error identityId:identityId];
+          [weakSelf fireIdentityError:error completions:callbacks];
         } else {
-          [weakSelf fireIdentitySuccess:identityId];
+          [weakSelf fireIdentitySuccess:callbacks];
         }
       }];
     }
@@ -335,17 +462,28 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 }
 
 - (void)logout {
-  self.pendingIdentityUserID = nil;
   BOOL isLogoutNeeded = [self.identityManager logoutIfNeeded];
-  
+  dispatch_block_t cancelReads = nil;
+  @synchronized (self.remoteConfigManager) {
+    self.pendingIdentityUserID = nil;
+    if (isLogoutNeeded) {
+      self.unhandledLogoutAvailable = YES;
+      [self.joinableIdentityCallbacks removeAllObjects];
+      self.identityLogoutGeneration++;
+      self.identityAdmissionGeneration++;
+      cancelReads = [self.remoteConfigManager prepareForLogout];
+    }
+  }
+
   if (isLogoutNeeded) {
     [self.userInfoService storeCustomIdentityUserID:nil];
-    self.unhandledLogoutAvailable = YES;
-    [self.remoteConfigManager userHasBeenChanged];
     NSString *userID = [self.userInfoService obtainUserID];
     [[QNAPIClient shared] setUserID:userID];
-    
     [self resetActualPermissionsCache];
+    // Application code may immediately issue reads for the new user.
+    if (cancelReads) {
+      cancelReads();
+    }
   }
 }
 
@@ -1473,6 +1611,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
         return;
     }
 
+    if (!self.pendingIdentityBlocks) {
+        self.pendingIdentityBlocks = [NSMutableDictionary new];
+    }
     NSMutableArray *completions = self.pendingIdentityBlocks[identityId];
     if (!completions) {
         completions = [NSMutableArray new];
@@ -1481,12 +1622,40 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     [completions addObject:completion];
 }
 
-- (void)fireIdentitySuccess:(NSString *)identityId {
-    NSMutableArray *completions = self.pendingIdentityBlocks[identityId];
-    if (!completions) {
+// Under the RC lock, transfer the queue to exactly one owner: a new
+// dispatch or a successful overlapping store for this ID.
+- (NSMutableArray<QONUserInfoCompletionHandler> *)takeDeferredIdentityCallbacks:(NSString *)identityId {
+  NSMutableArray *callbacks = self.pendingIdentityBlocks[identityId];
+  [self.pendingIdentityBlocks removeObjectForKey:identityId];
+  return callbacks;
+}
+
+- (NSArray<QONUserInfoCompletionHandler> *)finishIdentityCallbacks:(NSArray<QONUserInfoCompletionHandler> *)callbacks
+                                                        identity:(NSString *)identityId {
+  @synchronized (self.remoteConfigManager) {
+    self.identityAdmissionGeneration++;
+    // Close only this dispatch's admission. Another ID, a newer same-ID
+    // dispatch, or logout may already have changed the map.
+    if (self.joinableIdentityCallbacks[identityId] == callbacks) {
+      [self.joinableIdentityCallbacks removeObjectForKey:identityId];
+      // The reply and an overlapping store can arrive in either order.
+      // Keep a failure retryable unless the same identity was stored.
+      if ([self.pendingIdentityUserID isEqualToString:identityId]) {
+        if (self.pendingIdentityState == QNPendingIdentityStoredAwaitingReply) {
+          self.pendingIdentityUserID = nil;
+        } else if (self.pendingIdentityState == QNPendingIdentityDispatched) {
+          self.pendingIdentityState = QNPendingIdentityJoinedOrFailed;
+        }
+      }
+    }
+    return [callbacks copy];
+  }
+}
+
+- (void)fireIdentitySuccess:(NSArray<QONUserInfoCompletionHandler> *)completions {
+    if (!completions.count) {
         return;
     }
-    self.pendingIdentityBlocks[identityId] = nil;
 
     [self userInfo:^(QONUser * _Nullable user, NSError * _Nullable error) {
         for (QONUserInfoCompletionHandler completion in completions) {
@@ -1495,12 +1664,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     }];
 }
 
-- (void)fireIdentityError:(NSError * _Nullable)error identityId:(NSString *)identityId {
-    NSMutableArray *completions = self.pendingIdentityBlocks[identityId];
-    if (!completions) {
-        return;
-    }
-    self.pendingIdentityBlocks[identityId] = nil;
+- (void)fireIdentityError:(NSError *)error completions:(NSArray<QONUserInfoCompletionHandler> *)completions {
     for (QONUserInfoCompletionHandler completion in completions) {
         run_block_on_main(completion, nil, error);
     }

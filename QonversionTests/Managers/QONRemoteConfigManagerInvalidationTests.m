@@ -511,6 +511,34 @@
   XCTAssertNil(errorB);
 }
 
+- (void)testLegacyUserChangeFailureNotifiesCurrentAttemptWithoutIncrementingIt {
+  OCMStub([self.mockProductCenterManager isUserStable]).andReturn(NO);
+  OCMStub([self.mockProductCenterManager hasPendingIdentity]).andReturn(YES);
+  [self.manager beginUserChange];
+  NSUInteger attempt = [self.manager beginUserChange];
+  XCTAssertGreaterThan(attempt, 0u);
+
+  __block NSUInteger deliveryCount = 0;
+  __block NSError *deliveredError = nil;
+  [self.manager obtainRemoteConfigWithContextKey:@"ctx"
+                                      completion:^(QONRemoteConfig * _Nullable remoteConfig, NSError * _Nullable error) {
+    deliveryCount += 1;
+    XCTAssertNil(remoteConfig);
+    deliveredError = error;
+  }];
+  XCTAssertEqual(deliveryCount, 0u);
+
+  NSError *failure = [NSError errorWithDomain:@"test" code:1 userInfo:nil];
+  [self.manager userChangingRequestFailedWithError:failure];
+  XCTAssertEqual(deliveryCount, 1u);
+  XCTAssertEqual(deliveredError, failure);
+
+  [self.manager userChangingRequestFailedWithError:failure];
+  [self.manager handlePendingRequests];
+  XCTAssertEqual(deliveryCount, 1u);
+  XCTAssertEqual([self.manager beginUserChange], attempt + 1);
+}
+
 - (void)testStashLeftByUserChangeFailureCannotResurfaceLater {
   // given - the superseded response arrives while the user is unstable, so
   // the re-issue can only queue, and the identity change then fails - the
@@ -542,7 +570,8 @@
   userStable = NO;
   QONRemoteConfig *supersededConfig = OCMClassMock([QONRemoteConfig class]);
   serviceCompletion(supersededConfig, nil);
-  [self.manager userChangingRequestFailedWithError:[NSError errorWithDomain:@"test" code:1 userInfo:nil]];
+  [self.manager userChangingRequestFailedWithError:[NSError errorWithDomain:@"test" code:1 userInfo:nil]
+                                          attempt:[self.manager beginUserChange]];
 
   // the snapshot belt still serves the original caller with the baseline
   XCTAssertEqual(deliveredA, supersededConfig);
