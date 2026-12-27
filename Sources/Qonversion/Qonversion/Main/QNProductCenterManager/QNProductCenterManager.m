@@ -79,6 +79,8 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 // only determines which batch a deferred call may still join.
 @property (nonatomic, copy) NSString *activeIdentityID;
 @property (nonatomic, strong) NSMutableArray<QONUserInfoCompletionHandler> *activeIdentityCallbacks;
+// Validate an identity read against batch closure without locking storage.
+@property (nonatomic, assign) NSUInteger identityAdmissionGeneration;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QONUserInfoCompletionHandler> *> *pendingIdentityBlocks;
 
 @end
@@ -274,35 +276,55 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
 - (void)identify:(NSString *)identityId completion:(nullable QONUserInfoCompletionHandler)completion {
   self.unhandledLogoutAvailable = NO;
-  
-  NSString *currentIdentityId = [self.userInfoService obtainCustomIdentityUserID];
-  if ([currentIdentityId isEqualToString:identityId]) {
+
+  NSUInteger attempt = 0;
+  NSArray<QONUserInfoCompletionHandler> *completions = nil;
+  BOOL useCurrentIdentity = NO;
+  while (YES) {
+    NSUInteger generation;
+    @synchronized (self.remoteConfigManager) {
+      generation = self.identityAdmissionGeneration;
+    }
+    NSString *currentIdentityId = [self.userInfoService obtainCustomIdentityUserID];
+    @synchronized (self.remoteConfigManager) {
+      // Storage is read outside the queue lock. If a response closed its
+      // batch meanwhile, the old ID must not create an orphaned pending call.
+      if (generation != self.identityAdmissionGeneration) {
+        continue;
+      }
+      BOOL deferred = !self.launchingFinished || self.restoreInProgress;
+      // Storage may already expose the new ID before its write returns.
+      // Deferred callers still belong to this batch until it closes.
+      if (deferred && [self.activeIdentityID isEqualToString:identityId]) {
+        self.pendingIdentityUserID = identityId;
+        if (completion) {
+          [self.activeIdentityCallbacks addObject:completion];
+        }
+        return;
+      }
+      if ([currentIdentityId isEqualToString:identityId]) {
+        useCurrentIdentity = YES;
+        break;
+      }
+      self.pendingIdentityUserID = identityId;
+      if (deferred) {
+        [self addIdentityCompletion:identityId completion:completion];
+        return;
+      }
+      [self addIdentityCompletion:identityId completion:completion];
+      self.activeIdentityID = identityId;
+      self.activeIdentityCallbacks = self.pendingIdentityBlocks[identityId] ?: [NSMutableArray new];
+      [self.pendingIdentityBlocks removeObjectForKey:identityId];
+      completions = self.activeIdentityCallbacks;
+      attempt = [self.remoteConfigManager beginUserChange];
+      break;
+    }
+  }
+  if (useCurrentIdentity) {
     if (completion) {
       [self userInfo:completion];
     }
     return;
-  }
-  
-  NSUInteger attempt;
-  NSArray<QONUserInfoCompletionHandler> *completions;
-  @synchronized (self.remoteConfigManager) {
-    self.pendingIdentityUserID = identityId;
-    if (!self.launchingFinished || self.restoreInProgress) {
-      // Join the active request now, not when it replies. Later calls may
-      // belong to a different attempt even if the ID is the same.
-      if (completion && [self.activeIdentityID isEqualToString:identityId]) {
-        [self.activeIdentityCallbacks addObject:completion];
-      } else {
-        [self addIdentityCompletion:identityId completion:completion];
-      }
-      return;
-    }
-    [self addIdentityCompletion:identityId completion:completion];
-    self.activeIdentityID = identityId;
-    self.activeIdentityCallbacks = self.pendingIdentityBlocks[identityId] ?: [NSMutableArray new];
-    [self.pendingIdentityBlocks removeObjectForKey:identityId];
-    completions = self.activeIdentityCallbacks;
-    attempt = [self.remoteConfigManager beginUserChange];
   }
   self.identityInProgress = YES;
   if (self.launchError) {
@@ -331,8 +353,8 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
   
   __block __weak QNProductCenterManager *weakSelf = self;
   [self.identityManager identify:identityId completion:^(NSString *result, NSError * _Nullable error) {
-    NSArray *callbacks = [weakSelf finishIdentityCallbacks:completions];
     if (error) {
+      NSArray *callbacks = [weakSelf finishIdentityCallbacks:completions];
       weakSelf.identityInProgress = NO;
       [weakSelf executeEntitlementsBlocksWithError:error];
       [weakSelf.remoteConfigManager userChangingRequestFailedWithError:error attempt:attempt];
@@ -343,7 +365,18 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     weakSelf.pendingIdentityUserID = nil;
     
     [weakSelf.userInfoService storeCustomIdentityUserID:identityId];
-    
+
+    NSArray *callbacks;
+    @synchronized (weakSelf.remoteConfigManager) {
+      // Include same-ID arrivals during storage, but leave a later attempt
+      // (or a call admitted after logout) with its own pending marker.
+      if (weakSelf.activeIdentityCallbacks == completions &&
+          [weakSelf.pendingIdentityUserID isEqualToString:identityId]) {
+        weakSelf.pendingIdentityUserID = nil;
+      }
+      callbacks = [weakSelf finishIdentityCallbacks:completions];
+    }
+
     if ([currentUserID isEqualToString:result]) {
       // The uid did not change, but the identity did — user properties and the
       // external identity are now attached, so cached configs may no longer
@@ -382,6 +415,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       self.unhandledLogoutAvailable = YES;
       self.activeIdentityID = nil;
       self.activeIdentityCallbacks = nil;
+      self.identityAdmissionGeneration++;
       cancelReads = [self.remoteConfigManager prepareForLogout];
     }
   }
@@ -1532,6 +1566,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 
 - (NSArray<QONUserInfoCompletionHandler> *)finishIdentityCallbacks:(NSArray<QONUserInfoCompletionHandler> *)callbacks {
   @synchronized (self.remoteConfigManager) {
+    self.identityAdmissionGeneration++;
     // Switching users stops admission to this batch, not delivery to
     // callers already in it. Never detach a newer request's callbacks.
     if (self.activeIdentityCallbacks == callbacks) {
