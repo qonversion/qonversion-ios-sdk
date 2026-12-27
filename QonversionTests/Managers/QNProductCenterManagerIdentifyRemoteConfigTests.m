@@ -467,6 +467,41 @@
   XCTAssertEqualObjects(errors, (@[@1, @0]));
 }
 
+- (void)testEarlierSameIdentityFailureCannotCloseNewerAdmission {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  [self prepareIdentityAttempts:attempts];
+  NSError *first = [NSError errorWithDomain:@"first" code:1 userInfo:nil];
+  NSError *next = [NSError errorWithDomain:@"next" code:2 userInfo:nil];
+  __block NSUInteger original = 0, newer = 0, deferred = 0;
+  [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+    XCTAssertNil(user);
+    XCTAssertEqual(error, first);
+    original++;
+  }];
+  [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+    XCTAssertNil(user);
+    XCTAssertEqual(error, next);
+    newer++;
+  }];
+  XCTAssertEqual(attempts.count, 2u);
+  attempts.firstObject(nil, first);
+  _manager.launchingFinished = NO;
+  [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+    XCTAssertNil(user);
+    XCTAssertEqual(error, next);
+    deferred++;
+  }];
+  XCTAssertEqual(original, 1u);
+  XCTAssertEqual(newer + deferred, 0u);
+  XCTAssertEqual(attempts.count, 2u);
+  attempts.lastObject(nil, next);
+  XCTAssertEqual(original, 1u);
+  XCTAssertEqual(newer, 1u);
+  XCTAssertEqual(deferred, 1u);
+  XCTAssertEqual([[_manager valueForKey:@"pendingIdentityBlocks"] count], 0u);
+  XCTAssertEqual([[_manager valueForKey:@"joinableIdentityCallbacks"] count], 0u);
+}
+
 - (void)testDeferredCallForTheSameIdentityStillJoinsTheActiveResult {
   NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
   [self prepareIdentityAttempts:attempts];
@@ -490,6 +525,221 @@
   id storeKit = OCMClassMock([QNStoreKitService class]);
   _manager.storeKitService = storeKit;
   return storeKit;
+}
+
+// Exercise identify -> restore -> deferred identify at the public seam. Both
+// dispatched requests remain pending until the chosen deterministic reply order.
+- (void)checkDeferredRepeatOfIdentity:(NSString *)identity
+                      aFinishesFirst:(BOOL)aFirst
+                            aSucceeds:(BOOL)aSuccess
+                            bSucceeds:(BOOL)bSuccess {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  [self prepareIdentityAttempts:attempts];
+  id storeKit = [self stubStoreKitForRestore];
+  __block NSString *storedIdentity = @"previous";
+  __block QONUser *aUser = nil, *bUser = nil;
+  __block NSUInteger aCalls = 0, bCalls = 0, repeatedCalls = 0, restores = 0, writes = 0;
+  NSError *aError = [NSError errorWithDomain:@"identify-A" code:1 userInfo:nil];
+  NSError *bError = [NSError errorWithDomain:@"identify-B" code:2 userInfo:nil];
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andDo(^(NSInvocation *invocation) {
+    NSString *value = storedIdentity;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([_mockUserInfoService storeCustomIdentityUserID:[OCMArg any]]).andDo(^(NSInvocation *invocation) {
+    __unsafe_unretained NSString *value;
+    [invocation getArgument:&value atIndex:2];
+    storedIdentity = [value copy];
+    writes++;
+  });
+  [_manager identify:@"A" completion:^(QONUser *user, NSError *error) {
+    if (aSuccess) {
+      XCTAssertNil(error);
+      XCTAssertEqualObjects(user.identityId, @"A");
+      XCTAssertEqualObjects(user.qonversionId, @"local");
+      aUser = user;
+    } else {
+      XCTAssertNil(user);
+      XCTAssertEqual(error, aError);
+    }
+    aCalls++;
+  }];
+  [_manager identify:@"B" completion:^(QONUser *user, NSError *error) {
+    if (bSuccess) {
+      XCTAssertNil(error);
+      XCTAssertEqualObjects(user.identityId, @"B");
+      XCTAssertEqualObjects(user.qonversionId, @"local");
+      bUser = user;
+    } else {
+      XCTAssertNil(user);
+      XCTAssertEqual(error, bError);
+    }
+    bCalls++;
+  }];
+  NSError *restoreError = [NSError errorWithDomain:@"restore" code:3 userInfo:nil];
+  [_manager restoreTransactions:^(NSDictionary *result, NSError *error) {
+    XCTAssertEqual(error, restoreError);
+    restores++;
+  }];
+  BOOL repeatA = [identity isEqualToString:@"A"];
+  [_manager identify:identity completion:^(QONUser *user, NSError *error) {
+    if (repeatA ? aSuccess : bSuccess) {
+      XCTAssertNil(error);
+      XCTAssertNotNil(user);
+      XCTAssertEqual(user, repeatA ? aUser : bUser);
+      XCTAssertEqualObjects(user.identityId, identity);
+    } else {
+      XCTAssertNil(user);
+      XCTAssertEqual(error, repeatA ? aError : bError);
+    }
+    repeatedCalls++;
+  }];
+  XCTAssertEqual(attempts.count, 2u);
+  XCTAssertEqual(aCalls + bCalls + repeatedCalls + restores, 0u);
+  QNIdentityCompletionHandler replyA = attempts[0];
+  QNIdentityCompletionHandler replyB = attempts[1];
+  if (aFirst) {
+    replyA(aSuccess ? @"local" : nil, aSuccess ? nil : aError);
+  } else {
+    replyB(bSuccess ? @"local" : nil, bSuccess ? nil : bError);
+  }
+  XCTAssertEqual(aCalls, aFirst ? 1u : 0u);
+  XCTAssertEqual(bCalls, aFirst ? 0u : 1u);
+  XCTAssertEqual(repeatedCalls, repeatA == aFirst ? 1u : 0u);
+  if (aFirst) {
+    replyB(bSuccess ? @"local" : nil, bSuccess ? nil : bError);
+  } else {
+    replyA(aSuccess ? @"local" : nil, aSuccess ? nil : aError);
+  }
+  XCTAssertEqual(aCalls, 1u);
+  XCTAssertEqual(bCalls, 1u);
+  XCTAssertEqual(repeatedCalls, 1u);
+  XCTAssertEqual(writes, (NSUInteger)aSuccess + (NSUInteger)bSuccess);
+  XCTAssertEqual(attempts.count, 2u);
+  XCTAssertEqual(restores, 0u);
+  XCTAssertEqual([[_manager valueForKey:@"pendingIdentityBlocks"] count], 0u);
+  XCTAssertEqual([[_manager valueForKey:@"joinableIdentityCallbacks"] count], 0u);
+
+  [_manager handleRestoreCompletedTransactionsFailed:restoreError];
+  XCTAssertEqual(restores, 1u);
+  // Preserve the existing retry policy: ff replays the pending ID, but the
+  // repeated completion must already have received the original result.
+  XCTAssertEqual(attempts.count, aSuccess || bSuccess ? 2u : 3u);
+  if (!aSuccess && !bSuccess) {
+    attempts.lastObject(nil, [NSError errorWithDomain:@"replay" code:4 userInfo:nil]);
+  }
+  XCTAssertEqual(repeatedCalls, 1u);
+  XCTAssertEqual([[_manager valueForKey:@"pendingIdentityBlocks"] count], 0u);
+  storedIdentity = @"previous";
+  NSUInteger beforeFollowing = attempts.count;
+  [_manager identify:identity completion:nil];
+  XCTAssertEqual(attempts.count, beforeFollowing + 1);
+  attempts.lastObject(nil, [NSError errorWithDomain:@"following" code:5 userInfo:nil]);
+  XCTAssertEqual(aCalls, 1u);
+  XCTAssertEqual(bCalls, 1u);
+  XCTAssertEqual(repeatedCalls, 1u);
+  XCTAssertEqual(restores, 1u);
+  XCTAssertEqual([[_manager valueForKey:@"pendingIdentityBlocks"] count], 0u);
+  XCTAssertEqual([[_manager valueForKey:@"joinableIdentityCallbacks"] count], 0u);
+  OCMVerify(times(1), [storeKit restore]);
+  [storeKit stopMocking];
+}
+
+- (void)testDeferredRepeatA_ReplyAFirst_SS {
+  [self checkDeferredRepeatOfIdentity:@"A" aFinishesFirst:YES aSucceeds:YES bSucceeds:YES];
+}
+
+- (void)testDeferredRepeatA_ReplyAFirst_SF {
+  [self checkDeferredRepeatOfIdentity:@"A" aFinishesFirst:YES aSucceeds:YES bSucceeds:NO];
+}
+
+- (void)testDeferredRepeatA_ReplyAFirst_FS {
+  [self checkDeferredRepeatOfIdentity:@"A" aFinishesFirst:YES aSucceeds:NO bSucceeds:YES];
+}
+
+- (void)testDeferredRepeatA_ReplyAFirst_FF {
+  [self checkDeferredRepeatOfIdentity:@"A" aFinishesFirst:YES aSucceeds:NO bSucceeds:NO];
+}
+
+- (void)testDeferredRepeatA_ReplyBFirst_SS {
+  [self checkDeferredRepeatOfIdentity:@"A" aFinishesFirst:NO aSucceeds:YES bSucceeds:YES];
+}
+
+- (void)testDeferredRepeatA_ReplyBFirst_SF {
+  [self checkDeferredRepeatOfIdentity:@"A" aFinishesFirst:NO aSucceeds:YES bSucceeds:NO];
+}
+
+- (void)testDeferredRepeatA_ReplyBFirst_FS {
+  [self checkDeferredRepeatOfIdentity:@"A" aFinishesFirst:NO aSucceeds:NO bSucceeds:YES];
+}
+
+- (void)testDeferredRepeatA_ReplyBFirst_FF {
+  [self checkDeferredRepeatOfIdentity:@"A" aFinishesFirst:NO aSucceeds:NO bSucceeds:NO];
+}
+
+- (void)testDeferredRepeatB_ReplyAFirst_SS {
+  [self checkDeferredRepeatOfIdentity:@"B" aFinishesFirst:YES aSucceeds:YES bSucceeds:YES];
+}
+
+- (void)testDeferredRepeatB_ReplyAFirst_SF {
+  [self checkDeferredRepeatOfIdentity:@"B" aFinishesFirst:YES aSucceeds:YES bSucceeds:NO];
+}
+
+- (void)testDeferredRepeatB_ReplyAFirst_FS {
+  [self checkDeferredRepeatOfIdentity:@"B" aFinishesFirst:YES aSucceeds:NO bSucceeds:YES];
+}
+
+- (void)testDeferredRepeatB_ReplyAFirst_FF {
+  [self checkDeferredRepeatOfIdentity:@"B" aFinishesFirst:YES aSucceeds:NO bSucceeds:NO];
+}
+
+- (void)testDeferredRepeatB_ReplyBFirst_SS {
+  [self checkDeferredRepeatOfIdentity:@"B" aFinishesFirst:NO aSucceeds:YES bSucceeds:YES];
+}
+
+- (void)testDeferredRepeatB_ReplyBFirst_SF {
+  [self checkDeferredRepeatOfIdentity:@"B" aFinishesFirst:NO aSucceeds:YES bSucceeds:NO];
+}
+
+- (void)testDeferredRepeatB_ReplyBFirst_FS {
+  [self checkDeferredRepeatOfIdentity:@"B" aFinishesFirst:NO aSucceeds:NO bSucceeds:YES];
+}
+
+- (void)testDeferredRepeatB_ReplyBFirst_FF {
+  [self checkDeferredRepeatOfIdentity:@"B" aFinishesFirst:NO aSucceeds:NO bSucceeds:NO];
+}
+
+- (void)testBareManagerLazilyCreatesAdmissionForBothIdentities {
+  _manager = [QNProductCenterManager new];
+  [_manager setValue:_mockUserInfoService forKey:@"userInfoService"];
+  [_manager setValue:_mockIdentityManager forKey:@"identityManager"];
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  [self prepareIdentityAttempts:attempts];
+  __block NSUInteger originals = 0, repeated = 0;
+  NSError *failure = [NSError errorWithDomain:@"test" code:1 userInfo:nil];
+  for (NSString *identity in @[@"A", @"B"]) {
+    [_manager identify:identity completion:^(QONUser *user, NSError *error) {
+      XCTAssertNil(user);
+      XCTAssertEqual(error, failure);
+      originals++;
+    }];
+  }
+  _manager.launchingFinished = NO;
+  for (NSString *identity in @[@"A", @"B"]) {
+    [_manager identify:identity completion:^(QONUser *user, NSError *error) {
+      XCTAssertNil(user);
+      XCTAssertEqual(error, failure);
+      repeated++;
+    }];
+  }
+  XCTAssertEqual(attempts.count, 2u);
+  attempts.firstObject(nil, failure);
+  XCTAssertEqual(originals, 1u);
+  XCTAssertEqual(repeated, 1u);
+  attempts.lastObject(nil, failure);
+  XCTAssertEqual(originals, 2u);
+  XCTAssertEqual(repeated, 2u);
+  XCTAssertEqual([[_manager valueForKey:@"pendingIdentityBlocks"] count], 0u);
+  XCTAssertEqual([[_manager valueForKey:@"joinableIdentityCallbacks"] count], 0u);
 }
 
 - (void)checkSameIdentityDuringStorageWithPublishedID:(BOOL)published {
@@ -680,9 +930,13 @@
   XCTAssertTrue([_manager hasPendingIdentity]);
   [_manager handleRestoreCompletedTransactionsFailed:restoreError];
   XCTAssertEqual(restores, 1u);
-  XCTAssertEqual(attempts.count, 2u);
+  NSUInteger afterRestore = independent && ![identity isEqualToString:@"same"] ? 3u : 2u;
+  XCTAssertEqual(attempts.count, afterRestore);
   XCTAssertEqual(dispatched + deferred, 0u);
-  attempts.lastObject(nil, next);
+  attempts[1](nil, next);
+  if (afterRestore == 3u) {
+    attempts.lastObject(nil, [NSError errorWithDomain:@"replay" code:4 userInfo:nil]);
+  }
   XCTAssertEqual(original, 1u);
   XCTAssertEqual(dispatched, independent ? 1u : 0u);
   XCTAssertEqual(deferred, 1u);
@@ -690,7 +944,7 @@
   // Neither completion may remain in the replay dictionary for this ID.
   storedIdentity = @"previous";
   [_manager identify:identity completion:nil];
-  XCTAssertEqual(attempts.count, 3u);
+  XCTAssertEqual(attempts.count, afterRestore + 1);
   attempts.lastObject(nil, [NSError errorWithDomain:@"test" code:3 userInfo:nil]);
   XCTAssertEqual(original, 1u);
   XCTAssertEqual(dispatched, independent ? 1u : 0u);
@@ -704,6 +958,10 @@
 
 - (void)testDifferentIdentityDuringStorageKeepsItsCompletionForRestoreReplay {
   [self checkDeferredArrivalDuringStorageForIdentity:@"other" independentlyDispatched:NO];
+}
+
+- (void)testDifferentIdentityDuringStorageJoinsItsDispatchedAttempt {
+  [self checkDeferredArrivalDuringStorageForIdentity:@"other" independentlyDispatched:YES];
 }
 
 - (void)testSameIdentityDuringStorageJoinsOnlyTheNewerDispatchedAttempt {
@@ -735,12 +993,14 @@
   }
   _manager.launchingFinished = NO;
   [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
-    XCTAssertEqual(error, next);
+    XCTAssertEqual(error, logout ? next : first);
     [results addObject:@"following"];
   }];
   XCTAssertEqual(results.count, 0u);
   attempts.firstObject(nil, first);
-  XCTAssertEqualObjects(results, (@[@"sent", @"deferred"]));
+  // A different-ID dispatch keeps admission to the original batch open.
+  NSArray *afterFirst = logout ? @[@"sent", @"deferred"] : @[@"sent", @"deferred", @"following"];
+  XCTAssertEqualObjects(results, afterFirst);
   if (!logout) {
     attempts.lastObject(nil, [NSError errorWithDomain:@"test" code:3 userInfo:nil]);
   }
@@ -776,6 +1036,69 @@
   NSError *next = [NSError errorWithDomain:@"test" code:2 userInfo:nil];
   attempts.lastObject(nil, next);
   XCTAssertEqualObjects(results, (@[next]));
+}
+
+- (void)checkLogoutAdmissionForBothIdentities:(BOOL)realLogout {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  [self prepareIdentityAttempts:attempts];
+  OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(realLogout);
+  __block NSUInteger originals = 0, beforeLogout = 0, afterLogout = 0;
+  NSError *originalError = [NSError errorWithDomain:@"original" code:1 userInfo:nil];
+  NSError *followingError = [NSError errorWithDomain:@"following" code:2 userInfo:nil];
+  for (NSString *identity in @[@"A", @"B"]) {
+    [_manager identify:identity completion:^(QONUser *user, NSError *error) {
+      XCTAssertNil(user);
+      XCTAssertEqual(error, originalError);
+      originals++;
+    }];
+  }
+  _manager.launchingFinished = NO;
+  for (NSString *identity in @[@"A", @"B"]) {
+    [_manager identify:identity completion:^(QONUser *user, NSError *error) {
+      XCTAssertNil(user);
+      XCTAssertEqual(error, originalError);
+      beforeLogout++;
+    }];
+  }
+  [_manager logout];
+  for (NSString *identity in @[@"A", @"B"]) {
+    [_manager identify:identity completion:^(QONUser *user, NSError *error) {
+      XCTAssertNil(user);
+      XCTAssertEqual(error, realLogout ? followingError : originalError);
+      afterLogout++;
+    }];
+  }
+  XCTAssertEqual(attempts.count, 2u);
+  XCTAssertEqual(originals + beforeLogout + afterLogout, 0u);
+  attempts.firstObject(nil, originalError);
+  XCTAssertEqual(originals, 1u);
+  XCTAssertEqual(beforeLogout, 1u);
+  XCTAssertEqual(afterLogout, realLogout ? 0u : 1u);
+  attempts[1](nil, originalError);
+  XCTAssertEqual(originals, 2u);
+  XCTAssertEqual(beforeLogout, 2u);
+  XCTAssertEqual(afterLogout, realLogout ? 0u : 2u);
+  _manager.launchingFinished = YES;
+  // Dispatch each ID explicitly, preserving the existing single pending-ID
+  // replay policy for never-dispatched completions after real logout.
+  for (NSString *identity in @[@"A", @"B"]) {
+    [_manager identify:identity completion:nil];
+    attempts.lastObject(nil, followingError);
+  }
+  XCTAssertEqual(attempts.count, 4u);
+  XCTAssertEqual(originals, 2u);
+  XCTAssertEqual(beforeLogout, 2u);
+  XCTAssertEqual(afterLogout, 2u);
+  XCTAssertEqual([[_manager valueForKey:@"pendingIdentityBlocks"] count], 0u);
+  XCTAssertEqual([[_manager valueForKey:@"joinableIdentityCallbacks"] count], 0u);
+}
+
+- (void)testRealLogoutClosesAdmissionForBothDispatchedIdentities {
+  [self checkLogoutAdmissionForBothIdentities:YES];
+}
+
+- (void)testNoOpLogoutKeepsAdmissionForBothDispatchedIdentities {
+  [self checkLogoutAdmissionForBothIdentities:NO];
 }
 
 - (void)testRealLogoutSeparatesPendingReadsFromNextUser {
