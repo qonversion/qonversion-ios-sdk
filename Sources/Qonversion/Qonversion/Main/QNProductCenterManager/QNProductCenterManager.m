@@ -75,6 +75,10 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 @property (nonatomic, assign) BOOL identityInProgress;
 @property (nonatomic, assign) BOOL unhandledLogoutAvailable;
 @property (nonatomic, copy) NSString *pendingIdentityUserID;
+// A successful store can satisfy a deferred join in the same login,
+// but cannot retire a separate dispatch or a request made after logout.
+@property (nonatomic, assign) BOOL pendingIdentityIsJoin;
+@property (nonatomic, assign) NSUInteger identityLogoutGeneration;
 // Each dispatch retains its own batch. The per-ID entry controls admission
 // only, so another ID cannot close it and a newer same-ID dispatch replaces it.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<QONUserInfoCompletionHandler> *> *joinableIdentityCallbacks;
@@ -233,6 +237,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
 - (void)setPendingIdentityUserID:(NSString *)pendingIdentityUserID {
   @synchronized (self.remoteConfigManager) {
     _pendingIdentityUserID = [pendingIdentityUserID copy];
+    _pendingIdentityIsJoin = NO;
     [self.remoteConfigManager clearUserChangeError];
   }
 }
@@ -296,7 +301,9 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       // Deferred callers still belong to this batch until it closes.
       NSMutableArray<QONUserInfoCompletionHandler> *joinableCallbacks = self.joinableIdentityCallbacks[identityId];
       if (deferred && joinableCallbacks) {
-        self.pendingIdentityUserID = identityId;
+        BOOL stored = [currentIdentityId isEqualToString:identityId];
+        self.pendingIdentityUserID = stored ? nil : identityId;
+        self.pendingIdentityIsJoin = !stored;
         if (completion) {
           [joinableCallbacks addObject:completion];
         }
@@ -367,15 +374,20 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
       return;
     }
     
-    weakSelf.pendingIdentityUserID = nil;
-    
+    NSUInteger logoutGeneration;
+    @synchronized (weakSelf.remoteConfigManager) {
+      weakSelf.pendingIdentityUserID = nil;
+      logoutGeneration = weakSelf.identityLogoutGeneration;
+    }
+
     [weakSelf.userInfoService storeCustomIdentityUserID:identityId];
 
     NSArray *callbacks;
     @synchronized (weakSelf.remoteConfigManager) {
-      // Include same-ID arrivals during storage, but leave a later attempt
-      // (or a call admitted after logout) with its own pending marker.
-      if (weakSelf.joinableIdentityCallbacks[identityId] == completions &&
+      // A caller may have joined another open batch before the write
+      // became visible. Its callback still belongs to that batch, but
+      // this store satisfied the marker. Never clear a newer dispatch.
+      if (weakSelf.identityLogoutGeneration == logoutGeneration && weakSelf.pendingIdentityIsJoin &&
           [weakSelf.pendingIdentityUserID isEqualToString:identityId]) {
         weakSelf.pendingIdentityUserID = nil;
       }
@@ -419,6 +431,7 @@ static NSString * const kUserDefaultsSuiteName = @"qonversion.product-center.sui
     if (isLogoutNeeded) {
       self.unhandledLogoutAvailable = YES;
       [self.joinableIdentityCallbacks removeAllObjects];
+      self.identityLogoutGeneration++;
       self.identityAdmissionGeneration++;
       cancelReads = [self.remoteConfigManager prepareForLogout];
     }

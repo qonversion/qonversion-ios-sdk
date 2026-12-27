@@ -884,6 +884,172 @@
   [storeKit stopMocking];
 }
 
+// The second dispatch still owns both callbacks. A failed repeat must
+// not make a successfully stored identity pending again (DEV-2129).
+- (void)checkStoredIdentityAfterFailedRepeatWithOlderMarker:(BOOL)olderMarker {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  QONRemoteConfigManager *configs = [self prepareIdentityAttempts:attempts];
+  id service = [self stubLoadForConfigs:configs];
+  id storeKit = [self stubStoreKitForRestore];
+  __block NSString *storedIdentity = @"previous";
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andDo(^(NSInvocation *invocation) {
+    NSString *value = storedIdentity;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([_mockUserInfoService storeCustomIdentityUserID:@"same"]).andDo(^(NSInvocation *invocation) {
+    storedIdentity = @"same";
+  });
+  NSError *failure = [NSError errorWithDomain:@"identify" code:7 userInfo:nil];
+  NSError *restoreError = [NSError errorWithDomain:@"restore" code:8 userInfo:nil];
+  __block NSUInteger first = 0, second = 0, joined = 0, restored = 0, entitlements = 0, reads = 0;
+  [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+    XCTAssertEqualObjects(user.identityId, @"same");
+    XCTAssertNil(error);
+    first++;
+  }];
+  [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+    XCTAssertNil(user);
+    XCTAssertEqual(error, failure);
+    second++;
+  }];
+  XCTAssertEqual(attempts.count, 2u);
+  attempts.firstObject(@"local", nil);
+  XCTAssertEqual(first, 1u);
+  [_manager restoreTransactions:^(NSDictionary *result, NSError *error) {
+    XCTAssertEqual(error, restoreError);
+    restored++;
+  }];
+  if (olderMarker) {
+    [_manager identify:@"other" completion:nil];
+    XCTAssertTrue([_manager hasPendingIdentity]);
+  }
+  [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+    XCTAssertNil(user);
+    XCTAssertEqual(error, failure);
+    joined++;
+  }];
+  XCTAssertEqual(second + joined, 0u);
+  XCTAssertFalse([_manager hasPendingIdentity]);
+  attempts[1](nil, failure);
+  XCTAssertEqual(second, 1u);
+  XCTAssertEqual(joined, 1u);
+  [_manager checkEntitlements:^(NSDictionary *result, NSError *error) {
+    XCTAssertEqual(error, restoreError);
+    entitlements++;
+  }];
+  XCTAssertEqual(entitlements, 0u);
+  [_manager handleRestoreCompletedTransactionsFailed:restoreError];
+  XCTAssertEqual(restored, 1u);
+  XCTAssertEqual(entitlements, 1u);
+  XCTAssertTrue([_manager isUserStable]);
+  QONRemoteConfig *fresh = [QONRemoteConfig new];
+  [configs obtainRemoteConfigWithContextKey:@"key" completion:^(QONRemoteConfig *config, NSError *error) {
+    XCTAssertNil(error);
+    XCTAssertEqual(config, fresh);
+    reads++;
+  }];
+  XCTAssertEqual(reads, 0u);
+  XCTAssertNotNil(self.loadReply);
+  if (self.loadReply) {
+    self.loadReply(fresh, nil);
+  }
+  XCTAssertEqual(reads, 1u);
+  XCTAssertEqual(first + second + joined, 3u);
+  XCTAssertEqual(attempts.count, 2u);
+  OCMVerify(times(1), [service loadRemoteConfig:@"key" completion:[OCMArg any]]);
+  [(id)configs.userPropertiesManager stopMocking];
+  [service stopMocking];
+  [storeKit stopMocking];
+}
+
+- (void)testFailedRepeatOfStoredIdentityDoesNotStrandEntitlementsOrFailReads {
+  [self checkStoredIdentityAfterFailedRepeatWithOlderMarker:NO];
+}
+
+- (void)testJoiningStoredIdentityClearsEarlierDeferredMarker {
+  [self checkStoredIdentityAfterFailedRepeatWithOlderMarker:YES];
+}
+
+- (void)checkDispatchDuringStorageWithJoin:(BOOL)join logout:(BOOL)logout {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  [self prepareIdentityAttempts:attempts];
+  id storeKit = [self stubStoreKitForRestore];
+  __block NSString *storedIdentity = @"previous";
+  __block NSUInteger replies = 0, restored = 0;
+  NSError *failure = [NSError errorWithDomain:@"identify" code:7 userInfo:nil];
+  NSError *restoreError = [NSError errorWithDomain:@"restore" code:8 userInfo:nil];
+  OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(YES);
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andDo(^(NSInvocation *invocation) {
+    NSString *value = storedIdentity;
+    [invocation setReturnValue:&value];
+  });
+  __block BOOL firstStore = YES;
+  OCMStub([_mockUserInfoService storeCustomIdentityUserID:@"same"]).andDo(^(NSInvocation *invocation) {
+    if (!firstStore) {
+      storedIdentity = @"same";
+      return;
+    }
+    firstStore = NO;
+    QONUserInfoCompletionHandler repeat = ^(QONUser *user, NSError *error) {
+      if (join) {
+        XCTAssertNil(user);
+        XCTAssertEqual(error, failure);
+      } else {
+        XCTAssertEqualObjects(user.identityId, @"same");
+        XCTAssertNil(error);
+      }
+      replies++;
+    };
+    if (logout) {
+      // The write became visible, then logout removed it before it returned.
+      storedIdentity = @"same";
+      [self.manager logout];
+      storedIdentity = nil;
+    }
+    [self.manager identify:@"same" completion:repeat];
+    [self.manager restoreTransactions:^(NSDictionary *result, NSError *error) {
+      XCTAssertEqual(error, restoreError);
+      restored++;
+    }];
+    if (join) {
+      [self.manager identify:@"same" completion:repeat];
+    }
+    XCTAssertTrue([self.manager hasPendingIdentity]);
+    if (!logout) {
+      storedIdentity = @"same";
+    }
+  });
+  [_manager identify:@"same" completion:nil];
+  attempts.firstObject(@"local", nil);
+  XCTAssertEqual(attempts.count, 2u);
+  XCTAssertEqual(replies, 0u);
+  XCTAssertEqual([_manager hasPendingIdentity], !join || logout);
+  // A new dispatch owns its marker until it finishes. A join that belongs
+  // to a new login must also survive the previous login's store.
+  attempts.lastObject(join ? nil : @"local", join ? failure : nil);
+  [_manager handleRestoreCompletedTransactionsFailed:restoreError];
+  XCTAssertEqual(attempts.count, logout ? 3u : 2u);
+  if (logout && attempts.count == 3) {
+    attempts.lastObject(nil, failure);
+  }
+  XCTAssertEqual([_manager isUserStable], !logout);
+  XCTAssertEqual(replies, join ? 2u : 1u);
+  XCTAssertEqual(restored, 1u);
+  [storeKit stopMocking];
+}
+
+- (void)testDeferredJoinOfDispatchStartedDuringStorageDoesNotLatchItsFailure {
+  [self checkDispatchDuringStorageWithJoin:YES logout:NO];
+}
+
+- (void)testIndependentDispatchDuringStorageKeepsItsMarker {
+  [self checkDispatchDuringStorageWithJoin:NO logout:NO];
+}
+
+- (void)testJoinAfterLogoutIsNotSatisfiedByPreLogoutStore {
+  [self checkDispatchDuringStorageWithJoin:YES logout:YES];
+}
+
 - (void)checkDeferredArrivalDuringStorageForIdentity:(NSString *)identity independentlyDispatched:(BOOL)independent {
   NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
   [self prepareIdentityAttempts:attempts];
@@ -927,7 +1093,8 @@
   attempts.firstObject(@"local", nil);
   XCTAssertEqual(original, 1u);
   XCTAssertEqual(dispatched + deferred, 0u);
-  XCTAssertTrue([_manager hasPendingIdentity]);
+  BOOL same = [identity isEqualToString:@"same"];
+  XCTAssertEqual([_manager hasPendingIdentity], !same);
   [_manager handleRestoreCompletedTransactionsFailed:restoreError];
   XCTAssertEqual(restores, 1u);
   NSUInteger afterRestore = independent && ![identity isEqualToString:@"same"] ? 3u : 2u;
@@ -940,6 +1107,10 @@
   XCTAssertEqual(original, 1u);
   XCTAssertEqual(dispatched, independent ? 1u : 0u);
   XCTAssertEqual(deferred, 1u);
+
+  if (same) {
+    XCTAssertTrue([_manager isUserStable]);
+  }
 
   // Neither completion may remain in the replay dictionary for this ID.
   storedIdentity = @"previous";
