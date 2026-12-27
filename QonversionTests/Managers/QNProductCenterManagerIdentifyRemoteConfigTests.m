@@ -1241,6 +1241,83 @@
   [self checkRetryAfterBatchClosedDuringStore:YES];
 }
 
+- (void)checkUnsentRetryBeforeOlderSuccessWithLogout:(BOOL)logout {
+  NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
+  [self prepareIdentityAttempts:attempts];
+  id storeKit = [self stubStoreKitForRestore];
+  __block NSString *storedIdentity = @"previous";
+  __block NSUInteger originals = 0, failures = 0, retries = 0;
+  NSError *failure = [NSError errorWithDomain:@"identify" code:7 userInfo:nil];
+  NSError *next = [NSError errorWithDomain:@"later" code:8 userInfo:nil];
+  OCMStub([_mockIdentityManager logoutIfNeeded]).andReturn(YES);
+  OCMStub([_mockUserInfoService obtainCustomIdentityUserID]).andDo(^(NSInvocation *invocation) {
+    NSString *value = storedIdentity;
+    [invocation setReturnValue:&value];
+  });
+  OCMStub([_mockUserInfoService storeCustomIdentityUserID:@"same"]).andDo(^(NSInvocation *invocation) {
+    XCTAssertEqual(retries, 0u);
+    storedIdentity = @"same";
+  });
+  [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+    XCTAssertNil(error);
+    originals++;
+  }];
+  [_manager identify:@"same" completion:^(QONUser *user, NSError *error) {
+    XCTAssertEqual(error, failure);
+    failures++;
+    if (logout) {
+      [self.manager logout];
+      storedIdentity = nil;
+    }
+    for (NSUInteger i = 0; i < 2; i++) {
+      [self.manager identify:@"same" completion:^(QONUser *retryUser, NSError *retryError) {
+        XCTAssertEqual(retryError, logout ? next : nil);
+        XCTAssertEqualObjects(retryUser.identityId, logout ? nil : @"same");
+        retries++;
+      }];
+    }
+  }];
+  [_manager restoreTransactions:^(NSDictionary *result, NSError *error) {
+    XCTAssertEqual(error, next);
+  }];
+  XCTAssertEqual(attempts.count, 2u);
+  attempts.lastObject(nil, failure);
+  XCTAssertEqual(failures, 1u);
+  XCTAssertEqual(retries, 0u);
+  XCTAssertTrue([_manager hasPendingIdentity]);
+  attempts.firstObject(@"local", nil);
+  XCTAssertEqual(originals, 1u);
+  XCTAssertEqual(retries, logout ? 0u : 2u);
+  if (logout) {
+    // The older success must not consume the next login's callbacks.
+    // Model the next login no longer seeing the late store.
+    storedIdentity = nil;
+  }
+  [_manager handleRestoreCompletedTransactionsFailed:next];
+  if (!logout) {
+    XCTAssertEqual(attempts.count, 2u);
+    XCTAssertTrue([_manager isUserStable]);
+    storedIdentity = @"previous";
+  }
+  if (attempts.count == 2) {
+    [_manager identify:@"same" completion:nil];
+  }
+  XCTAssertEqual(attempts.count, 3u);
+  attempts.lastObject(nil, next);
+  XCTAssertEqual(retries, 2u);
+  XCTAssertEqual(failures, 1u);
+  XCTAssertEqual(originals, 1u);
+  [storeKit stopMocking];
+}
+
+- (void)testUnsentRetryBeforeStoreReceivesOlderSuccessExactlyOnce {
+  [self checkUnsentRetryBeforeOlderSuccessWithLogout:NO];
+}
+
+- (void)testUnsentRetryAfterLogoutCannotReceiveOlderSuccess {
+  [self checkUnsentRetryBeforeOlderSuccessWithLogout:YES];
+}
+
 - (void)checkDeferredArrivalDuringStorageForIdentity:(NSString *)identity independentlyDispatched:(BOOL)independent {
   NSMutableArray<QNIdentityCompletionHandler> *attempts = [NSMutableArray new];
   [self prepareIdentityAttempts:attempts];

@@ -371,6 +371,12 @@ typedef NS_ENUM(NSUInteger, QNPendingIdentityState) {
 - (void)processIdentity:(NSString *)identityId
     remoteConfigAttempt:(NSUInteger)attempt
             completions:(NSArray<QONUserInfoCompletionHandler> *)completions {
+  // Bind the response to the login that issued the identity request,
+  // even when a newer same-ID request has replaced its joinable batch.
+  NSUInteger logoutGeneration;
+  @synchronized (self.remoteConfigManager) {
+    logoutGeneration = self.identityLogoutGeneration;
+  }
   NSString *currentUserID = [self.userInfoService obtainUserID];
   
   __block __weak QNProductCenterManager *weakSelf = self;
@@ -384,10 +390,16 @@ typedef NS_ENUM(NSUInteger, QNPendingIdentityState) {
       return;
     }
     
-    NSUInteger logoutGeneration;
     @synchronized (weakSelf.remoteConfigManager) {
-      weakSelf.pendingIdentityUserID = nil;
-      logoutGeneration = weakSelf.identityLogoutGeneration;
+      // A newer batch may already have failed and queued an unsent retry.
+      // Keep that queue eligible for the same handoff as arrivals during
+      // storage. A response from a previous login cannot take it.
+      BOOL resolvesDeferred = weakSelf.identityLogoutGeneration == logoutGeneration &&
+          weakSelf.pendingIdentityState == QNPendingIdentityDeferred &&
+          [weakSelf.pendingIdentityUserID isEqualToString:identityId];
+      if (!resolvesDeferred) {
+        weakSelf.pendingIdentityUserID = nil;
+      }
     }
 
     [weakSelf.userInfoService storeCustomIdentityUserID:identityId];
@@ -395,8 +407,8 @@ typedef NS_ENUM(NSUInteger, QNPendingIdentityState) {
     NSArray *callbacks;
     NSArray *satisfied = nil;
     @synchronized (weakSelf.remoteConfigManager) {
-      // Reconcile the last matching call made during this store. The
-      // current-ID shortcut on replay cannot finish an unsent callback.
+      // Reconcile matching calls queued before or during this store.
+      // The current-ID shortcut cannot finish an unsent callback.
       if (weakSelf.identityLogoutGeneration == logoutGeneration &&
           [weakSelf.pendingIdentityUserID isEqualToString:identityId]) {
         switch (weakSelf.pendingIdentityState) {
