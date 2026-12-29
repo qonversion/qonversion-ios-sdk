@@ -52,7 +52,10 @@ final class DefaultSuiteMigration {
             }
             for key in queues {
                 guard let sourceValue = source.object(forKey: key) else { continue }
-                guard let data = sourceValue as? Data, copyQueue(data, forKey: key) else { return }
+                guard let data = sourceValue as? Data, copyQueue(data, forKey: key, onAuxiliaryOverflow: {
+                    // A full device or attribution queue must not block a payment.
+                    movePurchaseReports(keys: [key])
+                }) else { return }
                 copied.append(key)
             }
             // Keep the source intact until every copy is verified. Retire
@@ -86,7 +89,7 @@ final class DefaultSuiteMigration {
 
     /// Keep destination updates for the same resource. Distinct auxiliary
     /// requests share the usual limit, independently of purchase reports.
-    private func copyQueue(_ sourceData: Data, forKey key: String) -> Bool {
+    private func copyQueue(_ sourceData: Data, forKey key: String, onAuxiliaryOverflow: () -> Void = {}) -> Bool {
         var result = sourceData
         if let existing = destination.object(forKey: key) {
             let decoder = JSONDecoder()
@@ -108,7 +111,8 @@ final class DefaultSuiteMigration {
                 if request.isPurchaseReport {
                     guard let id = ReportIdentity(request) else { return false }
                     if let index = reportIndices[id] {
-                        if let updated = current[index].addingPrerequisites(from: request) {
+                        let updated = current[index].mergingPurchaseDuplicate(request)
+                        if updated != current[index] {
                             current[index] = updated
                             changed = true
                         }
@@ -126,7 +130,10 @@ final class DefaultSuiteMigration {
                     }
                     // Neither suite establishes global recency. Retry after
                     // replay frees space rather than evicting either side.
-                    guard available > 0 else { return false }
+                    guard available > 0 else {
+                        onAuxiliaryOverflow()
+                        return false
+                    }
                     available -= 1
                 }
                 current.append(request)

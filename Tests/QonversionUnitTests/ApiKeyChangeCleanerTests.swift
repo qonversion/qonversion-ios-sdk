@@ -104,14 +104,20 @@ final class ApiKeyChangeCleanerTests: XCTestCase {
         let first = RequestsStorage(userDefaults: defaults, storeKey: SDKStorageKeys.requests(forApiKey: "a"))
         let second = RequestsStorage(userDefaults: defaults, storeKey: SDKStorageKeys.requests(forApiKey: "b"))
         let purchase = StoredRequest(url: "https://api/v4/users/A/purchases", method: "POST", body: Data("signed".utf8),
-                                     dedupKey: "createPurchase-A-1", transactionId: "1", requiresUserCreation: true)
+                                     dedupKey: "createPurchase-A-1", transactionId: "1", requiresUserCreation: true,
+                                     retry: .init(after: Date(timeIntervalSinceReferenceDate: 900_000_000.125), status: 429))
         first.append(purchase)
         first.append(StoredRequest(url: "https://api/v4/users/A/devices", method: "POST", body: nil, dedupKey: "createDevice-A"))
 
+        XCTAssertEqual(first.fetchRequests().first, purchase)
         cleaner.run(apiKey: "b")
         XCTAssertTrue(second.fetchRequests().isEmpty)
+        let other = StoredRequest(url: "https://api/v4/users/B/purchases", method: "POST", body: Data("other".utf8),
+                                  dedupKey: "createPurchase-B-1", transactionId: "1")
+        second.append(other)
         cleaner.run(apiKey: "a")
         XCTAssertEqual(first.fetchRequests(), [purchase])
+        XCTAssertEqual(second.fetchRequests(), [other])
     }
 
     func testSwitchPreservesMixedUnreadableQueueOutsideBothReplayPartitions() throws {

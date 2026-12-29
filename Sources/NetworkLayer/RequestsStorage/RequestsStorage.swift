@@ -53,10 +53,7 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
         }) {
             if request.isPurchaseReport {
                 let original = requests[index]
-                var updated = original.addingPrerequisites(from: request) ?? original
-                if let retry = request.retry, retry.after > (original.retry?.after ?? .distantPast) {
-                    updated.retry = retry
-                }
+                let updated = original.mergingPurchaseDuplicate(request)
                 if updated != original {
                     requests[index] = updated
                     persist(requests)
@@ -165,6 +162,15 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
 }
 
 extension StoredRequest {
+    /// Queue append and suite migration must preserve the same retry window.
+    func mergingPurchaseDuplicate(_ duplicate: StoredRequest) -> StoredRequest {
+        var updated = addingPrerequisites(from: duplicate) ?? self
+        if let later = duplicate.retry, later.after > (retry?.after ?? .distantPast) {
+            updated.retry = later
+        }
+        return updated
+    }
+
     /// A concurrent append can extend Retry-After or add a user prerequisite.
     /// The original payload, UID, operation and attempt must all still match.
     fileprivate func matchesReplay(_ sent: StoredRequest) -> Bool {

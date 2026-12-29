@@ -128,6 +128,35 @@ final class DefaultSuiteMigrationTests: XCTestCase {
                       trigger: trigger.rawValue, attempt: attempt, transactionId: legacy ? nil : id, requiresUserCreation: true)
     }
 
+    func testQueueMergePreservesLaterRetryAndItsStatusWithoutReplacingTheProof() {
+        let (key, keys) = prepareQueues()
+        let old = RequestsStorage(userDefaults: source, storeKey: key)
+        let current = RequestsStorage(userDefaults: destination, storeKey: key)
+        let early = StoredRequest.Retry(after: Date(timeIntervalSinceReferenceDate: 900_000_000), status: 503)
+        let late = StoredRequest.Retry(after: early.after.addingTimeInterval(60), status: 429)
+        var expected: [StoredRequest] = []
+        for id in ["source-later", "destination-later", "new-retry"] {
+            var a = report(id)
+            var b = report(id, attempt: 3)
+            a.retry = id == "destination-later" ? early : late
+            if id != "new-retry" { b.retry = id == "destination-later" ? late : early }
+            old.append(a)
+            current.append(b)
+            b.retry = late
+            expected.append(b)
+        }
+        // The same UID and transaction can have a separate restore deadline.
+        var restore = report("source-later", trigger: .restore)
+        restore.retry = early
+        old.append(restore)
+        expected.append(restore)
+
+        DefaultSuiteMigration(source: source, destination: destination).move(keys: keys)
+
+        XCTAssertEqual(current.fetchRequests(), expected)
+        XCTAssertNil(source.object(forKey: key))
+    }
+
     func testOverlappingQueuesRetainDistinctPaymentsAndDoNotReplayDuplicatesAfterInterruption() throws {
         let (key, keys) = prepareQueues()
         let old = RequestsStorage(userDefaults: source, storeKey: key)
@@ -243,7 +272,7 @@ final class DefaultSuiteMigrationTests: XCTestCase {
         }
     }
 
-    func testAuxiliaryOverflowKeepsBothQueuesUntilSpaceIsAvailableAndNeverCountsPayments() throws {
+    func testAuxiliaryOverflowMovesPaymentsImmediatelyAndRetriesOnlyAuxiliaryRequests() throws {
         let (key, keys) = prepareQueues()
         destination.removeObject(forKey: SDKStorageKeys.apiKey)
         destination.removeObject(forKey: UserServiceStorageKeys.userIdKey.rawValue)
@@ -254,18 +283,18 @@ final class DefaultSuiteMigrationTests: XCTestCase {
         old.append(attribution)
         old.append(report("payment"))
         destination.set(try JSONEncoder().encode(full), forKey: key)
-        let original = try XCTUnwrap(source.data(forKey: key))
         let migration = DefaultSuiteMigration(source: source, destination: destination)
         migration.move(keys: keys)
-        XCTAssertEqual(source.data(forKey: key), original)
+        XCTAssertEqual(old.fetchRequests(), [attribution])
         XCTAssertEqual(source.string(forKey: "qonversion.keys.userId"), "buyer")
         XCTAssertEqual(destination.string(forKey: SDKStorageKeys.apiKey), "project")
         XCTAssertEqual(destination.string(forKey: UserServiceStorageKeys.userIdKey.rawValue), "buyer")
-        XCTAssertEqual(current.fetchRequests(), full)
+        XCTAssertEqual(current.fetchRequests(), full + [report("payment")])
 
+        current.remove(report("payment"))
         current.remove(full[0])
         migration.move(keys: keys)
-        XCTAssertEqual(current.fetchRequests(), Array(full.dropFirst()) + [attribution, report("payment")])
+        XCTAssertEqual(current.fetchRequests(), Array(full.dropFirst()) + [attribution])
         XCTAssertNil(source.object(forKey: key))
     }
 

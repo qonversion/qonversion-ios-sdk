@@ -70,8 +70,10 @@ struct ApiKeyChangeCleaner {
         let purchases = requests.filter(\.isPurchaseReport)
         if purchases.isEmpty {
             localStorage.removeObject(forKey: key)
-        } else if purchases.count != requests.count {
-            try? localStorage.set(purchases, forKey: key)
+        } else if purchases.count != requests.count, let data = try? JSONEncoder().encode(purchases) {
+            // RequestsStorage uses numeric dates. LocalStorage's ISO 8601
+            // encoder would make a retained Retry-After unreadable on return.
+            localStorage.set(rawData: data, forKey: key)
         }
         return false
     }

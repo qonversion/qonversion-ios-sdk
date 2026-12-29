@@ -416,6 +416,7 @@ final class MockLocalStorage: LocalStorageInterface {
     func string(forKey key: String) -> String? { storage[key] as? String }
     func array(forKey key: String) -> [Any]? { storage[key] as? [Any] }
     func dictionary(forKey key: String) -> [String: Any]? { storage[key] as? [String: Any] }
+    func set(rawData: Data, forKey key: String) { store(rawData, forKey: key) }
     func data(forKey key: String) -> Data? { storage[key] as? Data }
     func integer(forKey key: String) -> Int { storage[key] as? Int ?? 0 }
     func float(forKey key: String) -> Float { storage[key] as? Float ?? 0 }

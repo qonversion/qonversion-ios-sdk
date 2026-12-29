@@ -37,6 +37,40 @@ final class AsyncMulticastTests: XCTestCase {
         }
     }
 
+    func testCancellationBeforeFirstReadReleasesTheEarlyPurchaseSubscription() async throws {
+        let events = AsyncMulticast<Int>(backlog: .deliveredOnce, backlogLifetime: .infinity, backlogLimit: nil)
+        let initialization = TestGate()
+        let registered = XCTestExpectation(description: "source registered")
+        let early = awaitingStream {
+            await initialization.wait()
+            let source = events.stream(bufferingPolicy: .unbounded)
+            registered.fulfill()
+            return source
+        }
+        let firstRead = TestGate()
+        let reader = Task {
+            await firstRead.wait()
+            for await _ in early { XCTFail("Canceled reader received a purchase") }
+        }
+        try await requireCheckpoint(firstRead.entered)
+        await initialization.open()
+        try await requireCheckpoint(registered)
+        XCTAssertEqual(events.subscriberCount, 1)
+        reader.cancel()
+        await firstRead.open()
+        await reader.value
+
+        // A view model can still hold the early stream after its task ends.
+        defer { withExtendedLifetime(early) {} }
+        await waitUntil { events.subscriberCount == 0 }
+        XCTAssertEqual(events.subscriberCount, 0)
+        events.yield(42)
+        var replacement = events.stream(bufferingPolicy: .unbounded).makeAsyncIterator()
+        events.yield(99)
+        let first = await replacement.next()
+        XCTAssertEqual(first, 42)
+    }
+
     func testUnboundedSubscriberReceivesTheFullDeliveredOnceBacklog() async {
         let events = AsyncMulticast<Int>(backlog: .deliveredOnce, backlogLimit: nil)
         let values = Array(0...AsyncMulticast<Int>.subscriberBufferSize)

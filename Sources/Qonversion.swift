@@ -8,6 +8,32 @@
 import Foundation
 import StoreKit
 
+// A completed Task retains its result. Detach it on cancellation even if
+// the host keeps the wrapper stream alive without ever reading its source.
+private final class PendingSubscription<Element: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<AsyncStream<Element>, Never>?
+
+    init(_ task: Task<AsyncStream<Element>, Never>) {
+        self.task = task
+    }
+
+    var source: AsyncStream<Element>? {
+        get async {
+            let current = lock.withLock { task }
+            return await current?.value
+        }
+    }
+
+    func cancel() {
+        let current = lock.withLock {
+            defer { task = nil }
+            return task
+        }
+        current?.cancel()
+    }
+}
+
 /// A stream that stays open until its source exists, then forwards it whole.
 ///
 /// A host that starts iterating before ``Qonversion/Qonversion/initialize(with:)``
@@ -21,15 +47,15 @@ func awaitingStream<Element: Sendable>(_ source: @escaping @Sendable () async ->
     // A caller can cancel before initialization. Awaiting just Task.value
     // would leave that caller suspended until initialization eventually ran.
     let (ready, signal) = AsyncStream<Void>.makeStream()
-    let subscription = Task {
+    let subscription = PendingSubscription(Task {
         defer { signal.finish() }
         return await source()
-    }
+    })
     return AsyncStream(unfolding: {
         var readiness = ready.makeAsyncIterator()
         _ = await readiness.next()
-        guard !Task.isCancelled else { return nil }
-        var iterator = await subscription.value.makeAsyncIterator()
+        guard !Task.isCancelled, let stream = await subscription.source else { return nil }
+        var iterator = stream.makeAsyncIterator()
         return await iterator.next()
     }, onCancel: { subscription.cancel() })
 }
