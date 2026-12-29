@@ -1930,6 +1930,27 @@ extension RequestProcessorTests {
         XCTAssertFalse(state.allows(Qonversion.Transaction(id: "t"), userId: "other"))
     }
 
+    func testRestoredRenewalReplayPreservesChainUntilTransferOrRefusal() async throws {
+        let access = TransactionAccess(localStorage: MockLocalStorage())
+        let processor = makeProcessor(retriableRequestKinds: [.createPurchase], transactionAccess: access)
+        networkProvider.responseData = Data(#"{"user_id":"u"}"#.utf8)
+        access.userDidChange()
+        let request = Request.createPurchase(userId: "u", body: ["platform": "app_store",
+            "store_data": ["transaction_id": "N", "original_transaction_id": "O", "receipt": "proof"] as RequestBodyDict])
+        XCTAssertTrue(processor.enqueueRestore(request))
+        let next = Qonversion.Transaction(id: "next", originalId: "O", productId: "pro", storeProductType: .autoRenewable)
+        XCTAssertFalse(access.snapshot().allows(next, userId: "u"))
+        await processor.processStoredRequests()?.value
+        XCTAssertTrue(requestsStorage.fetchRequests().isEmpty)
+        XCTAssertTrue(access.snapshot().allows(next, userId: "u"))
+        XCTAssertFalse(access.snapshot().allows(next, userId: "other"))
+        try access.recordReplay("N", reportedBy: "u", result: .blocked(since: access.snapshot().revision("N")))
+        XCTAssertFalse(access.snapshot().allows(next, userId: "u"))
+        access.confirm("N", ownerId: "other")
+        XCTAssertFalse(access.snapshot().allows(next, userId: "other"))
+        XCTAssertFalse(access.snapshot().allows(next, userId: "u"))
+    }
+
     func testHistoryReplayCannotClearConcurrentPaymentRefusalOrAdvanceRevision() async {
         let access = TransactionAccess(localStorage: MockLocalStorage())
         let processor = makeProcessor(transactionAccess: access)

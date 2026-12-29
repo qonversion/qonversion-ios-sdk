@@ -560,6 +560,80 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
         XCTAssertEqual(source.data(forKey: mixed), raw)
     }
 
+    private final class DropOnce: UserDefaults {
+        var droppedKey: String?
+        override func set(_ value: Any?, forKey key: String) {
+            if droppedKey == key { droppedKey = nil; return }
+            super.set(value, forKey: key)
+        }
+    }
+
+    func testFailedStandardArchiveWritesResumeOnlyTheRecordedPurchasesAfterAdoption() async throws {
+        for failed in [keyed, "qonversion.keys.legacyMixedPurchases.7.project.buyer"] {
+            let source = TestDefaults.makeIsolated()
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(DropOnce(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let raw = try archive([request("paid", product: "coins"), request("other", product: "coins", uid: "other")])
+            let dedicated = try archive(["owned": request("owned", product: "life")])
+            source.set("buyer", forKey: LegacyDefaults.userIdKey)
+            source.set(raw, forKey: mixed)
+            source.set(dedicated, forKey: keyed)
+            func move(_ project: String = "project") {
+                let keys = SDKStorageKeys.defaultSuiteMigrationKeys(currentApiKey: project, standardDefaults: source)
+                DefaultSuiteMigration(source: source, destination: defaults).move(keys: keys, legacyProject: project)
+            }
+            defaults.droppedKey = failed
+            move()
+            XCTAssertNil(defaults.droppedKey)
+            let misc = MiscAssembly(apiKey: "project", userDefaults: defaults, internalConfig: InternalConfig(userId: ""))
+            let services = ServicesAssembly(apiKey: "project", miscAssembly: misc, legacyDefaults: nil)
+            misc.servicesAssembly = services
+            _ = ApiKeyChangeCleaner(localStorage: misc.localStorage(), logger: misc.loggerWrapper()).run(apiKey: "project")
+            _ = services.userService()
+            XCTAssertEqual(misc.internalConfig.userId, "buyer")
+            XCTAssertTrue(defaults.bool(forKey: LegacyDefaults.migrationCompleteKey))
+
+            source.set("stale", forKey: "com.qonversion.keys.identityUserID")
+            source.set(Data([1]), forKey: "com.qonversion.keys.entitlements")
+            move("foreign")
+            defaults.set("other", forKey: UserServiceStorageKeys.userIdKey.rawValue)
+            move()
+            defaults.set("buyer", forKey: UserServiceStorageKeys.userIdKey.rawValue)
+            source.set("other", forKey: LegacyDefaults.userIdKey)
+            move()
+            source.set("buyer", forKey: LegacyDefaults.userIdKey)
+            source.set(try archive(["changed": request("changed", product: "life")]), forKey: keyed)
+            source.set(try archive([request("changed", product: "life")]), forKey: mixed)
+            move()
+            XCTAssertNil(defaults.object(forKey: failed))
+            let retry = "qonversion.keys.legacyArchiveRetry"
+            source.set(dedicated, forKey: keyed)
+            defaults.droppedKey = "qonversion.keys.legacyMixedPurchases.7.project.buyer"
+            move()
+            XCTAssertNil(defaults.droppedKey)
+            XCTAssertNotNil(defaults.dictionary(forKey: retry)?[keyed])
+            move()
+            XCTAssertNil(defaults.dictionary(forKey: retry)?[keyed])
+            source.set(raw, forKey: mixed)
+            move()
+            XCTAssertNil(defaults.object(forKey: retry))
+            move()
+            XCTAssertNil(defaults.object(forKey: "com.qonversion.keys.identityUserID"))
+            XCTAssertNil(defaults.object(forKey: "com.qonversion.keys.entitlements"))
+            XCTAssertNil(defaults.object(forKey: mixed))
+            XCTAssertEqual(source.data(forKey: mixed), raw)
+            store.historicalDataResult = ["paid", "owned", "other", "changed"].map {
+                .init(id: $0, originalId: $0, productId: $0 == "owned" || $0 == "changed" ? "life" : "coins", jws: "verified-" + $0)
+            }
+            let migration = LegacyPurchaseReportMigration(host: defaults, mirror: nil, apiKey: "project", userId: "buyer")
+            let queue = misc.requestsStorage()
+            await migration.stage(store: store, service: services.purchasesService(), queue: queue,
+                                  access: TransactionAccess(localStorage: misc.localStorage()), gate: misc.transactionReportsGate())
+            XCTAssertEqual(queue.fetchRequests().compactMap(\.transactionId).sorted(), ["owned", "paid"])
+        }
+    }
+
     func testStandardMixedArchiveSurvivesMissingMirrorAndLaterConsumableOptIn() async throws {
         let source = TestDefaults.makeIsolated()
         source.set("buyer", forKey: LegacyDefaults.userIdKey)

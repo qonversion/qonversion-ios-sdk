@@ -284,7 +284,8 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                                 let currentRestore = stored.operation == .restore &&
                                     gate.currentSession == replaySession && self.userIdProvider?.getUserId() == userId
                                 try self.transactionAccess?.recordReplay(id, reportedBy: userId, result: result,
-                                                                         restoreRevision: currentRestore ? revision : nil)
+                                                                         restoreRevision: currentRestore ? revision : nil,
+                                                                         restoredOriginalId: stored.restoredOriginalId)
                                 if accepted, restore != nil, let owner = self.transactionAccess?.owner(of: id), owner != userId {
                                     restoreError = CancellationError()
                                 }

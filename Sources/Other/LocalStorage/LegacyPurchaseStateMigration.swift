@@ -391,8 +391,8 @@ enum LegacyDefaults {
 /// request, receipt, URL and credentials never leave the archive. Reports are
 /// rebuilt from locally verified StoreKit history and use the normal v4 queue.
 struct LegacyPurchaseReportMigration {
-    private static let keyed = "com.qonversion.keys.requests.stored.purchases"
-    private static let mixed = "storedRequests"
+    static let keyed = "com.qonversion.keys.requests.stored.purchases"
+    static let mixed = "storedRequests"
 
     private struct Purchase: Codable, Hashable {
         let transaction_id: String
@@ -455,11 +455,45 @@ struct LegacyPurchaseReportMigration {
         return (try? JSONDecoder().decode([Purchase].self, from: data)) ?? []
     }
 
+    // One bounded marker for the one-shot account transfer. Only exact
+    // snapshots can retry, without reopening profile or access migration.
+    private static let retryKey = "qonversion.keys.legacyArchiveRetry"
+
+    private func digest(_ data: Data) -> String {
+        Data(SHA256.hash(data: data)).base64EncodedString()
+    }
+
+    func recordFailure(keyed: Data?, mixed: Data? = nil) {
+        var pending = ["project": apiKey, "uid": userId]
+        pending[Self.keyed] = keyed.map(digest)
+        pending[Self.mixed] = mixed.map(digest)
+        host.set(pending, forKey: Self.retryKey)
+    }
+
+    func resumeArchives(from source: UserDefaults) {
+        guard var pending = host.dictionary(forKey: Self.retryKey) as? [String: String],
+              pending["project"] == apiKey, pending["uid"] == userId else { return }
+        func verified(_ key: String) -> Data? {
+            guard let expected = pending[key], let data = source.data(forKey: key),
+                  digest(data) == expected else { return nil }
+            return data
+        }
+        let mixed = verified(Self.mixed)
+        let keyed = verified(Self.keyed)
+        guard mixed != nil || keyed != nil, preservePurchases(mixed: mixed, keyed: keyed) else { return }
+        if mixed != nil { pending[Self.mixed] = nil }
+        if keyed != nil { pending[Self.keyed] = nil }
+        if pending[Self.mixed] == nil && pending[Self.keyed] == nil {
+            host.removeObject(forKey: Self.retryKey)
+        } else {
+            host.set(pending, forKey: Self.retryKey)
+        }
+    }
+
     // A finished consumable may only appear after the host enables history.
     // Retain only identifiers and attribution, never the requests or credentials.
-    func preserveMixedPurchases(from source: UserDefaults) -> Bool {
-        guard let requests = archive(Self.mixed, in: source) as? [NSURLRequest] else { return true }
-        let matches = requests.compactMap { purchase(in: $0) }
+    func preservePurchases(mixed: Data?, keyed: Data? = nil) -> Bool {
+        let matches = purchases(mixed: mixed, keyed: keyed)
         guard !matches.isEmpty else { return true }
         let purchases = Set(mixedPurchases + matches)
         guard let data = try? JSONEncoder().encode(purchases) else { return false }
@@ -521,15 +555,19 @@ struct LegacyPurchaseReportMigration {
     }
 
     private func purchases(in source: UserDefaults) -> [Purchase] {
+        purchases(mixed: source.data(forKey: Self.mixed), keyed: source.data(forKey: Self.keyed))
+    }
+
+    private func purchases(mixed: Data?, keyed: Data?) -> [Purchase] {
         var purchases: [Purchase] = []
-        if let requests = archive(Self.keyed, in: source) as? [String: NSURLRequest] {
+        if let requests = archive(keyed) as? [String: NSURLRequest] {
             for (id, request) in requests {
                 if let purchase = purchase(in: request), purchase.transaction_id == id {
                     purchases.append(purchase)
                 }
             }
         }
-        if let requests = archive(Self.mixed, in: source) as? [NSURLRequest] {
+        if let requests = archive(mixed) as? [NSURLRequest] {
             purchases.append(contentsOf: requests.compactMap { purchase(in: $0) })
         }
         return purchases
@@ -549,10 +587,10 @@ struct LegacyPurchaseReportMigration {
         return body.purchase
     }
 
-    private func archive(_ key: String, in source: UserDefaults) -> Any? {
+    private func archive(_ outer: Data?) -> Any? {
         // QNUserDefaultsStorage wrapped QNAPIClient's archived collection in
         // a second keyed archive. Restrict decoding to Foundation types.
-        guard let outer = source.data(forKey: key),
+        guard let outer,
               let inner = try? NSKeyedUnarchiver.unarchivedObject(ofClass: NSData.self, from: outer) else { return nil }
         // Foundation cannot decode the archived NSURLRequest with secure
         // coding enabled on all supported versions. Validate the complete

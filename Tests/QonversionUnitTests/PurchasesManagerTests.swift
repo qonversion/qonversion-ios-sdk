@@ -148,6 +148,37 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertEqual(result.entitlements.keys.sorted(), ["premium"])
     }
 
+    func testConfirmationWriteFailureLeavesAPaidPurchaseUnfinished() async throws {
+        manager = makeManager(launchMode: .subscriptionManagement)
+        let tx = makeTransaction(id: "paid")
+        facade.purchaseResult = tx
+        service.onSend = { [weak self] in self?.localStorage.setError = MockError.stubbed }
+        do {
+            _ = try await manager.purchase(makeProduct())
+            XCTFail("Unrecorded purchase must stay unfinished")
+        } catch {
+            XCTAssertTrue(facade.finishedTransactions.isEmpty)
+        }
+        let access = TransactionAccess(localStorage: localStorage)
+        XCTAssertFalse(access.snapshot().isConfirmed("paid", userId: uid))
+        service.onSend = nil
+        localStorage.setError = nil
+        facade.unfinishedTransactionsResult = [tx]
+        await manager.processUnfinishedTransactions()
+        XCTAssertTrue(access.snapshot().isConfirmed("paid", userId: uid))
+        XCTAssertEqual(facade.finishedTransactions.map(\.id), ["paid"])
+    }
+
+    func testExistingJournalCannotHideNewerRefusalsOrAnAccountSwitch() throws {
+        let access = TransactionAccess(localStorage: localStorage)
+        access.confirm("paid", ownerId: uid)
+        localStorage.set(string: uid, forKey: UserServiceStorageKeys.userIdKey.rawValue)
+        localStorage.set(string: "original", forKey: UserServiceStorageKeys.originalUserIdKey.rawValue)
+        try localStorage.set(["paid"], forKey: "qonversion.keys.rejectedTransactions")
+        XCTAssertFalse(access.snapshot().allows(makeTransaction(id: "paid"), userId: uid))
+        XCTAssertFalse(access.snapshot().allows(makeTransaction(id: "unknown"), userId: uid))
+    }
+
     func testPurchaseAcknowledgedAfterLogoutPreservesConfirmedOwnerWithoutChangingTheNewSession() async throws {
         manager = makeManager(launchMode: .subscriptionManagement)
         let access = TransactionAccess(localStorage: localStorage)

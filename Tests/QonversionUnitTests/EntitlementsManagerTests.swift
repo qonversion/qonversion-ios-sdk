@@ -109,6 +109,52 @@ final class EntitlementsManagerTests: XCTestCase {
         ]
     }
 
+    func testFreshServerGrantAfterRefusalSurvivesOnlyUntilANewerRefusal() async throws {
+        let access = TransactionAccess(localStorage: storage)
+        let json = #"{"id":"premium","source":"appstore","is_active":true,"store_transactions":[{"transaction_id":"t1","original_transaction_id":"original"}]}"#
+        let grant = try JSONDecoder.qonversionTest.decode(Qonversion.Entitlement.self, from: Data(json.utf8))
+        service.entitlementsResult = [grant, webEntitlement(id: "web")]
+        try access.recordReplay("t1", reportedBy: uid, result: .blocked(since: 0))
+        let first = try await manager.entitlements()
+        let cached = try await makeManager().entitlements()
+        XCTAssertEqual(first["premium"]?.active, true)
+        XCTAssertEqual(cached["premium"]?.active, true)
+        XCTAssertEqual(service.entitlementsCalls.count, 1)
+        XCTAssertTrue(access.snapshot().blocksReport("t1", userId: uid))
+        try access.recordReplay("t1", reportedBy: uid, result: .blocked(since: 0))
+        let denied = try await makeManager().entitlements()
+        XCTAssertNil(denied["premium"])
+        XCTAssertEqual(denied["web"]?.active, true)
+    }
+
+    func testRefusalWhileFetchingGrantsStillInvalidatesTheCache() async throws {
+        let access = TransactionAccess(localStorage: storage)
+        access.reject("t1", reportedBy: uid)
+        let json = #"{"id":"premium","source":"appstore","is_active":true,"store_transactions":[{"transaction_id":"t1"}]}"#
+        service.entitlementsResult = [try JSONDecoder.qonversionTest.decode(Qonversion.Entitlement.self, from: Data(json.utf8))]
+        service.onEntitlements = { access.reject("t1") }
+        _ = try await manager.entitlements()
+        let cached = try await manager.entitlements()
+        XCTAssertNil(cached["premium"])
+    }
+
+    func testFreshServerGrantAfterRejectionDoesNotAuthorizeOfflineOrAnotherUser() async throws {
+        let access = TransactionAccess(localStorage: storage)
+        access.reject("t1", reportedBy: uid)
+        let json = #"{"id":"premium","source":"appstore","is_active":true,"store_transactions":[{"transaction_id":"t1"}]}"#
+        let grant = try JSONDecoder.qonversionTest.decode(Qonversion.Entitlement.self, from: Data(json.utf8))
+        service.entitlementsResult = [grant]
+        _ = try await manager.entitlements()
+        let cached = try await manager.entitlements()
+        XCTAssertEqual(cached["premium"]?.active, true)
+        let offline = await manager.localFallbackEntitlements(for: [])
+        XCTAssertNil(offline["premium"])
+        config.userId = "second"
+        service.entitlementsResult = []
+        let second = try await makeManager().entitlements()
+        XCTAssertNil(second["premium"])
+    }
+
     func testServerGrantSurvivesOlderOwnerWithoutTransferringTheTransaction() async throws {
         setupLocalCalculationContext()
         let access = TransactionAccess(localStorage: storage)
@@ -256,6 +302,67 @@ final class EntitlementsManagerTests: XCTestCase {
         let excluded = try await manager.resolvedEntitlements()
         XCTAssertTrue(excluded.entitlements.isEmpty)
         XCTAssertEqual(excluded.source, .localCalculation)
+    }
+
+    func testRestoredRenewalAllowsNextOfflineRenewalOnlyForItsConfirmedOwner() async throws {
+        setupLocalCalculationContext()
+        manager.userDidChange()
+        config.launchMode = .subscriptionManagement
+        let access = TransactionAccess(localStorage: storage)
+        let reports = MockPurchasesService()
+        reports.reportedOwnerUserId = uid
+        userManager.identityUserId = { [uid] in uid }
+        let purchases = PurchasesManager(
+            purchasesService: reports, storeKitFacade: facade, userManager: userManager,
+            entitlementsManager: manager, userIdProvider: config, launchModeProvider: config,
+            purchaseAssociationsStorage: PurchaseAssociationsStorage(localStorage: storage),
+            localStorage: storage, reportsGate: TransactionReportsGate(), logger: LoggerWrapper())
+        func tx(_ id: String, _ days: Double) -> Qonversion.Transaction {
+            Qonversion.Transaction(id: id, originalId: "O", productId: "com.app.pro", storeProductType: .autoRenewable,
+                                   purchaseDate: Date().addingTimeInterval(-days * 86400), jws: "proof")
+        }
+        facade.restoreResult = [tx("O", 64), tx("N", 32)]
+        service.entitlementsResult = []
+        _ = try await purchases.restore()
+        XCTAssertEqual(reports.sentTransactions.map(\.transaction.id), ["N"])
+        XCTAssertNil(access.owner(of: "O"))
+        let next = tx("N+1", 1)
+        facade.currentEntitlementsResult = [next]
+        facade.unfinishedTransactionsResult = [next]
+        let failure = QonversionError(type: .internal, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 503])
+        reports.error = failure
+        service.error = failure
+        await purchases.processUnfinishedTransactions()
+        XCTAssertEqual(reports.sentTransactions.map(\.transaction.id), ["N", "N+1"])
+        manager.invalidateFreshBackendCache()
+        let after = await servedEntitlements()
+        XCTAssertEqual(after["premium"]?.active, true)
+        XCTAssertFalse(access.snapshot().allows(next, userId: "other"))
+        XCTAssertFalse(access.snapshot().allows(tx("O", 64), userId: uid))
+        access.confirm("O", ownerId: "other")
+        XCTAssertFalse(access.snapshot().allows(next, userId: uid))
+        XCTAssertTrue(access.snapshot().allows(next, userId: "other"))
+    }
+
+    func testRestoredRenewalCannotOverrideDenialsOrOutliveItsJournalEntry() {
+        let access = TransactionAccess(localStorage: storage)
+        access.userDidChange()
+        let next = Qonversion.Transaction(id: "next", originalId: "O", productId: "pro", storeProductType: .autoRenewable)
+        access.confirm("N", ownerId: uid, restoredOriginalId: "O")
+        XCTAssertTrue(access.snapshot().allows(next, userId: uid))
+        access.confirm("N", ownerId: uid)
+        XCTAssertTrue(access.snapshot().allows(next, userId: uid))
+        let unrelated = Qonversion.Transaction(id: "new", originalId: "another", productId: "pro", storeProductType: .autoRenewable)
+        XCTAssertFalse(access.snapshot().allows(unrelated, userId: uid))
+        access.reject("N")
+        XCTAssertFalse(access.snapshot().allows(next, userId: uid))
+        access.confirm("N", ownerId: uid, restoredOriginalId: "O")
+        access.reject("O")
+        XCTAssertFalse(access.snapshot().allows(next, userId: uid))
+        var state = access.snapshot()
+        for i in 0..<1000 { state.remember("unrelated-\(i)") }
+        XCTAssertNil(state.restoredRenewals?["O"])
+        XCTAssertFalse(state.allows(next, userId: uid))
     }
 
     func testOfflineRenewalInheritsKnownExclusionUnlessItHasItsOwnOwner() async throws {

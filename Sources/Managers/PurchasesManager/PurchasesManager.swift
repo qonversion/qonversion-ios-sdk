@@ -217,12 +217,14 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     }
 
     @discardableResult
-    private func recordTransactionOwner(_ transactionId: String, ownerId: String, reportedBy userId: String, in session: Int) -> Bool {
+    private func recordTransactionOwner(_ transactionId: String, ownerId: String, reportedBy userId: String, in session: Int, restoredOriginalId: String? = nil) throws -> Bool {
         rejectedLock.lock()
         defer { rejectedLock.unlock() }
         guard userId == userIdProvider.getUserId(), session == reportsGate.currentSession else { return false }
 
-        transactionAccess.confirm(transactionId, ownerId: ownerId.isEmpty ? userId : ownerId)
+        guard transactionAccess.confirm(transactionId, ownerId: ownerId.isEmpty ? userId : ownerId, restoredOriginalId: restoredOriginalId) else {
+            throw QonversionError(type: .storageSerializationFailed)
+        }
         clearSessionRejection(transactionId)
         return true
     }
@@ -242,7 +244,8 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
 
         guard userId == userIdProvider.getUserId(), session == reportsGate.currentSession else { return false }
         // A refusal cannot revoke another owner or supersede a newer acknowledgement.
-        guard transactionAccess.reject(transactionId, reportedBy: userId, since: revision) else { return true }
+        guard transactionAccess.reject(transactionId, reportedBy: userId, since: revision)
+                || transactionAccess.snapshot().denials.contains(transactionId) else { return true }
         var rejected: [String] = storedRejectedTransactions()
         guard !rejected.contains(transactionId) else { return true }
 
@@ -471,7 +474,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             let owner = try await purchasesService.send(transaction, userId: userId, options: options, trigger: .purchase)
             if let id = transaction.id {
                 let sameBuyer = await userManager.identitySnapshot == buyer && buyerSession == reportsGate.currentSession
-                if !sameBuyer || !recordTransactionOwner(id, ownerId: owner ?? userId, reportedBy: userId, in: buyerSession) {
+                if try !sameBuyer || !recordTransactionOwner(id, ownerId: owner ?? userId, reportedBy: userId, in: buyerSession) {
                     // The payment outlived its account. Persist the verdict
                     // for the original account, without replacing a newer transfer or
                     // touching the current user's rejected transactions.
@@ -822,7 +825,8 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                 // A successful restore still belongs to the reporting account.
                 // Keep its confirmation without replacing a newer owner.
                 if trigger == .restore, let id = transaction.id {
-                    try transactionAccess.recordReplay(id, reportedBy: userId, result: .accepted(ownerId: ownerUserId))
+                    try transactionAccess.recordReplay(id, reportedBy: userId, result: .accepted(ownerId: ownerUserId),
+                                                       restoredOriginalId: transaction.originalId)
                 }
                 if let claim { reportsGate.release(claim) }
                 return nil
@@ -831,7 +835,8 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             // clear that refusal or invalidate one still in flight.
             if let id = transaction.id {
                 if trigger == .restore {
-                    guard try recordAutomaticReport(transaction, ownerId: ownerUserId, reportedBy: userId, session: gateSession) else {
+                    guard try recordAutomaticReport(transaction, ownerId: ownerUserId, reportedBy: userId,
+                                                    session: gateSession, restoredOriginalId: transaction.originalId) else {
                         if let claim { reportsGate.release(claim) }
                         return nil
                     }
@@ -1201,12 +1206,15 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     /// Persist the verdict even after a switch, without allowing the old
     /// caller to finish, publish or mark delivery in the replacement session.
     private func recordAutomaticReport(
-        _ transaction: Qonversion.Transaction, ownerId: String?, reportedBy userId: String, session: Int
+        _ transaction: Qonversion.Transaction, ownerId: String?, reportedBy userId: String, session: Int,
+        restoredOriginalId: String? = nil
     ) throws -> Bool {
         guard let id = transaction.id else { return session == reportsGate.currentSession }
         guard session == reportsGate.currentSession,
-              recordTransactionOwner(id, ownerId: ownerId ?? userId, reportedBy: userId, in: session) else {
-            try transactionAccess.recordReplay(id, reportedBy: userId, result: .accepted(ownerId: ownerId))
+              try recordTransactionOwner(id, ownerId: ownerId ?? userId, reportedBy: userId, in: session,
+                                     restoredOriginalId: restoredOriginalId) else {
+            try transactionAccess.recordReplay(id, reportedBy: userId, result: .accepted(ownerId: ownerId),
+                                               restoredOriginalId: restoredOriginalId)
             return false
         }
         return session == reportsGate.currentSession

@@ -70,6 +70,15 @@ struct StoredRequest: Codable, Equatable {
         return key != nil && dedupKey == key
     }
 
+    var restoredOriginalId: String? {
+        guard operation == .restore, let transactionId, let body,
+              let payload = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+              payload["platform"] as? String == "app_store",
+              let store = payload["store_data"] as? [String: Any],
+              store["transaction_id"] as? String == transactionId else { return nil }
+        return store["original_transaction_id"] as? String
+    }
+
     var isPurchaseReport: Bool {
         transactionId != nil || dedupKey?.hasPrefix("createPurchase-") == true
     }

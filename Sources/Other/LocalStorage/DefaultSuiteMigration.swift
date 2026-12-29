@@ -24,7 +24,18 @@ final class DefaultSuiteMigration {
             // Only project-scoped reports can survive a switch to another account.
             var identityKeys = [SDKStorageKeys.apiKey, UserServiceStorageKeys.userIdKey.rawValue]
             if keys.contains(LegacyDefaults.userIdKey) {
-                guard !destination.bool(forKey: LegacyDefaults.migrationCompleteKey) else { return }
+                if destination.bool(forKey: LegacyDefaults.migrationCompleteKey) {
+                    if let legacyProject, !legacyProject.isEmpty,
+                       destination.string(forKey: SDKStorageKeys.apiKey) == legacyProject,
+                       (source.string(forKey: SDKStorageKeys.apiKey) ?? legacyProject) == legacyProject,
+                       let uid = source.string(forKey: LegacyDefaults.userIdKey), !uid.isEmpty,
+                       (destination.string(forKey: LegacyDefaults.userIdKey) ?? uid) == uid,
+                       destination.string(forKey: UserServiceStorageKeys.userIdKey.rawValue) == uid {
+                        LegacyPurchaseReportMigration(host: destination, mirror: nil, apiKey: legacyProject, userId: uid)
+                            .resumeArchives(from: source)
+                    }
+                    return
+                }
                 identityKeys.append(LegacyDefaults.userIdKey)
             }
             for identityKey in identityKeys {
@@ -45,19 +56,32 @@ final class DefaultSuiteMigration {
             let queues = allowed.filter { $0.hasPrefix(SDKStorageKeys.requests(forApiKey: "")) }
             let ordinary = allowed.subtracting(identity).subtracting(queues)
             var copied: [String] = []
+            var reports: LegacyPurchaseReportMigration?
             for key in identity + ordinary {
                 guard let sourceValue = source.object(forKey: key) else { continue }
                 if destination.object(forKey: key) == nil {
                     destination.set(sourceValue, forKey: key)
                     guard let stored = destination.object(forKey: key) as? NSObject,
-                          stored.isEqual(sourceValue) else { return }
+                          stored.isEqual(sourceValue) else {
+                        if key == LegacyPurchaseReportMigration.keyed {
+                            reports?.recordFailure(keyed: sourceValue as? Data)
+                        }
+                        return
+                    }
                 }
                 // Only a verified 6.x identity transfer authorizes reading
                 // its mixed archive. The generic key stays with the host.
                 if key == LegacyDefaults.userIdKey, let legacyProject,
                    let uid = sourceValue as? String, !uid.isEmpty, destination.string(forKey: key) == uid {
                     let migration = LegacyPurchaseReportMigration(host: destination, mirror: nil, apiKey: legacyProject, userId: uid)
-                    guard migration.preserveMixedPurchases(from: source) else { return }
+                    reports = migration
+                    let mixed = source.data(forKey: LegacyPurchaseReportMigration.mixed)
+                    guard migration.preservePurchases(mixed: mixed) else {
+                        // The dedicated archive follows the UID and has not been copied yet.
+                        let keyed = LegacyPurchaseReportMigration.keyed
+                        migration.recordFailure(keyed: allowed.contains(keyed) ? source.data(forKey: keyed) : nil, mixed: mixed)
+                        return
+                    }
                 }
                 copied.append(key)
             }

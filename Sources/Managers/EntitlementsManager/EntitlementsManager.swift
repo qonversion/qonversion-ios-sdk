@@ -249,7 +249,7 @@ private extension EntitlementsManager {
 
         let access = transactionAccess.snapshot()
         let userId = userIdProvider.getUserId()
-        return stored.filter { access.allows($0.value, localSources: sources, userId: userId, backend: backend[$0.key]) }
+        return stored.filter { access.allows($0.value, localSources: sources, userId: userId, backend: backend[$0.key], fresh: true) }
     }
 }
 
@@ -568,12 +568,16 @@ private extension EntitlementsManager {
 /// Project changes erase the journal together with the other SDK storage keys.
 struct TransactionAccess {
     static let storageKey = "qonversion.keys.transactionAccess"
+    static let restrictionsKey = "qonversion.keys.pendingTransactionRestrictions"
     static let localGrantsKey = "qonversion.keys.localGrantSources"
     private static let lock = NSLock()
     let localStorage: LocalStorageInterface
 
     struct State: Codable, Equatable {
         var owners: [String: String] = [:]
+        // A restore may report only the newest renewal. Link its chain to
+        // that confirmation without assigning or acknowledging the original.
+        var restoredRenewals: [String: String]?
         var denials: Set<String> = []
         var queued: Set<String> = []
         var userChanged = false
@@ -588,10 +592,20 @@ struct TransactionAccess {
 
         // A delayed refusal must not undo a confirmation received during its POST.
         var confirmations: [String: Int]?
-        // Keep the high-water mark across evictions. Earlier journals only
+        // Keep the ordering of confirmations and refusals across evictions. Earlier journals only
         // counted per transaction, so start above their highest revision.
         var confirmationSequence: Int? = nil
         var latestConfirmation: Int { confirmationSequence ?? confirmations?.values.max() ?? 0 }
+
+        // An authoritative GET can supersede an earlier refusal for this
+        // exact transaction in its fresh cache, never for a local calculation.
+        var lastRefusal: [String: Int]?
+
+        mutating func recordRefusal(_ id: String) {
+            confirmationSequence = latestConfirmation &+ 1
+            if lastRefusal == nil { lastRefusal = [:] }
+            lastRefusal?[id] = confirmationSequence
+        }
 
         func revision(_ id: String?) -> Int {
             id.flatMap { confirmations?[$0] } ?? 0
@@ -607,7 +621,17 @@ struct TransactionAccess {
             blockedUsers?[id]?.contains(userId) == true
         }
 
-        mutating func confirm(_ id: String, userId: String) {
+        mutating func confirm(_ id: String, userId: String, ownerId: String, restoredOriginalId: String?) {
+            // A repeated acknowledgement for the same owner is harmless.
+            // Never carry the previous restore across an ownership change.
+            if restoredOriginalId != nil || excludes(id, userId: ownerId) {
+                restoredRenewals = restoredRenewals?.filter { $0.value != id }
+            }
+            owners[id] = ownerId
+            if let original = restoredOriginalId, !original.isEmpty, id != original, owners[original] == nil {
+                if restoredRenewals == nil { restoredRenewals = [:] }
+                restoredRenewals?[original] = id
+            }
             if confirmations == nil { confirmations = [:] }
             confirmationSequence = latestConfirmation &+ 1
             confirmations?[id] = confirmationSequence
@@ -631,10 +655,11 @@ struct TransactionAccess {
         fileprivate func decision(for transaction: Qonversion.Transaction, userId: String) -> Decision {
             if let id = transaction.id, throttledUsers?[id]?.contains(userId) == true,
                !isConfirmed(id, userId: userId) { return .excluded }
-            return decision(id: transaction.id, originalId: transaction.originalId, userId: userId)
+            return decision(id: transaction.id, originalId: transaction.originalId, userId: userId,
+                            renewal: transaction.storeProductType == .autoRenewable)
         }
 
-        private func decision(id: String?, originalId: String?, userId: String) -> Decision {
+        private func decision(id: String?, originalId: String?, userId: String, renewal: Bool = true) -> Decision {
             if let id, blocksReport(id, userId: userId) || denials.contains(id) { return .excluded }
             let pending = id.map(queued.contains) ?? false
             if let id, let owner = owners[id] {
@@ -645,6 +670,14 @@ struct TransactionAccess {
             if let originalId, !queued.contains(originalId), let owner = owners[originalId] {
                 if owner == userId && !denials.contains(originalId) { return .allowed }
                 return pending ? .unresolved : .excluded
+            }
+            if renewal, let id, let originalId, id != originalId, owners[originalId] == nil,
+               let renewal = restoredRenewals?[originalId] {
+                guard !queued.contains(originalId), !excludes(originalId, userId: userId),
+                      throttledUsers?[originalId]?.contains(userId) != true,
+                      !queued.contains(renewal), !excludes(renewal, userId: userId),
+                      isConfirmed(renewal, userId: userId) else { return .unresolved }
+                return .allowed
             }
             // An unassigned StoreKit purchase is not evidence that the SDK
             // account selected after a switch owns it.
@@ -664,7 +697,7 @@ struct TransactionAccess {
             return revision(key) > backend.confirmation
         }
 
-        fileprivate func allows(_ grant: Qonversion.Entitlement, localSources: [String: LocalGrantSource]?, userId: String, backend: BackendGrantContext?) -> Bool {
+        fileprivate func allows(_ grant: Qonversion.Entitlement, localSources: [String: LocalGrantSource]?, userId: String, backend: BackendGrantContext?, fresh: Bool = false) -> Bool {
             guard grant.source == .appStore || grant.source == .unknown else { return true }
             // A damaged index cannot establish which cached grants came from
             // StoreKit. Only independent sources can be reused in that case.
@@ -674,7 +707,13 @@ struct TransactionAccess {
             }
             let transactions = grant.transactions.filter { $0.transactionId != nil }
             return transactions.isEmpty || transactions.contains {
-                !excludesCached($0.transactionId, originalId: $0.originalTransactionId, userId: userId, backend: backend)
+                if fresh, let backend, backend.userId == userId, let id = $0.transactionId,
+                   denials.contains(id) || blocksReport(id, userId: userId),
+                   let refusal = lastRefusal?[id], refusal <= backend.confirmation,
+                   max(revision(id), revision($0.originalTransactionId)) <= backend.confirmation {
+                    return true
+                }
+                return !excludesCached($0.transactionId, originalId: $0.originalTransactionId, userId: userId, backend: backend)
             }
         }
 
@@ -687,11 +726,13 @@ struct TransactionAccess {
                 if confirmationSequence == nil { confirmationSequence = latestConfirmation }
                 let expired = recent.removeFirst()
                 owners[expired] = nil
+                restoredRenewals = restoredRenewals?.filter { $0.key != expired && $0.value != expired }
                 denials.remove(expired)
                 queued.remove(expired)
                 blockedUsers?[expired] = nil
                 throttledUsers?[expired] = nil
                 confirmations?[expired] = nil
+                lastRefusal?[expired] = nil
                 userChanged = true
             }
         }
@@ -716,16 +757,61 @@ struct TransactionAccess {
     }
 
     private func read() -> State {
-        var unreadable = false
+        var state: State
         do {
-            if let state = try stored(State.self, forKey: Self.storageKey) { return state }
+            state = try stored(State.self, forKey: Self.storageKey) ?? State()
         } catch {
-            // The journal may have held a switch, a refusal or another owner.
-            // Preserve this restriction on the next successful journal write.
-            unreadable = true
+            state = State(userChanged: true)
         }
-        let previous = try? localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self)
-        return State(denials: Set(previous ?? []), userChanged: unreadable, recent: previous ?? [])
+        // An older but readable journal can predate a switch or refusal.
+        let uid = localStorage.string(forKey: UserServiceStorageKeys.userIdKey.rawValue)
+        if let uid, let original = localStorage.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue),
+           uid != original { state.userChanged = true }
+        if let previous = try? localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self) {
+            for id in previous where !state.denials.contains(id) && (state.owners[id] == nil || state.owners[id] == uid) {
+                state.remember(id)
+                state.denials.insert(id)
+                state.lastRefusal?[id] = nil
+            }
+        }
+        if let data = localStorage.data(forKey: Self.restrictionsKey),
+           let pending = try? JSONDecoder().decode(State.self, from: data) {
+            state.userChanged = state.userChanged || pending.userChanged
+            // A recovered refusal has no reliable position relative to a GET.
+            for id in pending.denials { state.lastRefusal?[id] = nil }
+            state.denials.formUnion(pending.denials)
+            if let blocked = pending.blockedUsers {
+                for id in blocked.keys { state.lastRefusal?[id] = nil }
+                state.blockedUsers = (state.blockedUsers ?? [:]).merging(blocked) { $0.union($1) }
+            }
+        }
+        return state
+    }
+
+    // UserDefaults does not acknowledge a disk flush. Verify that the exact
+    // state is readable before finishing a transaction or deleting its retry.
+    private func write(_ state: State) throws {
+        try localStorage.set(state, forKey: Self.storageKey)
+        guard try stored(State.self, forKey: Self.storageKey) == state else {
+            throw QonversionError(type: .storageSerializationFailed)
+        }
+        if localStorage.data(forKey: Self.restrictionsKey) != nil {
+            localStorage.removeObject(forKey: Self.restrictionsKey)
+        }
+    }
+
+    // Recovery can only restrict access. Never use a fallback write to
+    // acknowledge a payment. Fold it into the next successful journal write.
+    private func writeRestrictions(_ state: State) throws {
+        do {
+            try write(state)
+        } catch {
+            let pending = State(denials: state.denials, userChanged: state.userChanged, blockedUsers: state.blockedUsers)
+            if let data = try? JSONEncoder().encode(pending) {
+                localStorage.set(rawData: data, forKey: Self.restrictionsKey)
+            }
+            throw error
+        }
     }
 
     func snapshot() -> State {
@@ -744,11 +830,12 @@ struct TransactionAccess {
         snapshot().owners[transactionId]
     }
 
-    private func update(_ change: (inout State) -> Void) {
+    @discardableResult
+    private func update(_ change: (inout State) -> Void) -> Bool {
         Self.lock.withLock {
             var state = read()
             change(&state)
-            try? localStorage.set(state, forKey: Self.storageKey)
+            return (try? write(state)) != nil
         }
     }
 
@@ -783,7 +870,7 @@ struct TransactionAccess {
             state.remember(id)
             state.owners[id] = userId
             state.queued.remove(id)
-            try localStorage.set(state, forKey: Self.storageKey)
+            try write(state)
         }
     }
 
@@ -791,7 +878,7 @@ struct TransactionAccess {
     /// outlives that UID's gate session, but cannot undo a later ownership
     /// transfer. Persist before the caller drops the only queued copy.
     func recordReplay(_ transactionId: String, reportedBy userId: String, result: TransactionReportsGate.ReplayResult,
-                      restoreRevision: Int? = nil) throws {
+                      restoreRevision: Int? = nil, restoredOriginalId: String? = nil) throws {
         try Self.lock.withLock {
             var state = read()
             switch result {
@@ -800,6 +887,7 @@ struct TransactionAccess {
                 state.remember(transactionId)
                 if state.blockedUsers == nil { state.blockedUsers = [:] }
                 state.blockedUsers?[transactionId, default: []].insert(userId)
+                state.recordRefusal(transactionId)
             case .accepted(let ownerId):
                 // Only an explicit restore in the active session can replace
                 // a prior owner. A transfer during the POST always wins.
@@ -810,8 +898,8 @@ struct TransactionAccess {
                 }
                 state.remember(transactionId)
                 state.queued.remove(transactionId)
-                state.confirm(transactionId, userId: userId)
-                state.owners[transactionId] = ownerId.flatMap { $0.isEmpty ? nil : $0 } ?? userId
+                let owner = ownerId.flatMap { $0.isEmpty ? nil : $0 } ?? userId
+                state.confirm(transactionId, userId: userId, ownerId: owner, restoredOriginalId: restoredOriginalId)
                 state.denials.remove(transactionId)
             case .rejected(let revision):
                 guard state.revision(transactionId) == revision else { return }
@@ -820,16 +908,21 @@ struct TransactionAccess {
                 state.queued.remove(transactionId)
                 state.owners[transactionId] = userId
                 state.denials.insert(transactionId)
+                state.recordRefusal(transactionId)
             }
-            try localStorage.set(state, forKey: Self.storageKey)
+            if case .accepted = result {
+                try write(state)
+            } else {
+                try writeRestrictions(state)
+            }
         }
     }
 
-    func confirm(_ transactionId: String, ownerId: String) {
+    @discardableResult
+    func confirm(_ transactionId: String, ownerId: String, restoredOriginalId: String? = nil) -> Bool {
         update { state in
             state.remember(transactionId)
-            state.owners[transactionId] = ownerId
-            state.confirm(transactionId, userId: ownerId)
+            state.confirm(transactionId, userId: ownerId, ownerId: ownerId, restoredOriginalId: restoredOriginalId)
             state.denials.remove(transactionId)
             state.queued.remove(transactionId)
         }
@@ -845,12 +938,16 @@ struct TransactionAccess {
             if let userId, let owner = state.owners[transactionId], owner != userId { return false }
             state.remember(transactionId)
             state.denials.insert(transactionId)
-            try? localStorage.set(state, forKey: Self.storageKey)
-            return true
+            state.recordRefusal(transactionId)
+            return (try? writeRestrictions(state)) != nil
         }
     }
 
     func userDidChange() {
-        update { $0.userChanged = true }
+        Self.lock.withLock {
+            var state = read()
+            state.userChanged = true
+            try? writeRestrictions(state)
+        }
     }
 }

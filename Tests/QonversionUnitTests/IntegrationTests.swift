@@ -1004,3 +1004,73 @@ extension IntegrationTests {
         XCTAssertTrue(network.recordedRequests("GET", "/v4/users/QON_owner/entitlements").isEmpty)
     }
 }
+
+// Simulate a UserDefaults implementation that returns normally but keeps the
+// previous journal. All other storage and serialization use the real SDK.
+private final class DroppedJournalDefaults: UserDefaults, @unchecked Sendable {
+    override func set(_ value: Any?, forKey key: String) {
+        if value is Data, key == TransactionAccess.storageKey || key == "qonversion.keys.rejectedTransactions" { return }
+        super.set(value, forKey: key)
+    }
+}
+
+extension IntegrationTests {
+    func testSweepRequiresReadableConfirmationBeforeFinishAndRetriesWhenStorageRecovers() async throws {
+        let suite = "journal." + UUID().uuidString
+        let store = try XCTUnwrap(DroppedJournalDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let tx = Qonversion.Transaction(id: "paid", productId: "com.example.lifetime", purchaseDate: Date(), jws: "verified")
+        for (index, defaults) in [store, try XCTUnwrap(UserDefaults(suiteName: suite))].enumerated() {
+            world = SdkWorld(userDefaults: defaults, launchMode: .subscriptionManagement)
+            world.stubHappyUser()
+            world.network.stub("POST", "/v4/users/*/purchases", body: #"{"user_id":"\#(world.uid)"}"#)
+            world.network.stub("GET", "/v4/users/*/entitlements", body: #"{"object":"list","data":[]}"#)
+            world.storeKit.fetchUnfinishedResult = [tx]
+            await world.purchasesManager.processUnfinishedTransactions()
+            let journal = TransactionAccess(localStorage: world.assembly.servicesAssembly.miscAssembly.localStorage())
+            XCTAssertEqual(world.network.recordedRequests("POST", "/v4/users/*/purchases").count, 1)
+            XCTAssertEqual(journal.snapshot().isConfirmed("paid", userId: world.uid), index == 1)
+            XCTAssertEqual(world.storeKit.finishedTransactions.count, index)
+        }
+    }
+
+    func testFailedSwitchWriteCannotGrantUnknownPurchasesToTheReplacementAccount() async throws {
+        let suite = "journal." + UUID().uuidString
+        let store = try XCTUnwrap(DroppedJournalDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        world = SdkWorld(userDefaults: store)
+        world.stubHappyUser()
+        _ = try await world.userManager.obtainUser()
+        try await identifySecondAccount()
+        try await loadLifetimeCatalog()
+        let tx = Qonversion.Transaction(id: "unknown", productId: "com.example.lifetime", purchaseDate: Date(), jws: "verified")
+        let current = await world.entitlementsManager.localFallbackEntitlements(for: [tx])
+        XCTAssertNil(current["premium"])
+        let next = SdkWorld(userDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        XCTAssertEqual(next.uid, "QON_account_b")
+        let relaunched = await next.entitlementsManager.localFallbackEntitlements(for: [tx])
+        XCTAssertNil(relaunched["premium"])
+    }
+
+    func testFailedRefusalWritesCannotRestoreOfflineAccessOnRelaunch() async throws {
+        let suite = "journal." + UUID().uuidString
+        let store = try XCTUnwrap(DroppedJournalDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        world = SdkWorld(userDefaults: store)
+        world.stubHappyUser()
+        try await loadLifetimeCatalog()
+        world.network.stub("POST", "/v4/users/*/purchases", status: 422, body: #"{"error":{"code":"conflicting_purchase_found","type":"logical","message":"Refused"}}"#)
+        let tx = Qonversion.Transaction(id: "refused", productId: "com.example.lifetime", purchaseDate: Date(), jws: "verified")
+        world.storeKit.restoreResult = [tx]
+        _ = try? await world.purchasesManager.restore()
+        XCTAssertEqual(world.network.recordedRequests("POST", "/v4/users/*/purchases").count, 1)
+        let next = SdkWorld(userDefaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        let relaunched = await next.entitlementsManager.localFallbackEntitlements(for: [tx])
+        XCTAssertNil(relaunched["premium"])
+        let journal = TransactionAccess(localStorage: next.assembly.servicesAssembly.miscAssembly.localStorage())
+        XCTAssertTrue(journal.snapshot().denials.contains("refused"))
+        XCTAssertTrue(journal.confirm("refused", ownerId: next.uid))
+        XCTAssertTrue(journal.snapshot().allows(tx, userId: next.uid))
+        XCTAssertNil(store.data(forKey: TransactionAccess.restrictionsKey))
+    }
+}
