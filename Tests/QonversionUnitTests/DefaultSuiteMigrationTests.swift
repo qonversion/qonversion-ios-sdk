@@ -431,3 +431,67 @@ final class DefaultSuiteMigrationTests: XCTestCase {
         XCTAssertNil(destination.object(forKey: "sourceVersion"))
     }
 }
+
+extension DefaultSuiteMigrationTests {
+    func testInterruptedPaymentCopyResumesAfterAccountSwitchWithoutImportingAnotherUsersState() throws {
+        let suite = "migration-switch-" + UUID().uuidString
+        let observed = try XCTUnwrap(ObservedDefaults(suiteName: suite))
+        defer { observed.removePersistentDomain(forName: suite) }
+        destination = observed
+        let (key, keys) = prepareQueues()
+        let old = RequestsStorage(userDefaults: source, storeKey: key)
+        let current = RequestsStorage(userDefaults: destination, storeKey: key)
+        let attribution = auxiliary("appleSearchAds-buyer", "attribution")
+        old.append(attribution)
+        old.append(report("payment"))
+        let migration = DefaultSuiteMigration(source: source, destination: destination)
+        observed.droppedWriteKey = key
+        migration.move(keys: keys)
+        XCTAssertEqual(old.fetchRequests(), [attribution, report("payment")])
+        current.clean()
+        destination.set("other", forKey: UserServiceStorageKeys.userIdKey.rawValue)
+        source.set("old-access", forKey: "qonversion.keys.entitlements")
+        migration.move(keys: keys)
+        XCTAssertEqual(old.fetchRequests(), [attribution, report("payment")])
+        observed.droppedWriteKey = nil
+        let full = (0..<RequestsStorage.maxStoredRequests).map { auxiliary("createDevice-\($0)", "device") }
+        destination.set(try JSONEncoder().encode(full), forKey: key)
+        migration.move(keys: keys)
+        XCTAssertEqual(current.fetchRequests(), full + [report("payment")])
+        XCTAssertEqual(old.fetchRequests(), [attribution])
+        XCTAssertNil(destination.object(forKey: "qonversion.keys.entitlements"))
+        XCTAssertEqual(destination.string(forKey: UserServiceStorageKeys.userIdKey.rawValue), "other")
+        XCTAssertEqual(source.string(forKey: UserServiceStorageKeys.userIdKey.rawValue), "buyer")
+    }
+
+    func testAccountConflictMovesOnlyMatchingProjectPaymentsAndReplaysToOriginalEndpoint() async throws {
+        let (key, keys) = prepareQueues()
+        let old = RequestsStorage(userDefaults: source, storeKey: key)
+        let current = RequestsStorage(userDefaults: destination, storeKey: key)
+        let payment = StoredRequest(url: "https://api/v4/users/buyer/purchases", method: "POST",
+                                    body: Data("proof".utf8), dedupKey: "createPurchase-buyer-42",
+                                    transactionId: "42", retry: .init(after: .distantPast, status: 429))
+        old.append(payment)
+        let migration = DefaultSuiteMigration(source: source, destination: destination)
+        destination.set("other", forKey: UserServiceStorageKeys.userIdKey.rawValue)
+        destination.set("other-project", forKey: SDKStorageKeys.apiKey)
+        migration.move(keys: keys)
+        XCTAssertEqual(old.fetchRequests(), [payment])
+        XCTAssertTrue(current.fetchRequests().isEmpty)
+
+        destination.set("project", forKey: SDKStorageKeys.apiKey)
+        migration.move(keys: keys)
+        XCTAssertEqual(current.fetchRequests(), [payment])
+        XCTAssertNil(source.object(forKey: key))
+        let network = MockNetworkProvider()
+        network.responseData = Data(#"{"user_id":"buyer"}"#.utf8)
+        let processor = RequestProcessor(
+            baseURL: "https://api.qonversion.io/", networkProvider: network, headersBuilder: MockHeadersBuilder(),
+            errorHandler: MockNetworkErrorHandler(), decoder: MockResponseDecoder(), retriableRequestKinds: [.createPurchase],
+            requestsStorage: current, rateLimiter: MockRateLimiter(), userIdProvider: InternalConfig(userId: "other")
+        )
+        try await requireReplayCompletion(processor.processStoredRequests())
+        XCTAssertEqual(network.sentRequests.map { $0.url?.path }, ["/v4/users/buyer/purchases"])
+        XCTAssertTrue(current.fetchRequests().isEmpty)
+    }
+}

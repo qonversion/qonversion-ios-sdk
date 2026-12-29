@@ -231,12 +231,13 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     }
 
     @discardableResult
-    private func recordRejectedTransaction(_ transactionId: String, userId: String, in session: Int) -> Bool {
+    private func recordRejectedTransaction(_ transactionId: String, userId: String, in session: Int, since revision: Int) -> Bool {
         rejectedLock.lock()
         defer { rejectedLock.unlock() }
 
         guard userId == userIdProvider.getUserId(), session == reportsGate.currentSession else { return false }
-        transactionAccess.reject(transactionId)
+        // Skip the session list too if a newer acknowledgement has already won.
+        guard transactionAccess.reject(transactionId, since: revision) else { return true }
         var rejected: [String] = storedRejectedTransactions()
         guard !rejected.contains(transactionId) else { return true }
 
@@ -251,9 +252,9 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
 
     /// The refusal list belongs to one session. The offline journal follows
     /// the original purchase across sessions, unless ownership has moved.
-    private func recordReportRefusal(_ id: String, userId: String, session: Int?) {
-        if let session, recordRejectedTransaction(id, userId: userId, in: session) { return }
-        transactionAccess.reject(id, reportedBy: userId)
+    private func recordReportRefusal(_ id: String, userId: String, session: Int?, since revision: Int) {
+        if let session, recordRejectedTransaction(id, userId: userId, in: session, since: revision) { return }
+        transactionAccess.reject(id, reportedBy: userId, since: revision)
     }
 
     private func recordBlockIfNeeded(_ error: Error, _ id: String?, userId: String, since revision: Int, operation: StoredRequest.Operation = .payment) {
@@ -380,8 +381,8 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             recordTransactionOwner(id, ownerId: ownerId ?? userId, reportedBy: userId, in: session)
         case .blocked:
             break // Already persisted before the replay released its claim.
-        case .rejected:
-            recordRejectedTransaction(id, userId: userId, in: session)
+        case .rejected(let revision):
+            recordRejectedTransaction(id, userId: userId, in: session, since: revision)
         }
     }
 
@@ -491,11 +492,11 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             // A refusal can stop automatic reporting but never confirms delivery.
             if error.isUnacceptablePurchase, let id: String = transaction.id {
                 let sameBuyer = await userManager.identitySnapshot == buyer && buyerSession == reportsGate.currentSession
-                if !sameBuyer || !recordRejectedTransaction(id, userId: userId, in: buyerSession) {
+                if !sameBuyer || !recordRejectedTransaction(id, userId: userId, in: buyerSession, since: revision) {
                     // A refused purchase can remain in StoreKit's entitlement
                     // history. Its original buyer must not regain it offline.
                     do {
-                        try transactionAccess.recordReplay(id, reportedBy: userId, result: .rejected)
+                        try transactionAccess.recordReplay(id, reportedBy: userId, result: .rejected(since: revision))
                     } catch let storageError {
                         logger.error("Could not save the purchase refusal: " + storageError.message)
                         throw QonversionError(type: .purchaseReportingFailed, error: error)
@@ -817,7 +818,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             }
             if error.isUnacceptablePurchase, let id = transaction.id {
                 let current = await userManager.identitySnapshot == session
-                recordReportRefusal(id, userId: userId, session: current ? gateSession : nil)
+                recordReportRefusal(id, userId: userId, session: current ? gateSession : nil, since: revision)
             }
             // Only an id this call took may be released — the other holder
             // still owes the rest of that transaction's outcome.
@@ -1001,7 +1002,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                     purchaseAssociationsStorage.remove(transactionId: transaction.id)
                 }
                 if error.isUnacceptablePurchase, let id = transaction.id {
-                    recordReportRefusal(id, userId: userId, session: session)
+                    recordReportRefusal(id, userId: userId, session: session, since: revision)
                 }
                 guard session == reportsGate.currentSession else {
                     allReported = false
@@ -1324,7 +1325,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                 purchaseAssociationsStorage.remove(transactionId: transaction.id)
             }
             if error.isUnacceptablePurchase, let id = transaction.id {
-                recordReportRefusal(id, userId: reportUserId, session: session)
+                recordReportRefusal(id, userId: reportUserId, session: session, since: revision)
             }
             guard session == reportsGate.currentSession else { return }
             if let claim, error.backendStatusCode == 429 {
@@ -1383,6 +1384,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     /// and no deferred purchase is emitted. The host learns about it from the
     /// recalculated entitlements published to ``entitlementsUpdates()``.
     private func processRevocation(of transaction: Qonversion.Transaction) async {
+        if let id = transaction.id { reportsGate.discardObservation(id) }
         // Finished before the dedup gate below: an unfinished revocation is
         // re-delivered on every launch. In Analytics mode the host app owns
         // the lifecycle, exactly as for a purchase.

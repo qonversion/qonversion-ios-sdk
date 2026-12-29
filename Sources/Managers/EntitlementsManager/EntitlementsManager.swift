@@ -760,7 +760,8 @@ struct TransactionAccess {
                 state.confirm(transactionId, userId: userId)
                 state.owners[transactionId] = ownerId.flatMap { $0.isEmpty ? nil : $0 } ?? userId
                 state.denials.remove(transactionId)
-            case .rejected:
+            case .rejected(let revision):
+                guard state.revision(transactionId) == revision else { return }
                 guard state.owners[transactionId] == nil || state.owners[transactionId] == userId else { return }
                 state.remember(transactionId)
                 state.queued.remove(transactionId)
@@ -781,13 +782,18 @@ struct TransactionAccess {
         }
     }
 
-    func reject(_ transactionId: String, reportedBy userId: String? = nil) {
-        update { state in
+    @discardableResult
+    func reject(_ transactionId: String, reportedBy userId: String? = nil, since revision: Int? = nil) -> Bool {
+        Self.lock.withLock {
+            var state = read()
+            if let revision, state.revision(transactionId) != revision { return false }
             // A late refusal cannot undo a transfer. For an unassigned
             // purchase, deny offline access without inventing an owner.
-            if let userId, let owner = state.owners[transactionId], owner != userId { return }
+            if let userId, let owner = state.owners[transactionId], owner != userId { return false }
             state.remember(transactionId)
             state.denials.insert(transactionId)
+            try? localStorage.set(state, forKey: Self.storageKey)
+            return true
         }
     }
 

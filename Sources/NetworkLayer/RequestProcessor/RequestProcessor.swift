@@ -225,7 +225,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                             : nil
                         let result: TransactionReportsGate.ReplayResult
                         if blocked { result = .blocked(since: revision) }
-                        else if rejected { result = .rejected }
+                        else if rejected { result = .rejected(since: revision) }
                         else { result = .accepted(ownerId: ownerId) }
                         // A previous UID has no claim, or lost its claim while
                         // awaiting HTTP. Its durable outcome is independent of

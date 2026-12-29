@@ -21,11 +21,14 @@ final class DefaultSuiteMigration {
         Self.lock.withLock {
             // The account and project form a single snapshot. Filling individual
             // gaps from a different domain can grant its cached access to this user.
-            // Leave a conflicting source intact, including undelivered payments.
+            // Only project-scoped reports can survive a switch to another account.
             let identityKeys = [SDKStorageKeys.apiKey, UserServiceStorageKeys.userIdKey.rawValue]
             for identityKey in identityKeys {
                 if let current = destination.string(forKey: identityKey),
                    current != source.string(forKey: identityKey) {
+                    if identityKey == UserServiceStorageKeys.userIdKey.rawValue {
+                        movePurchaseReports(keys: keys)
+                    }
                     return
                 }
             }
@@ -57,6 +60,27 @@ final class DefaultSuiteMigration {
             for key in copied.reversed() {
                 source.removeObject(forKey: key)
             }
+        }
+    }
+
+    // A failed copy can leave the old queue behind after sign-in. Replay
+    // uses each purchase endpoint's original UID, never the active account.
+    private func movePurchaseReports(keys: [String]) {
+        guard let project = source.string(forKey: SDKStorageKeys.apiKey), !project.isEmpty,
+              destination.string(forKey: SDKStorageKeys.apiKey) == project else { return }
+        let key = SDKStorageKeys.requests(forApiKey: project)
+        guard keys.contains(key), let data = source.data(forKey: key),
+              let requests = try? JSONDecoder().decode([StoredRequest].self, from: data) else { return }
+        let reports = requests.filter(\.isPurchaseReport)
+        let remaining = requests.filter { !$0.isPurchaseReport }
+        guard !reports.isEmpty, reports.allSatisfy({ ReportIdentity($0) != nil }),
+              let payload = try? JSONEncoder().encode(reports),
+              let remainder = try? JSONEncoder().encode(remaining),
+              copyQueue(payload, forKey: key) else { return }
+        if remaining.isEmpty {
+            source.removeObject(forKey: key)
+        } else {
+            source.set(remainder, forKey: key)
         }
     }
 

@@ -109,7 +109,12 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
         var requests: [StoredRequest] = fetchStoredRequests()
         guard let index = requests.firstIndex(where: { $0.matchesReplay(request) }) else { return }
 
-        requests[index] = replacement.addingPrerequisites(from: requests[index]) ?? replacement
+        let current = requests[index]
+        var updated = replacement.addingPrerequisites(from: current) ?? replacement
+        if current.retry != request.retry, let retry = current.retry, retry.after > (updated.retry?.after ?? .distantPast) {
+            updated.retry = retry
+        }
+        requests[index] = updated
         persist(requests)
     }
 
@@ -160,11 +165,13 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
 }
 
 extension StoredRequest {
-    /// Only a new user-creation prerequisite can change the stored copy
-    /// while this send is in flight. Never match a different payload, UID,
-    /// trigger or a later attempt, even under the same transaction key.
+    /// A concurrent append can extend Retry-After or add a user prerequisite.
+    /// The original payload, UID, operation and attempt must all still match.
     fileprivate func matchesReplay(_ sent: StoredRequest) -> Bool {
-        self == sent || (sent.isPurchaseReport && sent.addingPrerequisites(from: self) == self)
+        guard sent.isPurchaseReport else { return self == sent }
+        var expected = sent.addingPrerequisites(from: self) ?? sent
+        expected.retry = retry
+        return self == expected
     }
 
     /// A duplicate may establish a missing user dependency, but cannot

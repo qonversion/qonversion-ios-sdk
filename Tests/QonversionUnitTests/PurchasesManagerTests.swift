@@ -1102,6 +1102,14 @@ final class PurchasesManagerTests: XCTestCase {
     }
 
     func testLateHistoryBlockCannotUndoSuccessfulRestore() async throws {
+        try await assertLateHistoryRefusal("restore_required")
+    }
+
+    func testLateLegacyHistoryRefusalCannotUndoSuccessfulRestore() async throws {
+        try await assertLateHistoryRefusal("conflicting_purchase_found")
+    }
+
+    private func assertLateHistoryRefusal(_ code: String) async throws {
         manager = makeManager(launchMode: .subscriptionManagement)
         let transaction = makeTransaction(id: "late")
         facade.historicalDataResult = [transaction]
@@ -1115,11 +1123,13 @@ final class PurchasesManagerTests: XCTestCase {
         let history = Task { await self.manager.syncHistoricalData() }
         await waitUntil { self.service.sentTriggers == [.syncHistoricalData] }
         _ = try await manager.restore()
-        service.error = blockedError("restore_required")
+        service.error = blockedError(code)
         await gate.open()
         _ = await history.value
         service.error = nil
         let state = TransactionAccess(localStorage: localStorage).snapshot()
+        let refused = try localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self)
+        XCTAssertFalse(refused?.contains("late") == true)
         XCTAssertTrue(state.allows(transaction, userId: uid))
         XCTAssertFalse(state.blocksReport("late", userId: uid))
         await manager.processUnfinishedTransactions()
@@ -2808,7 +2818,7 @@ final class PurchasesManagerTests: XCTestCase {
         await manager.processUnfinishedTransactions()
         XCTAssertTrue(facade.finishedTransactions.isEmpty)
 
-        await reportsGate.completeReplay(replay, userId: uid, result: .rejected)
+        await reportsGate.completeReplay(replay, userId: uid, result: .rejected(since: 0))
 
         XCTAssertTrue(facade.finishedTransactions.isEmpty)
         XCTAssertTrue(service.sentTransactions.isEmpty)
@@ -2940,9 +2950,9 @@ final class PurchasesManagerTests: XCTestCase {
         let session = gate.currentSession
         let payment = makeTransaction(id: "paid")
         let access = TransactionAccess(localStorage: localStorage)
-        try access.recordReplay("paid", reportedBy: uid, result: .rejected)
+        try access.recordReplay("paid", reportedBy: uid, result: .rejected(since: 0))
         manager.userDidChange()
-        manager.recordReplayDecision("paid", userId: uid, result: .rejected, session: session)
+        manager.recordReplayDecision("paid", userId: uid, result: .rejected(since: 0), session: session)
 
         let rejected = try localStorage.object(forKey: "qonversion.keys.rejectedTransactions", dataType: [String].self)
         XCTAssertNil(rejected)
@@ -3960,14 +3970,34 @@ final class PurchasesManagerTests: XCTestCase {
     }
 
     func testDelayedPaymentReplayCompletesEarlierUnfinishedSweep() async throws {
+        try await checkDelayedPaymentReplay(.uninterrupted)
+    }
+
+    func testFailedRestoreDoesNotDiscardThrottledPaymentObservation() async throws {
+        try await checkDelayedPaymentReplay(.failedRestore)
+    }
+
+    func testRevocationRetiresThrottledPaymentObservation() async throws {
+        try await checkDelayedPaymentReplay(.revocation)
+    }
+
+    func testSecondRateLimitDoesNotDiscardThrottledPaymentObservation() async throws {
+        try await checkDelayedPaymentReplay(.anotherRateLimit)
+    }
+
+    private enum ReplayInterruption { case uninterrupted, failedRestore, revocation, anotherRateLimit }
+
+    private func checkDelayedPaymentReplay(_ interruption: ReplayInterruption) async throws {
         let gate = TransactionReportsGate()
         let queue = RequestsStorage(userDefaults: TestDefaults.makeIsolated(), storeKey: "delayed")
         let network = MockNetworkProvider()
         network.responseData = Data("{\"user_id\":\"\(uid)\"}".utf8)
         let access = TransactionAccess(localStorage: localStorage)
+        let decoder = ResponseDecoder(decoder: JSONDecoder.qonversionTest)
         let processor = RequestProcessor(
             baseURL: "https://api.qonversion.io/", networkProvider: network, headersBuilder: MockHeadersBuilder(),
-            errorHandler: MockNetworkErrorHandler(), decoder: MockResponseDecoder(), retriableRequestKinds: [.createPurchase],
+            errorHandler: NetworkErrorHandler(criticalErrorCodes: [], decoder: decoder), decoder: decoder,
+            retriableRequestKinds: [.createPurchase],
             requestsStorage: queue, rateLimiter: MockRateLimiter(), transportRetryDelayCeiling: 0,
             reportsGate: gate, userIdProvider: config, transactionAccess: access
         )
@@ -3981,16 +4011,48 @@ final class PurchasesManagerTests: XCTestCase {
         let deadline = Date().addingTimeInterval(0.6)
         queue.append(StoredRequest(url: "https://api.qonversion.io/v4/users/\(uid)/purchases",
             method: "POST", body: Data("{}".utf8), dedupKey: "createPurchase-\(uid)-\(id)",
-            trigger: RequestTrigger.purchase.rawValue, transactionId: id, retry: .init(after: deadline, status: 429)))
+            trigger: RequestTrigger.purchase.rawValue, attempt: 0, transactionId: id, retry: .init(after: deadline, status: 429)))
 
-        let replay = processor.processStoredRequests()
+        let replay = interruption == .uninterrupted ? processor.processStoredRequests() : nil
         await manager.processUnfinishedTransactions()
         XCTAssertLessThan(Date(), deadline)
         XCTAssertTrue(network.sentRequests.isEmpty)
-        try await requireReplayCompletion(replay)
-        XCTAssertEqual(network.sentRequests.count, 1)
+        let url = try XCTUnwrap(URL(string: "https://api.qonversion.io/v4/users/\(uid)/purchases"))
+        switch interruption {
+        case .uninterrupted:
+            break
+        case .revocation:
+            facade.unfinishedTransactionsResult = [makeRevokedTransaction(id: id)]
+            await manager.processUnfinishedTransactions()
+            XCTAssertEqual(facade.finishedTransactions.count, 1)
+        case .failedRestore, .anotherRateLimit:
+            let status = interruption == .failedRestore ? 400 : 429
+            network.response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil))
+            network.responseData = Data("{}".utf8)
+            if interruption == .failedRestore {
+                facade.restoreResult = [makeTransaction(id: id)]
+                let result = try await manager.restoreWithResult()
+                XCTAssertEqual(result.failures.first?.error.backendStatusCode, 400)
+            } else {
+                try await requireReplayCompletion(processor.processStoredRequests())
+                XCTAssertEqual(queue.fetchRequests().first?.retry?.status, 429)
+            }
+            XCTAssertTrue(facade.finishedTransactions.isEmpty)
+            network.response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            network.responseData = Data("{\"user_id\":\"\(uid)\"}".utf8)
+        }
+        try await requireReplayCompletion(replay ?? processor.processStoredRequests())
+        XCTAssertEqual(network.sentRequests.count, interruption == .failedRestore || interruption == .anotherRateLimit ? 2 : 1)
+        XCTAssertTrue(network.sentRequests.allSatisfy { $0.url?.path == url.path })
         XCTAssertTrue(queue.fetchRequests().isEmpty)
         XCTAssertTrue(gate.wasReported(id))
+        if interruption == .revocation {
+            XCTAssertEqual(facade.finishedTransactions.count, 1)
+            XCTAssertTrue(facade.finishedTransactions.allSatisfy { $0.revocationDate != nil })
+            let received = await collector.received
+            XCTAssertTrue(received.isEmpty)
+            return
+        }
         await waitUntil(timeout: 0.5) { await !collector.received.isEmpty }
         let received = await collector.received
         XCTAssertEqual(facade.finishedTransactions.map(\.id), [id])
@@ -4521,5 +4583,25 @@ extension PurchasesManagerTests {
         await manager.processUnfinishedTransactions()
         XCTAssertEqual(service.sentTransactions.last?.transaction.id, "approval")
         XCTAssertEqual(service.sentTransactions.last?.options?.screenUid, "pending")
+    }
+}
+
+extension PurchasesManagerTests {
+    func testRedeliveredDirectPurchaseCannotConsumeAnEarlierPendingContext() async throws {
+        for tagged in [false, true] {
+            await startPendingPaywallPurchase()
+            let unrelated = makeTransaction(id: "direct-\(tagged)", purchaseDate: Date())
+            facade.purchaseResult = unrelated
+            let options = tagged ? Qonversion.PurchaseOptions(screenUid: "direct") : nil
+            _ = try await manager.purchase(makeProduct(), options: options)
+            XCTAssertTrue(facade.finishedTransactions.isEmpty)
+            manager = makeManager(launchMode: .analytics)
+            facade.unfinishedTransactionsResult = [unrelated, makeTransaction(id: "approval-\(tagged)", purchaseDate: Date())]
+            await manager.processUnfinishedTransactions()
+            let sweep = service.sentTransactions.suffix(2)
+            XCTAssertEqual(sweep.map(\.transaction.id), [unrelated.id, "approval-\(tagged)"])
+            XCTAssertNil(sweep.first?.options)
+            XCTAssertEqual(sweep.last?.options?.screenUid, "pending")
+        }
     }
 }

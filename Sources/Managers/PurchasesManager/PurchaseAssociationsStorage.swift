@@ -13,6 +13,9 @@ struct PurchaseAssociations: Codable {
     let screenUid: String?
     // Absent on 6.x contexts, which must not be assigned from history alone.
     var startedAt: Date? = nil
+    // A redelivered purchase from another sheet cannot approve this request.
+    // These exclusions disappear with the pending context.
+    var excludedTransactions: Set<String>? = nil
 }
 
 // @unchecked: lock-guarded.
@@ -69,6 +72,10 @@ final class PurchaseAssociationsStorage: @unchecked Sendable {
             all[Self.key(id)] = attempt.hasContext ? current : PurchaseAssociations(contextKeys: nil, screenUid: nil)
         }
         if attempt.hasContext { all[attempt.storeProductId] = attempt.previous }
+        if let id = transactionId, !id.isEmpty, var pending = all[attempt.storeProductId] {
+            pending.excludedTransactions = (pending.excludedTransactions ?? []).union([id])
+            all[attempt.storeProductId] = pending
+        }
         persist(all)
     }
 
@@ -82,7 +89,8 @@ final class PurchaseAssociationsStorage: @unchecked Sendable {
         if let known = all[key] {
             return known.contextKeys == nil && known.screenUid == nil ? nil : known
         }
-        guard let pending = all[transaction.productId], transaction.revocationDate == nil else { return nil }
+        guard var pending = all[transaction.productId], transaction.revocationDate == nil,
+              pending.excludedTransactions?.contains(id) != true else { return nil }
         if #available(iOS 17.0, macOS 14.0, tvOS 17.0, watchOS 10.0, *), transaction.reason == .renewal { return nil }
         // A restore includes older transactions of the same product. Only
         // a purchase dated at or after this attempt can represent its approval.
@@ -92,6 +100,7 @@ final class PurchaseAssociationsStorage: @unchecked Sendable {
             return nil
         }
         all[transaction.productId] = nil
+        pending.excludedTransactions = nil
         all[key] = pending
         persist(all)
         return pending

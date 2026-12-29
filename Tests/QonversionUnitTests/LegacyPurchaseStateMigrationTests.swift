@@ -575,13 +575,7 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
             let queue = assembly.servicesAssembly.miscAssembly.requestsStorage()
             let auxiliary = StoredRequest(url: "https://api/v4/devices", method: "POST", body: nil, dedupKey: "createDevice-test")
             queue.append(auxiliary)
-            assembly.replayStoredRequests()
-            let deadline = Date().addingTimeInterval(3)
-            while Date() < deadline {
-                let pending = queue.fetchRequests()
-                if !pending.contains(auxiliary) && (offline || pending.isEmpty) { break }
-                try await Task.sleep(nanoseconds: 20_000_000)
-            }
+            try await requireReplayCompletion(assembly.replayStoredRequests())
             XCTAssertFalse(queue.fetchRequests().contains(auxiliary))
             XCTAssertEqual(queue.fetchRequests().compactMap(\.transactionId).sorted(), offline ? ["0", "1"] : [])
             XCTAssertTrue(network.recordedRequests("POST", "/v1/user/purchase").isEmpty)

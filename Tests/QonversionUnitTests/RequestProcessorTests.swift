@@ -43,7 +43,7 @@ final class RequestProcessorTests: XCTestCase {
         super.tearDown()
     }
 
-    private func makeProcessor(proxy: String? = nil, retriableRequestKinds: [Request.Kind] = [], reportsGate: TransactionReportsGate = TransactionReportsGate(), criticalErrorLatch: CriticalErrorLatch = CriticalErrorLatch(), networkProvider: NetworkProviderInterface? = nil, rateLimiter: RateLimiterInterface? = nil, transportRetryDelayCeiling: TimeInterval = 0, transactionAccess: TransactionAccess? = nil, monotonicNanoseconds: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_MONOTONIC) }) -> RequestProcessor {
+    private func makeProcessor(storage: RequestsStorageInterface? = nil, proxy: String? = nil, retriableRequestKinds: [Request.Kind] = [], reportsGate: TransactionReportsGate = TransactionReportsGate(), criticalErrorLatch: CriticalErrorLatch = CriticalErrorLatch(), networkProvider: NetworkProviderInterface? = nil, rateLimiter: RateLimiterInterface? = nil, transportRetryDelayCeiling: TimeInterval = 0, transactionAccess: TransactionAccess? = nil, monotonicNanoseconds: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_MONOTONIC) }) -> RequestProcessor {
         let provider: NetworkProviderInterface = networkProvider ?? self.networkProvider
         let limiter: RateLimiterInterface = rateLimiter ?? self.rateLimiter
 
@@ -54,7 +54,7 @@ final class RequestProcessorTests: XCTestCase {
             errorHandler: errorHandler,
             decoder: responseDecoder,
             retriableRequestKinds: retriableRequestKinds,
-            requestsStorage: requestsStorage,
+            requestsStorage: storage ?? requestsStorage,
             rateLimiter: limiter,
             delayCalculator: IncrementalDelayCalculator(),
             // The backoff itself is proven by IncrementalDelayCalculatorTests;
@@ -403,19 +403,57 @@ final class RequestProcessorTests: XCTestCase {
         XCTAssertEqual(requestsStorage.fetchRequests().compactMap(\.transactionId), ["tx"])
     }
 
+    func testQueuedRestoreRetainsLaterDeadlineAfterConcurrentRestore() async throws {
+        let queue = RequestsStorage(userDefaults: TestDefaults.makeIsolated(), storeKey: "restore")
+        let request = Request.createPurchase(userId: "u", body: ["store_data": ["transaction_id": "tx"] as RequestBodyDict])
+        let processor = makeProcessor(storage: queue, retriableRequestKinds: [.createPurchase])
+        let url = try XCTUnwrap(URL(string: baseURL + "v4/users/u/purchases"))
+        for (live, replay) in [(60, 120), (120, 60)] {
+            XCTAssertTrue(processor.enqueueRestore(request))
+            let initial = try XCTUnwrap(queue.fetchRequests().first)
+            let start = Date()
+            errorHandler.errorToReturn = QonversionError(type: .internal,
+                additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 503])
+            networkProvider.onSend = { [unowned self] in
+                self.networkProvider.onSend = nil
+                self.networkProvider.response = HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil,
+                    headerFields: ["Retry-After": String(live)])!
+                _ = try? await processor.process(request: request, responseType: PurchaseReportResponse.self, trigger: .restore)
+                XCTAssertGreaterThanOrEqual(queue.fetchRequests().first?.retry?.after.timeIntervalSince(start) ?? 0, Double(live))
+                self.networkProvider.response = HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil,
+                    headerFields: ["Retry-After": String(replay)])!
+            }
+            await processor.processStoredRequests()?.value
+            let row = try XCTUnwrap(queue.fetchRequests().first)
+            XCTAssertEqual(row.attempt, initial.attempt + 1)
+            XCTAssertEqual(row.body, initial.body)
+            XCTAssertGreaterThanOrEqual(try XCTUnwrap(row.retry).after.timeIntervalSince(start), 120)
+            queue.remove(row)
+        }
+    }
+
     func testReplayRefusalCannotOverwriteConcurrentRestoreConfirmation() async {
+        await assertReplayRefusalAfterRestore("restore_required")
+    }
+
+    func testLegacyReplayRefusalCannotOverwriteConcurrentRestoreConfirmation() async {
+        await assertReplayRefusalAfterRestore("conflicting_purchase_found")
+    }
+
+    private func assertReplayRefusalAfterRestore(_ code: String) async {
         let access = TransactionAccess(localStorage: MockLocalStorage())
         let processor = makeProcessor(transactionAccess: access)
         networkProvider.response = makeHTTPResponse(statusCode: 422)
         networkProvider.onSend = { access.confirm("paid", ownerId: "u") }
         errorHandler.errorToReturn = QonversionError(type: .unknown,
-            additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 422], apiCode: "restore_required")
+            additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 422], apiCode: code)
         requestsStorage.append(StoredRequest(url: baseURL + "v4/users/u/purchases", method: "POST",
             body: nil, dedupKey: "createPurchase-u-paid", transactionId: "paid"))
         await processor.processStoredRequests()?.value
         XCTAssertEqual(networkProvider.sentRequests.count, 1)
         XCTAssertTrue(requestsStorage.storedRequests.isEmpty)
         XCTAssertFalse(access.snapshot().blocksReport("paid", userId: "u"))
+        XCTAssertFalse(access.snapshot().denials.contains("paid"))
         XCTAssertEqual(access.owner(of: "paid"), "u")
     }
 
@@ -551,7 +589,7 @@ final class RequestProcessorTests: XCTestCase {
         access.confirm("tx", ownerId: "new-owner")
 
         try access.recordReplay("tx", reportedBy: "a", result: .accepted(ownerId: nil))
-        try access.recordReplay("tx", reportedBy: "a", result: .rejected)
+        try access.recordReplay("tx", reportedBy: "a", result: .rejected(since: 0))
         let state = access.snapshot()
         XCTAssertEqual(state.owners["tx"], "new-owner")
         XCTAssertFalse(state.denials.contains("tx"))

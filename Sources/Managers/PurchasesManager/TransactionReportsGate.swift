@@ -37,7 +37,7 @@ final class TransactionReportsGate: @unchecked Sendable {
 
     enum ReplayResult {
         case accepted(ownerId: String?)
-        case rejected
+        case rejected(since: Int)
         case blocked(since: Int)
     }
 
@@ -137,7 +137,18 @@ final class TransactionReportsGate: @unchecked Sendable {
         defer { lock.unlock() }
         guard claims[claim.transactionId] === claim else { return }
         claims.removeValue(forKey: claim.transactionId)
-        pendingObservations[claim.transactionId] = afterReplay
+        // An unrelated restore or another throttled replay can release its
+        // claim without taking responsibility for the pending StoreKit work.
+        if let afterReplay { pendingObservations[claim.transactionId] = afterReplay }
+    }
+
+    /// A refund supersedes the pending positive observation, including the
+    /// short handoff window between resolving a replay and running its callback.
+    func discardObservation(_ id: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        pendingObservations.removeValue(forKey: id)
+        if claims[id]?.kind == .reservedObservation { claims.removeValue(forKey: id) }
     }
 
     func completeReplay(_ claim: Claim, userId: String?, result: ReplayResult) async {
