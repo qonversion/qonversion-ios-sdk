@@ -330,9 +330,12 @@ NS_SWIFT_NAME(remoteConfigList(contextKeys:includeEmptyContextKey:completion:));
    could have changed server-side.
 
  You do NOT need to call it after identify: — the SDK invalidates the cache on
- identity changes automatically. You also do not need it to recover from a
- locally bundled fallback config — fallbacks are never cached, so the next
- call retries the network automatically.
+ identity changes automatically.
+
+ A fallback result does not populate the targeting cache. The next call
+ can retry the network without an explicit invalidation. The SDK keeps
+ the parsed fallback file in memory. Invalidating the targeting cache
+ does not reload that file or pick up a replacement in Documents.
 
  @note This method only affects the remoteConfig / remoteConfigList cache.
  No-Codes screens are cached and shown independently and are not affected.
