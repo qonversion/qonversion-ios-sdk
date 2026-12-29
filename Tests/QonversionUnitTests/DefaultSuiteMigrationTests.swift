@@ -493,6 +493,39 @@ final class DefaultSuiteMigrationTests: XCTestCase {
 }
 
 extension DefaultSuiteMigrationTests {
+    func testInterruptedQueueMergeResumesAfterLegacyAccountAdoption() throws {
+        let suite = "migration-legacy-" + UUID().uuidString
+        let observed = try XCTUnwrap(ObservedDefaults(suiteName: suite))
+        defer { observed.removePersistentDomain(forName: suite) }
+        destination = observed
+        let key = SDKStorageKeys.requests(forApiKey: "project")
+        source.set("project", forKey: SDKStorageKeys.apiKey)
+        source.set("buyer", forKey: LegacyDefaults.userIdKey)
+        let old = RequestsStorage(userDefaults: source, storeKey: key)
+        let current = RequestsStorage(userDefaults: destination, storeKey: key)
+        old.append(report("source"))
+        current.append(report("destination"))
+        func launch() {
+            let keys = SDKStorageKeys.defaultSuiteMigrationKeys(currentApiKey: "project", standardDefaults: source)
+            DefaultSuiteMigration(source: source, destination: destination).move(keys: keys, legacyProject: "project")
+        }
+        observed.droppedWriteKey = key
+        launch()
+        XCTAssertEqual(destination.string(forKey: LegacyDefaults.userIdKey), "buyer")
+        XCTAssertEqual(old.fetchRequests(), [report("source")])
+        observed.droppedWriteKey = nil
+        destination.set(true, forKey: LegacyDefaults.migrationCompleteKey)
+        destination.set("buyer", forKey: UserServiceStorageKeys.userIdKey.rawValue)
+        destination.set("another", forKey: SDKStorageKeys.apiKey)
+        launch()
+        XCTAssertEqual(current.fetchRequests(), [report("destination")])
+        destination.set("project", forKey: SDKStorageKeys.apiKey)
+        launch()
+        launch()
+        XCTAssertEqual(current.fetchRequests(), [report("destination"), report("source")])
+        XCTAssertNil(source.object(forKey: key))
+    }
+
     func testInterruptedPaymentCopyResumesAfterAccountSwitchWithoutImportingAnotherUsersState() throws {
         let suite = "migration-switch-" + UUID().uuidString
         let observed = try XCTUnwrap(ObservedDefaults(suiteName: suite))

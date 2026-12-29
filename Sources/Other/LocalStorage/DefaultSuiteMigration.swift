@@ -33,6 +33,9 @@ final class DefaultSuiteMigration {
                        destination.string(forKey: UserServiceStorageKeys.userIdKey.rawValue) == uid {
                         LegacyPurchaseReportMigration(host: destination, mirror: nil, apiKey: legacyProject, userId: uid)
                             .resumeArchives(from: source)
+                        // A failed merge may also leave a project-scoped queue
+                        // behind after the legacy identity has been adopted.
+                        movePurchaseReports(keys: keys)
                     }
                     return
                 }
@@ -54,7 +57,11 @@ final class DefaultSuiteMigration {
             let allowed = Set(keys)
             let identity = identityKeys.filter(allowed.contains)
             let queues = allowed.filter { $0.hasPrefix(SDKStorageKeys.requests(forApiKey: "")) }
-            let ordinary = allowed.subtracting(identity).subtracting(queues)
+            // Copy the dedicated archive directly after the mixed one so
+            // an unrelated preference cannot interrupt payment migration.
+            let archive = LegacyPurchaseReportMigration.keyed
+            let remaining = allowed.subtracting(identity).subtracting(queues)
+            let ordinary = (remaining.contains(archive) ? [archive] : []) + remaining.subtracting([archive])
             var copied: [String] = []
             var reports: LegacyPurchaseReportMigration?
             for key in identity + ordinary {
