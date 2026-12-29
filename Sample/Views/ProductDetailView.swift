@@ -379,7 +379,11 @@ private extension ProductDetailView {
             guard try await report(result, buyer: buyer) else {
                 throw PurchaseInputError("Report not confirmed. Retry unfinished purchases for this product.")
             }
-            appState.successMessage = "Reporting complete. Check Entitlements for access."
+            if case .verified(let transaction) = result, transaction.revocationDate != nil {
+                appState.successMessage = "The purchase was revoked."
+            } else {
+                appState.successMessage = "Reporting complete. Check Entitlements for access."
+            }
         case .pending:
             appState.successMessage = "Awaiting approval. Retry unfinished purchases after approval."
         case .userCancelled:
@@ -408,11 +412,16 @@ private extension ProductDetailView {
     }
 
     func report(_ result: VerificationResult<StoreKit.Transaction>, buyer: String) async throws -> Bool {
-        guard case .verified(let transaction) = result, transaction.revocationDate == nil else {
-            return false
-        }
+        guard case .verified(let transaction) = result else { return false }
         guard try await Qonversion.shared.userInfo().id == buyer else {
             throw PurchaseInputError("The account changed. Retry from the original account.")
+        }
+        if transaction.revocationDate != nil {
+            // In Analytics the host finishes revocations, too. Never report a refund as a sale.
+            appState.applyRevocation(transactionId: String(transaction.id), productId: product.qonversionId)
+            await transaction.finish()
+            appState.addSDKEvent("StoreKit revocation finished: \(transaction.productID) · \(transaction.id)")
+            return true
         }
         // True also covers definitive refusals. It settles the report only.
         guard await Qonversion.shared.handlePurchases([result]) else { return false }

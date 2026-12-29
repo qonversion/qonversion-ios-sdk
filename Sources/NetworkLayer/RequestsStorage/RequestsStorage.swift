@@ -173,7 +173,7 @@ extension StoredRequest {
 
     /// A concurrent append can extend Retry-After or add a user prerequisite.
     /// The original payload, UID, operation and attempt must all still match.
-    fileprivate func matchesReplay(_ sent: StoredRequest) -> Bool {
+    func matchesReplay(_ sent: StoredRequest) -> Bool {
         guard sent.isPurchaseReport else { return self == sent }
         var expected = sent.addingPrerequisites(from: self) ?? sent
         expected.retry = retry

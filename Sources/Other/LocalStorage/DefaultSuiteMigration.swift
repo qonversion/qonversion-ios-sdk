@@ -22,7 +22,11 @@ final class DefaultSuiteMigration {
             // The account and project form a single snapshot. Filling individual
             // gaps from a different domain can grant its cached access to this user.
             // Only project-scoped reports can survive a switch to another account.
-            let identityKeys = [SDKStorageKeys.apiKey, UserServiceStorageKeys.userIdKey.rawValue]
+            var identityKeys = [SDKStorageKeys.apiKey, UserServiceStorageKeys.userIdKey.rawValue]
+            if keys.contains(LegacyDefaults.userIdKey) {
+                guard !destination.bool(forKey: LegacyDefaults.migrationCompleteKey) else { return }
+                identityKeys.append(LegacyDefaults.userIdKey)
+            }
             for identityKey in identityKeys {
                 if let current = destination.string(forKey: identityKey),
                    current != source.string(forKey: identityKey) {

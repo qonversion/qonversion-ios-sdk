@@ -61,6 +61,25 @@ enum SDKStorageKeys {
             VendorIdResolver.storageKey
         ]
 
+        // A 6.x app may have used .standard as its custom store. Only move
+        // namespaced values tied to that account, never generic host keys.
+        if let uid = standardDefaults.string(forKey: LegacyDefaults.userIdKey), !uid.isEmpty,
+           standardDefaults.object(forKey: UserServiceStorageKeys.userIdKey.rawValue) == nil,
+           !standardDefaults.bool(forKey: LegacyDefaults.migrationCompleteKey),
+           (standardDefaults.string(forKey: apiKey) ?? currentApiKey) == currentApiKey {
+            keys += [
+                LegacyDefaults.userIdKey,
+                "com.qonversion.keys.originalUserID",
+                "com.qonversion.keys.identityUserID",
+                "com.qonversion.keys.entitlements",
+                "com.qonversion.keys.permissions.timestamp",
+                "com.qonversion.keys.products.permissions.relation",
+                "com.qonversion.keys.entitlements.transfered",
+                "com.qonversion.keys.purchases.options",
+                "com.qonversion.keys.requests.stored.purchases"
+            ]
+        }
+
         if let previousApiKey = standardDefaults.string(forKey: apiKey),
            !previousApiKey.isEmpty,
            previousApiKey != currentApiKey {

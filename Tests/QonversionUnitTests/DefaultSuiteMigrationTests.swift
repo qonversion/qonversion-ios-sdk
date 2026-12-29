@@ -358,6 +358,37 @@ final class DefaultSuiteMigrationTests: XCTestCase {
         XCTAssertNil(source.object(forKey: key))
     }
 
+    func testStandardLegacyMigrationKeepsAnAccountTogetherAndLeavesGenericHostKeysAlone() {
+        let migration = DefaultSuiteMigration(source: source, destination: destination)
+        let archive = "com.qonversion.keys.requests.stored.purchases"
+        source.set("old", forKey: LegacyDefaults.userIdKey)
+        source.set(Data([1, 2]), forKey: archive)
+        source.set("host", forKey: "storedRequests")
+        let keys = SDKStorageKeys.defaultSuiteMigrationKeys(currentApiKey: "app", standardDefaults: source)
+        destination.set("other", forKey: LegacyDefaults.userIdKey)
+        migration.move(keys: keys)
+        XCTAssertNil(destination.data(forKey: archive))
+        destination.removeObject(forKey: LegacyDefaults.userIdKey)
+        destination.set(true, forKey: LegacyDefaults.migrationCompleteKey)
+        migration.move(keys: keys)
+        XCTAssertNil(destination.data(forKey: archive))
+        destination.removeObject(forKey: LegacyDefaults.migrationCompleteKey)
+        migration.move(keys: keys)
+        XCTAssertEqual(destination.string(forKey: LegacyDefaults.userIdKey), "old")
+        XCTAssertEqual(destination.data(forKey: archive), Data([1, 2]))
+        XCTAssertEqual(source.string(forKey: "storedRequests"), "host")
+        XCTAssertNil(source.object(forKey: LegacyDefaults.userIdKey))
+    }
+
+    func testStandardLegacyKeysAreIgnoredWhenAnotherProjectOrModernIdentityExists() {
+        source.set("old", forKey: LegacyDefaults.userIdKey)
+        source.set("other", forKey: SDKStorageKeys.apiKey)
+        XCTAssertFalse(SDKStorageKeys.defaultSuiteMigrationKeys(currentApiKey: "app", standardDefaults: source).contains(LegacyDefaults.userIdKey))
+        source.removeObject(forKey: SDKStorageKeys.apiKey)
+        source.set("new", forKey: UserServiceStorageKeys.userIdKey.rawValue)
+        XCTAssertFalse(SDKStorageKeys.defaultSuiteMigrationKeys(currentApiKey: "app", standardDefaults: source).contains(LegacyDefaults.userIdKey))
+    }
+
     func testMigrationMovesOnlyAllowlistedKeys() {
         source.set("owned-value", forKey: "owned")
         source.set("host-value", forKey: "host")

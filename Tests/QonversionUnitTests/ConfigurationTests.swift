@@ -112,6 +112,29 @@ final class ConfigurationTests: XCTestCase {
         XCTAssertEqual(sdkDefaults.string(forKey: "test.internal-suite"), "value")
     }
 
+    func testAssemblyAdoptsAnAccountStoredOnlyInStandardDefaultsBySix() throws {
+        let suiteName = QonversionDefaults.suiteName
+        let destination = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let standard = UserDefaults.standard
+        let keys = [LegacyDefaults.userIdKey, "com.qonversion.keys.originalUserID", "com.qonversion.keys.identityUserID"]
+        let previous = keys.map { standard.object(forKey: $0) }
+        destination.removePersistentDomain(forName: suiteName)
+        defer {
+            destination.removePersistentDomain(forName: suiteName)
+            for (key, value) in zip(keys, previous) { standard.set(value, forKey: key) }
+        }
+        let uid = "QON_" + UUID().uuidString
+        standard.set(uid, forKey: keys[0])
+        standard.set("QON_anonymous", forKey: keys[1])
+        standard.set("existing-account", forKey: keys[2])
+        for _ in 0..<2 {
+            let assembly = QonversionAssembly(apiKey: "key", userDefaults: nil)
+            XCTAssertEqual(assembly.servicesAssembly.miscAssembly.userIdProvider().getUserId(), uid)
+            XCTAssertEqual(destination.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue), "QON_anonymous")
+            XCTAssertEqual(destination.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue), "existing-account")
+        }
+    }
+
     func testAssemblyMovesSdkOwnedStandardValuesIntoTheInternalSuite() {
         let suiteName = QonversionDefaults.suiteName
         let sdkDefaults = UserDefaults(suiteName: suiteName)!

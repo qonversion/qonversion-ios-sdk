@@ -161,20 +161,7 @@ struct UserView: View {
 
     private var setPropertyButton: some View {
         ActionButton(title: "Set Property", color: .orange) {
-            guard !propertyValue.isEmpty else {
-                appState.errorMessage = "Please enter property value"
-                return
-            }
-
-            if selectedPropertyKey == .custom {
-                guard !customPropertyKey.isEmpty else {
-                    appState.errorMessage = "Please enter custom property key"
-                    return
-                }
-                appState.setCustomUserProperty(customPropertyKey, value: propertyValue)
-            } else {
-                appState.setUserProperty(selectedPropertyKey, value: propertyValue)
-            }
+            appState.setUserProperty(selectedPropertyKey, customKey: customPropertyKey, value: propertyValue)
         }
     }
 

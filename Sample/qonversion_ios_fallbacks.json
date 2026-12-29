@@ -149,7 +149,7 @@
    },
    "source": {
     "assignment_type": "auto",
-    "context_key": "swift_key ",
+    "context_key": "swift_key",
     "name": "Swift",
     "type": "remote_configuration",
     "uid": "9f85d738-56d8-4f6c-b54a-c08658be2cb4"

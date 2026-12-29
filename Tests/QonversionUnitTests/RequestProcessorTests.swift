@@ -426,6 +426,87 @@ final class RequestProcessorTests: XCTestCase {
         }
     }
 
+    func testReplayFollowsAnExtendedDeadlineWithoutDelayingReadyPayments() async throws {
+        let queue = RequestsStorage(userDefaults: TestDefaults.makeIsolated(), storeKey: "extended")
+        let start = Date()
+        let rows = ["first", "extended", "ready"].map { id in
+            StoredRequest(url: baseURL + "v4/users/u/purchases", method: "POST", body: Data(id.utf8),
+                          dedupKey: "createPurchase-u-" + id, trigger: id == "extended" ? RequestTrigger.restore.rawValue : nil,
+                          transactionId: id)
+        }
+        for row in rows { queue.append(row) }
+        networkProvider.responseData = Data(#"{"user_id":"u"}"#.utf8)
+        networkProvider.onSend = { [networkProvider] in
+            networkProvider?.onSend = nil
+            var later = rows[1]
+            later.retry = .init(after: start.addingTimeInterval(0.25), status: 503)
+            queue.append(later)
+        }
+        try await requireReplayCompletion(makeProcessor(storage: queue).processStoredRequests())
+        XCTAssertEqual(networkProvider.sentRequests.compactMap(\.httpBody), ["first", "ready", "extended"].map { Data($0.utf8) })
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start), 0.24)
+        XCTAssertTrue(queue.fetchRequests().isEmpty)
+    }
+
+    func testPaymentReplayRetries429WithoutAStoreKitObserver() async throws {
+        requestsStorage.append(StoredRequest(url: baseURL + "v4/users/u/purchases", method: "POST", body: nil,
+            dedupKey: "createPurchase-u-paid", attempt: 0, transactionId: "paid"))
+        let processor = makeProcessor()
+        let limited = makeHTTPResponse(statusCode: 429)
+        let success = makeHTTPResponse(statusCode: 200)
+        networkProvider.responseData = Data(#"{"user_id":"u"}"#.utf8)
+        networkProvider.onSend = { [weak provider = networkProvider] in
+            guard let provider else { return }
+            provider.response = provider.sentRequests.count == 1 ? limited : success
+        }
+        try await requireReplayCompletion(processor.processStoredRequests())
+        let deadline = try XCTUnwrap(requestsStorage.fetchRequests().first?.retry?.after)
+        XCTAssertGreaterThan(deadline, Date())
+        await waitUntil { self.requestsStorage.fetchRequests().isEmpty }
+        XCTAssertEqual(networkProvider.sentRequests.count, 2)
+        XCTAssertGreaterThanOrEqual(Date(), deadline)
+    }
+
+    func testScheduledPaymentStopsOnResetCleanOrTransfer() async throws {
+        var providers: [MockNetworkProvider] = []
+        for reason in ["reset", "clean", "transfer"] {
+            let provider = MockNetworkProvider()
+            providers.append(provider)
+            provider.response = makeHTTPResponse(statusCode: 429)
+            let storage = MockRequestsStorage()
+            let gate = TransactionReportsGate()
+            let access = TransactionAccess(localStorage: MockLocalStorage())
+            let processor = makeProcessor(storage: storage, reportsGate: gate, networkProvider: provider, transactionAccess: access)
+            storage.append(StoredRequest(url: baseURL + "v4/users/u/purchases", method: "POST", body: nil,
+                dedupKey: "createPurchase-u-paid", attempt: 0, transactionId: "paid"))
+            try await requireReplayCompletion(processor.processStoredRequests())
+            XCTAssertEqual(storage.fetchRequests().first?.retry?.status, 429)
+            if reason == "reset" { gate.reset() }
+            if reason == "clean" { storage.clean() }
+            if reason == "transfer" { access.confirm("paid", ownerId: "new-owner") }
+        }
+        try await Task.sleep(nanoseconds: 1_200_000_000)
+        XCTAssertEqual(providers.map { $0.sentRequests.count }, [1, 1, 1])
+    }
+
+    func testRepeatedPayment429StopsAfterTwoAdditionalAttempts() async throws {
+        requestsStorage.append(StoredRequest(url: baseURL + "v4/users/u/purchases", method: "POST", body: nil,
+            dedupKey: "createPurchase-u-paid", attempt: 0, transactionId: "paid"))
+        networkProvider.response = makeHTTPResponse(statusCode: 429)
+        weak var retained: RequestProcessor?
+        do {
+            let processor = makeProcessor()
+            retained = processor
+            try await requireReplayCompletion(processor.processStoredRequests())
+        }
+        let end = Date().addingTimeInterval(6)
+        while retained != nil && Date() < end { try await Task.sleep(nanoseconds: 30_000_000) }
+        XCTAssertNil(retained, "No new timer should retain this processor after the retry budget expires")
+        XCTAssertEqual(networkProvider.sentRequests.count, 3)
+        XCTAssertEqual(requestsStorage.fetchRequests().first?.attempt, 3)
+        XCTAssertEqual(requestsStorage.fetchRequests().first?.retry?.status, 429)
+    }
+
     func testReplayKeepsLongRetryAfterScheduledUntilCancellation() async throws {
         for id in ["delayed", "ready"] {
             requestsStorage.append(StoredRequest(url: baseURL + "v4/users/u/purchases", method: "POST",
@@ -473,7 +554,88 @@ final class RequestProcessorTests: XCTestCase {
         XCTAssertEqual(requestsStorage.fetchRequests().compactMap(\.transactionId), ["tx"])
     }
 
-    func testQueuedRestoreRetainsLaterDeadlineAfterConcurrentRestore() async throws {
+    func testRestoreJoiningRequiresTheSameUserSessionTransactionAndProof() {
+        let gate = TransactionReportsGate()
+        let body = Data(#"{"a":1,"b":2}"#.utf8)
+        let key = TransactionReportsGate.Restore(id: "tx", userId: "u", session: 0, body: body)
+        XCTAssertNil(gate.beginRestore(key))
+        XCTAssertNotNil(gate.beginRestore(.init(id: "tx", userId: "u", session: 0, body: Data(#"{"b":2,"a":1}"#.utf8))))
+        XCTAssertNil(gate.beginRestore(.init(id: "tx", userId: "u", session: 0, body: Data("{}".utf8))))
+        XCTAssertNil(gate.beginRestore(.init(id: "tx", userId: "v", session: 0, body: body)))
+        XCTAssertNil(gate.beginRestore(.init(id: "other", userId: "u", session: 0, body: body)))
+        gate.reset()
+        XCTAssertNil(gate.beginRestore(.init(id: "tx", userId: "u", session: gate.currentSession, body: body)))
+        gate.finishRestore(key, error: nil)
+        XCTAssertNil(gate.beginRestore(key))
+    }
+
+    func testLiveRestorePreventsSimultaneousReplay() async throws {
+        let gate = TransactionReportsGate()
+        let live = makeProcessor(retriableRequestKinds: [.createPurchase], reportsGate: gate)
+        let replay = makeProcessor(reportsGate: gate)
+        let request = Request.createPurchase(userId: "u", body: ["store_data": ["transaction_id": "tx"] as RequestBodyDict])
+        XCTAssertTrue(live.enqueueRestore(request))
+        networkProvider.responseData = Data(#"{"user_id":"u"}"#.utf8)
+        let hold = ProcessorAsyncGate()
+        networkProvider.onSend = { [networkProvider] in
+            if networkProvider?.sentRequests.count == 1 { await hold.wait() }
+        }
+        let sending = Task { try await live.process(request: request, responseType: PurchaseReportResponse.self, trigger: .restore) }
+        await waitUntil { self.networkProvider.sentRequests.count == 1 }
+        await replay.processStoredRequests()?.value
+        await hold.open()
+        let response = try await sending.value
+        XCTAssertEqual(response.userId, "u")
+        XCTAssertEqual(networkProvider.sentRequests.count, 1)
+        XCTAssertTrue(requestsStorage.fetchRequests().isEmpty)
+    }
+
+    func testLiveRestoreJoinsReplayAndReceivesAcknowledgement() async throws {
+        try await checkRestoreJoin()
+    }
+
+    func testLiveRestoreJoinsReplayAndReceivesTimeout() async throws {
+        try await checkRestoreJoin(timeout: true)
+    }
+
+    func testCancellingALiveRestoreWaiterDoesNotCancelReplay() async throws {
+        try await checkRestoreJoin(cancel: true)
+    }
+
+    private func checkRestoreJoin(timeout: Bool = false, cancel: Bool = false) async throws {
+        let gate = TransactionReportsGate()
+        let live = makeProcessor(retriableRequestKinds: [.createPurchase], reportsGate: gate)
+        let replay = makeProcessor(reportsGate: gate)
+        let request = Request.createPurchase(userId: "u", body: ["store_data": ["transaction_id": "tx"] as RequestBodyDict])
+        XCTAssertTrue(live.enqueueRestore(request))
+        networkProvider.responseData = Data(#"{"user_id":"u"}"#.utf8)
+        if timeout { networkProvider.error = URLError(.timedOut) }
+        let hold = ProcessorAsyncGate()
+        networkProvider.onSend = { [networkProvider] in
+            if networkProvider?.sentRequests.count == 1 { await hold.wait() }
+        }
+        let delivery = try XCTUnwrap(replay.processStoredRequests())
+        await waitUntil { self.networkProvider.sentRequests.count == 1 }
+        let sending = Task { try await live.process(request: request, responseType: PurchaseReportResponse.self, trigger: .restore) }
+        await waitUntil { gate.hasRestoreWaiter }
+        if cancel { sending.cancel() }
+        await hold.open()
+        await delivery.value
+        do {
+            let response = try await sending.value
+            XCTAssertFalse(timeout || cancel)
+            XCTAssertEqual(response.userId, "u")
+        } catch {
+            if cancel { XCTAssertTrue(error.isCancellation) }
+            else { XCTAssertTrue(timeout && (error as? QonversionError)?.type == .networkConnectionFailed) }
+        }
+        XCTAssertEqual(networkProvider.sentRequests.count, 1)
+        XCTAssertEqual(requestsStorage.fetchRequests().count, timeout ? 1 : 0)
+        XCTAssertEqual(gate.wasReported("tx"), !timeout)
+        XCTAssertNotNil(gate.tryTake("tx"))
+    }
+
+    func testQueuedRestoreRetainsLaterDeadlineAfterConcurrentAppend() async throws {
         let queue = RequestsStorage(userDefaults: TestDefaults.makeIsolated(), storeKey: "restore")
         let request = Request.createPurchase(userId: "u", body: ["store_data": ["transaction_id": "tx"] as RequestBodyDict])
         let processor = makeProcessor(storage: queue, retriableRequestKinds: [.createPurchase])
@@ -486,9 +648,9 @@ final class RequestProcessorTests: XCTestCase {
                 additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 503])
             networkProvider.onSend = { [unowned self] in
                 self.networkProvider.onSend = nil
-                self.networkProvider.response = HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil,
-                    headerFields: ["Retry-After": String(live)])!
-                _ = try? await processor.process(request: request, responseType: PurchaseReportResponse.self, trigger: .restore)
+                var duplicate = initial
+                duplicate.retry = .init(after: start.addingTimeInterval(Double(live)), status: 503)
+                queue.append(duplicate)
                 XCTAssertGreaterThanOrEqual(queue.fetchRequests().first?.retry?.after.timeIntervalSince(start) ?? 0, Double(live))
                 self.networkProvider.response = HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil,
                     headerFields: ["Retry-After": String(replay)])!

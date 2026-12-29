@@ -27,6 +27,8 @@ final class AppState: ObservableObject {
     @Published var remoteConfigs: [Qonversion.RemoteConfig] = []
     @Published var userInfo: Qonversion.User?
     private var identityGeneration = 0
+    private var switchingUser = false
+    private var entitlementUpdates = 0
     @Published var userProperties: Qonversion.UserProperties?
     @Published var introEligibility: [String: Qonversion.IntroEligibilityStatus] = [:]
 
@@ -55,6 +57,8 @@ final class AppState: ObservableObject {
 
     private func observeEntitlementsUpdates() async {
         for await updated in Qonversion.shared.entitlementsUpdates {
+            guard !switchingUser else { continue }
+            entitlementUpdates += 1
             entitlements = updated
             addSDKEvent("Entitlements updated (\(updated.count))")
         }
@@ -79,9 +83,10 @@ final class AppState: ObservableObject {
             }
             do {
                 let generation = identityGeneration
+                let revision = entitlementUpdates
                 let result: Qonversion.PurchaseResult = try await intent.purchase()
                 guard generation == identityGeneration else { continue }
-                entitlements = result.entitlements
+                if revision == entitlementUpdates { entitlements = result.entitlements }
                 successMessage = "Promo purchase completed"
             } catch {
                 report(error, whenCanceled: "Promo purchase canceled")
@@ -126,21 +131,33 @@ final class AppState: ObservableObject {
 
     // MARK: - Entitlements
 
+    // A verified refund can arrive while a read or a purchase is suspended.
+    func applyRevocation(transactionId: String, productId: String) {
+        entitlementUpdates += 1
+        entitlements = entitlements.filter { _, grant in
+            guard grant.source == .appStore || grant.source == .unknown else { return true }
+            let ids = grant.transactions.compactMap(\.transactionId)
+            return ids.isEmpty ? grant.productId != productId : !ids.contains(transactionId)
+        }
+    }
+
     func loadEntitlements() async {
         await run {
             let generation = self.identityGeneration
+            let revision = self.entitlementUpdates
             let updated = try await Qonversion.shared.checkEntitlements()
             guard generation == self.identityGeneration else { return }
-            self.entitlements = updated
+            if revision == self.entitlementUpdates { self.entitlements = updated }
         }
     }
 
     func restore() async {
         await run {
             let generation = self.identityGeneration
+            let revision = self.entitlementUpdates
             let restored = try await Qonversion.shared.restore()
             guard generation == self.identityGeneration else { return }
-            self.entitlements = restored
+            if revision == self.entitlementUpdates { self.entitlements = restored }
             self.successMessage = "Purchases restored successfully!"
         }
     }
@@ -148,9 +165,10 @@ final class AppState: ObservableObject {
     func restoreWithResult() async {
         await run {
             let generation = self.identityGeneration
+            let revision = self.entitlementUpdates
             let result = try await Qonversion.shared.restoreWithResult()
             guard generation == self.identityGeneration else { return }
-            self.entitlements = result.entitlements
+            if revision == self.entitlementUpdates { self.entitlements = result.entitlements }
             if result.failures.isEmpty {
                 self.successMessage = "Entitlements: \(result.entitlements.count). No failed transaction reports."
             } else {
@@ -177,9 +195,10 @@ final class AppState: ObservableObject {
 
         do {
             let generation = identityGeneration
+            let revision = entitlementUpdates
             let result: Qonversion.PurchaseResult = try await Qonversion.shared.purchase(product, options: options)
             guard generation == identityGeneration else { return }
-            entitlements = result.entitlements
+            if revision == entitlementUpdates { entitlements = result.entitlements }
             successMessage = "Purchase successful!"
         } catch {
             // A cancellation is a normal outcome of a purchase, not a failure
@@ -261,13 +280,27 @@ final class AppState: ObservableObject {
 
     func identify(userId: String) async {
         await run {
-            let user = try await Qonversion.shared.identify(userId)
-            self.resetUserData(to: user)
-            self.successMessage = "User identified successfully!"
+            self.switchingUser = true
+            defer { self.switchingUser = false }
+            self.resetUserData(to: nil)
+            do {
+                let user = try await Qonversion.shared.identify(userId)
+                self.resetUserData(to: user)
+                self.successMessage = "User identified successfully!"
+            } catch {
+                // The SDK may already have switched IDs before the profile fetch failed.
+                self.resetUserData(to: nil)
+                await self.loadUserInfo()
+                throw error
+            }
         }
     }
 
     func logout() async {
+        guard !switchingUser else { return }
+        switchingUser = true
+        defer { switchingUser = false }
+        resetUserData(to: nil)
         await Qonversion.shared.logout()
         resetUserData(to: nil)
         await loadUserInfo()
@@ -282,6 +315,7 @@ final class AppState: ObservableObject {
 
     private func resetUserData(to user: Qonversion.User?) {
         identityGeneration += 1
+        clearMessages()
         userInfo = user
         userProperties = nil
         entitlements = [:]
@@ -298,13 +332,24 @@ final class AppState: ObservableObject {
         }
     }
 
-    func setUserProperty(_ key: Qonversion.UserPropertyKey, value: String) {
-        Qonversion.shared.setUserProperty(key: key, value: value)
-        successMessage = "Property queued — it is sent within 5 seconds, or right away via Force Send"
-    }
-
-    func setCustomUserProperty(_ key: String, value: String) {
-        Qonversion.shared.setCustomUserProperty(key: key, value: value)
+    func setUserProperty(_ key: Qonversion.UserPropertyKey, customKey: String, value: String) {
+        clearMessages()
+        // The SDK setters return Void even when they reject input.
+        guard !value.isEmpty, value.utf8.count <= 120,
+              value.rangeOfCharacter(from: CharacterSet(charactersIn: "\n\r\"'")) == nil else {
+            errorMessage = "Enter a value of 1–120 UTF-8 bytes without quotes or line breaks."
+            return
+        }
+        if key == .custom {
+            guard customKey.utf8.count <= 80,
+                  customKey.range(of: "(?=.*[a-zA-Z])^[-a-zA-Z0-9_.:]+$", options: .regularExpression) != nil else {
+                errorMessage = "Use up to 80 bytes, including a Latin letter. Digits and -_.: are also allowed."
+                return
+            }
+            Qonversion.shared.setCustomUserProperty(key: customKey, value: value)
+        } else {
+            Qonversion.shared.setUserProperty(key: key, value: value)
+        }
         successMessage = "Property queued — it is sent within 5 seconds, or right away via Force Send"
     }
 
@@ -387,6 +432,7 @@ private extension AppState {
 
     /// The loading flag and the error handling every call shares.
     func run(_ operation: () async throws -> Void) async {
+        guard !switchingUser else { return }
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }

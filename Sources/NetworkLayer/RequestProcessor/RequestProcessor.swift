@@ -75,18 +75,21 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
             }
         }
 
-        // Strong capture on purpose: the caller does not retain this
-        // processor, and a weak capture would let it deallocate before the
-        // task runs — the replay would silently do nothing. The task holds
-        // the processor exactly until the replay finishes.
-        return Task {
+        return replay(requests, generation: generation, retriesLeft: 2)
+    }
+
+    private func replay(_ requests: [StoredRequest], generation: Int, retriesLeft: Int,
+                        retrySession: Int? = nil) -> Task<Void, Never>? {
+        let run: @Sendable () async -> Void = {
             // A cold-start purchase depends on its original UID, even if an
             // auxiliary createUser request was evicted or cleared by identify.
             let coldUsers = Set(requests.filter(\.requiresUserCreation).compactMap(\.purchaseUserId))
             var readyUsers = Set<String>()
             var creationKeys = Set<String>()
             for uid in coldUsers {
-                guard self.criticalError == nil else { return }
+                // A scheduled retry already passed user creation in this session.
+                if retrySession != nil { readyUsers.insert(uid); continue }
+                guard !Task.isCancelled, self.criticalError == nil else { return }
                 let creation = Request.createUser(body: ["id": uid])
                 guard let key = creation.replayDedupKey else { continue }
                 creationKeys.insert(key)
@@ -106,18 +109,25 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
             // entitlement lookup, or a retry initiated by that observation.
             var completions: [Task<Void, Never>] = []
             let gate = self.reportsGate
-            for stored in requests {
-                if let deadline = stored.retry?.after {
-                    // Requests are sorted by deadline. Keep long Retry-After
-                    // windows scheduled, but bound each conversion to nanoseconds.
-                    while !Task.isCancelled, self.criticalError == nil {
-                        let delay = min(deadline.timeIntervalSinceNow, 86_400)
-                        guard delay > 0 else { break }
+            var pending = Array(requests.reversed())
+            while let snapshot = pending.popLast() {
+                guard !Task.isCancelled, self.criticalError == nil else { break }
+                if let retrySession, gate.currentSession != retrySession || self.requestsStorage.cleanGeneration != generation { break }
+                // Retry-After or a user prerequisite may have changed without
+                // replacing the proof. A different payload or attempt is new work.
+                guard let stored = self.requestsStorage.fetchRequests().first(where: { $0.matchesReplay(snapshot) }) else { continue }
+                if let deadline = stored.retry?.after, deadline > Date() {
+                    let next = pending.last
+                    pending.append(stored)
+                    if let next, (next.retry?.after ?? .distantPast) < deadline {
+                        pending.sort { ($0.retry?.after ?? .distantPast) > ($1.retry?.after ?? .distantPast) }
+                    } else {
+                        let delay = min(max(deadline.timeIntervalSinceNow, 0), 86_400)
                         do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
                         catch { break }
                     }
+                    continue
                 }
-                guard !Task.isCancelled, self.criticalError == nil else { break }
                 guard stored.isPurchaseReport || self.requestsStorage.cleanGeneration == generation else { continue }
                 if let key = stored.dedupKey, creationKeys.contains(key) { continue }
                 if stored.requiresUserCreation {
@@ -129,11 +139,6 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                         continue
                     }
                 }
-                // The snapshot is not the queue: another path (the launch
-                // sweep delivering the same purchase, a live report
-                // superseding a queued copy) may have removed this entry while
-                // the previous ones were in flight.
-                guard self.requestsStorage.fetchRequests().contains(stored) else { continue }
                 guard let url = self.replayURL(for: stored) else {
                     // Unknown routes must never receive the current credentials.
                     if !stored.isPurchaseReport { self.requestsStorage.remove(stored) }
@@ -149,6 +154,23 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                 // An older user's report still goes to its original endpoint,
                 // but cannot mark a claim delivered in the active user's gate.
                 let replaySession = self.reportsGate.currentSession
+                var restore: TransactionReportsGate.Restore?
+                var restoreError: Error?
+                if stored.operation == .restore, let id = stored.transactionId,
+                   let uid = stored.purchaseUserId, let body = stored.body {
+                    let key = TransactionReportsGate.Restore(id: id, userId: uid, session: replaySession, body: body)
+                    guard gate.beginRestore(key) == nil else { continue }
+                    restore = key
+                }
+                defer {
+                    if let restore { gate.finishRestore(restore, error: restoreError) }
+                }
+                // A live send can remove this row while we acquire the slot.
+                if restore != nil && !self.requestsStorage.fetchRequests().contains(stored) {
+                    pending.append(stored)
+                    restoreError = CancellationError()
+                    continue
+                }
                 let isCurrentUser = self.userIdProvider == nil || stored.purchaseUserId == self.userIdProvider?.getUserId()
                 // History cannot acknowledge a payment or take its StoreKit claim.
                 let transactionId = isCurrentUser && stored.operation != .history ? stored.transactionId : nil
@@ -157,6 +179,23 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                     continue
                 }
                 let state = stored.isPurchaseReport ? self.transactionAccess?.snapshot() : nil
+                if stored.operation == .payment, let id = stored.transactionId {
+                    if let retrySession, !isCurrentUser || replaySession != retrySession ||
+                        self.requestsStorage.cleanGeneration != generation || Task.isCancelled {
+                        if let claim { gate.release(claim) }
+                        continue
+                    }
+                    if stored.retry != nil, let owner = state?.owners[id], owner != stored.purchaseUserId {
+                        if let claim { gate.release(claim) }
+                        continue
+                    }
+                    // A concurrent pass may have advanced the row before our claim.
+                    if !self.requestsStorage.fetchRequests().contains(stored) {
+                        if let claim { gate.release(claim) }
+                        pending.append(stored)
+                        continue
+                    }
+                }
                 let revision = state?.revision(stored.transactionId) ?? 0
                 if stored.operation != .restore, let id = stored.transactionId, let uid = stored.purchaseUserId,
                    state?.blocksReport(id, userId: uid) == true {
@@ -185,6 +224,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                     let (data, urlResponse) = try await self.networkProvider.send(request: urlRequest)
                     let responseError: QonversionError? = self.errorHandler.extractError(from: urlResponse, body: data)
 
+                    restoreError = responseError
                     // Checked before the entry is touched: a revoked project key
                     // stops the replay with the queue intact, so the entries
                     // wait for a launch where the key works again.
@@ -201,6 +241,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                     // retry and never let the sweep infer success from a 4xx.
                     let statusCode = (urlResponse as? HTTPURLResponse)?.statusCode ?? 0
                     let accepted = (200..<300).contains(statusCode) && responseError == nil
+                    if !accepted && responseError == nil { restoreError = QonversionError(type: .invalidResponse) }
                     let blocked = stored.isPurchaseReport && responseError?.blocksAutomaticPurchaseReport == true
                     let rejected = responseError?.isUnacceptablePurchase == true || blocked
                     if Self.isRetriableStatusCode(statusCode) || (stored.isPurchaseReport && !accepted && !rejected) {
@@ -209,7 +250,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                            let id = stored.transactionId, let userId = stored.purchaseUserId {
                             self.transactionAccess?.throttle(id, userId: userId, since: revision)
                         }
-                        self.bumpAttempt(of: stored, ifGenerationIs: generation, retry: retry)
+                        let updated = self.bumpAttempt(of: stored, ifGenerationIs: generation, retry: retry)
                         if let claim {
                             if statusCode >= 500 {
                                 completions.append(Task { await gate.handOffFailedReplay(claim) })
@@ -218,6 +259,12 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                                 // malformed request against the same server.
                                 self.reportsGate.release(claim)
                             }
+                        }
+                        // Retry only this payment, never the entire queue.
+                        if statusCode == 429, stored.operation == .payment, claim != nil,
+                           retriesLeft > 0, !Task.isCancelled, retry != nil {
+                            _ = self.replay([updated], generation: generation, retriesLeft: retriesLeft - 1,
+                                            retrySession: replaySession)
                         }
                     } else {
                         let ownerId = stored.isPurchaseReport && accepted
@@ -234,10 +281,13 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                             if accepted && stored.operation == .history {
                                 try self.transactionAccess?.recordHistory(id, reportedBy: userId)
                             } else {
-                                let currentRestore = stored.operation == .restore && claim != nil &&
+                                let currentRestore = stored.operation == .restore &&
                                     gate.currentSession == replaySession && self.userIdProvider?.getUserId() == userId
                                 try self.transactionAccess?.recordReplay(id, reportedBy: userId, result: result,
                                                                          restoreRevision: currentRestore ? revision : nil)
+                                if accepted, restore != nil, let owner = self.transactionAccess?.owner(of: id), owner != userId {
+                                    restoreError = CancellationError()
+                                }
                             }
                             // An inactive buyer has no gate callback. Retire only
                             // the settled payment, never a later same-SKU attempt.
@@ -259,6 +309,8 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                         }
                     }
                 } catch {
+                    restoreError = Self.isTransportFailure(error)
+                        ? QonversionError(type: .networkConnectionFailed, error: error) : error
                     // Kept in the queue for the next session.
                     self.bumpAttempt(of: stored, ifGenerationIs: generation)
                     if let claim {
@@ -274,6 +326,11 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
             // finishes, including when a later request trips the latch.
             for completion in completions { await completion.value }
         }
+        if let retrySession {
+            reportsGate.schedulePaymentRetry(in: retrySession, run: run)
+            return nil
+        }
+        return Task { await run() }
     }
     
     /// Older rows contain an absolute URL, including a possibly retired proxy.
@@ -384,7 +441,8 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
     /// Records one more failed send of a queued request, so the next replay
     /// reports the true attempt number. Keep the original account and
     /// user-creation prerequisite across failed attempts.
-    private func bumpAttempt(of stored: StoredRequest, ifGenerationIs generation: Int, retry: StoredRequest.Retry? = nil) {
+    @discardableResult
+    private func bumpAttempt(of stored: StoredRequest, ifGenerationIs generation: Int, retry: StoredRequest.Retry? = nil) -> StoredRequest {
         let updated = StoredRequest(
             url: stored.url,
             method: stored.method,
@@ -398,9 +456,33 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
         // One atomic step: a check followed by a separate remove and append
         // leaves two windows for a clean() to be undone.
         requestsStorage.replace(stored, with: updated, ifGenerationIs: generation)
+        return updated
     }
 
     func process<T>(request: Request, responseType: T.Type, trigger: RequestTrigger?) async throws -> T where T : Decodable {
+        guard trigger == .restore, case let .createPurchase(uid, _, _, _) = request,
+              let id = request.replayTransactionId, let body = request.convertToURLRequest(baseURL)?.httpBody,
+              let acknowledgement = PurchaseReportResponse(userId: uid) as? T else {
+            return try await processLive(request: request, responseType: responseType, trigger: trigger)
+        }
+        let key = TransactionReportsGate.Restore(id: id, userId: uid, session: reportsGate.currentSession, body: body)
+        if let pending = reportsGate.beginRestore(key) {
+            for try await _ in pending {}
+            try Task.checkCancellation()
+            // Only a validated acknowledgement for this UID completes the stream.
+            return acknowledgement
+        }
+        do {
+            let response = try await processLive(request: request, responseType: responseType, trigger: trigger)
+            reportsGate.finishRestore(key, error: nil)
+            return response
+        } catch {
+            reportsGate.finishRestore(key, error: error)
+            throw error
+        }
+    }
+
+    private func processLive<T: Decodable>(request: Request, responseType: T.Type, trigger: RequestTrigger?) async throws -> T {
         if let error = criticalError {
             // Queued before refusing, so data the store already charged for
             // survives a latched key. Reads carry nothing and are just refused.

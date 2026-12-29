@@ -4007,6 +4007,18 @@ final class PurchasesManagerTests: XCTestCase {
         try await checkReplayedOwner(trigger: .purchase, expectedOwner: "restored-owner")
     }
 
+    func testQueuedRestoreTransfersTheOwnerWhileAnObserverHoldsTheClaim() async throws {
+        try await checkReplayedOwner(trigger: .restore, expectedOwner: uid, observer: true)
+    }
+
+    func testJoiningExplicitRestoreDoesNotApplyAnAcknowledgementTwice() async throws {
+        try await checkReplayedOwner(trigger: .restore, expectedOwner: uid, join: true)
+    }
+
+    func testJoiningExplicitRestoreCannotReassignANewerOwner() async throws {
+        try await checkReplayedOwner(trigger: .restore, expectedOwner: "newer-owner", transferDuringSend: true, join: true)
+    }
+
     func testReplayedExplicitRestoreTransfersThePriorOwnerOnce() async throws {
         try await checkReplayedOwner(trigger: .restore, expectedOwner: uid)
     }
@@ -4020,7 +4032,7 @@ final class PurchasesManagerTests: XCTestCase {
     }
 
     private func checkReplayedOwner(trigger: RequestTrigger, expectedOwner: String,
-                                    transferDuringSend: Bool = false, switchDuringSend: Bool = false) async throws {
+                                    transferDuringSend: Bool = false, switchDuringSend: Bool = false, observer: Bool = false, join: Bool = false) async throws {
         let gate = TransactionReportsGate()
         let queue = RequestsStorage(userDefaults: TestDefaults.makeIsolated(), storeKey: "delayed")
         let network = MockNetworkProvider()
@@ -4037,10 +4049,16 @@ final class PurchasesManagerTests: XCTestCase {
         let liveService = PurchasesService(requestProcessor: processor, appBundleId: "test")
         manager = makeManager(launchMode: .subscriptionManagement, reportsGate: gate, purchaseService: liveService)
         let id = "restored-payment"
+        let observerClaim = observer ? try XCTUnwrap(gate.tryTake(id)) : nil
         access.bindIfUnknown(id, to: uid)
-        queue.append(StoredRequest(url: "https://api.qonversion.io/v4/users/\(uid)/purchases",
-            method: "POST", body: Data("{}".utf8), dedupKey: "createPurchase-\(uid)-\(id)",
-            trigger: trigger.rawValue, transactionId: id))
+        if trigger == .restore {
+            facade.restoreResult = [makeTransaction(id: id)]
+            XCTAssertTrue(liveService.enqueueRestore(makeTransaction(id: id), userId: uid, options: nil))
+        } else {
+            queue.append(StoredRequest(url: "https://api.qonversion.io/v4/users/\(uid)/purchases",
+                method: "POST", body: Data("{}".utf8), dedupKey: "createPurchase-\(uid)-\(id)",
+                trigger: trigger.rawValue, transactionId: id))
+        }
         access.confirm(id, ownerId: "restored-owner")
         if transferDuringSend {
             network.onSend = { access.confirm(id, ownerId: "newer-owner") }
@@ -4048,9 +4066,31 @@ final class PurchasesManagerTests: XCTestCase {
             network.onSend = { [unowned self] in self.config.userId = "next-user" }
         }
         let revision = access.snapshot().revision(id)
-        try await requireReplayCompletion(processor.processStoredRequests())
+        if join {
+            let sending = TestGate("restore replay")
+            network.onSend = {
+                await sending.wait()
+                if transferDuringSend { access.confirm(id, ownerId: "newer-owner") }
+            }
+            let replay = processor.processStoredRequests()
+            try await requireCheckpoint(sending.entered)
+            let live = manager.joinedRestoreTask()
+            await waitUntil { gate.hasRestoreWaiter }
+            XCTAssertTrue(gate.hasRestoreWaiter)
+            await sending.open()
+            try await requireReplayCompletion(replay)
+            _ = try await live.value
+        } else {
+            try await requireReplayCompletion(processor.processStoredRequests())
+        }
         XCTAssertTrue(queue.fetchRequests().isEmpty)
         XCTAssertEqual(access.owner(of: id), expectedOwner)
+        if let observerClaim {
+            XCTAssertNil(gate.tryTake(id))
+            XCTAssertFalse(gate.wasReported(id))
+            gate.release(observerClaim)
+            return
+        }
         XCTAssertEqual(gate.wasReported(id), expectedOwner == uid)
         XCTAssertEqual(access.snapshot().revision(id), revision + (transferDuringSend || expectedOwner == uid ? 1 : 0))
         facade.unfinishedTransactionsResult = [makeTransaction(id: id)]
@@ -4114,7 +4154,11 @@ final class PurchasesManagerTests: XCTestCase {
             network.response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
             network.responseData = Data("{\"user_id\":\"\(uid)\"}".utf8)
         }
-        try await requireReplayCompletion(replay ?? processor.processStoredRequests())
+        if interruption == .anotherRateLimit {
+            await waitUntil(timeout: 3) { gate.wasReported(id) }
+        } else {
+            try await requireReplayCompletion(replay ?? processor.processStoredRequests())
+        }
         XCTAssertEqual(network.sentRequests.count, interruption == .failedRestore || interruption == .anotherRateLimit ? 2 : 1)
         XCTAssertTrue(network.sentRequests.allSatisfy { $0.url?.path == url.path })
         XCTAssertTrue(queue.fetchRequests().isEmpty)

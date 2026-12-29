@@ -67,6 +67,19 @@ final class TransactionReportsGate: @unchecked Sendable {
     private var replayObserver: ReplayObserver?
     private var pendingObservations: [String: Observation] = [:]
     private var session = 0
+    private var paymentRetries: [UUID: Task<Void, Never>] = [:]
+
+    // A throttled payment must outlive the launch pass but not a user reset.
+    func schedulePaymentRetry(in expectedSession: Int, run: @escaping @Sendable () async -> Void) {
+        lock.withLock {
+            guard session == expectedSession else { return }
+            let token = UUID()
+            paymentRetries[token] = Task {
+                await run()
+                lock.withLock { paymentRetries[token] = nil }
+            }
+        }
+    }
 
     // A verified payment can evict a just-staged row before the manager
     // releases its claim. Observe only during the synchronous queue transfer.
@@ -74,6 +87,51 @@ final class TransactionReportsGate: @unchecked Sendable {
         let id: String
         let userId: String
     }
+    // A restore can run alongside an observation, but the live request and
+    // queue replay of the same restore must share one acknowledgement.
+    struct Restore: Hashable {
+        let id: String
+        let userId: String
+        let session: Int
+        private let payload: Data
+
+        init(id: String, userId: String, session: Int, body: Data) {
+            self.id = id
+            self.userId = userId
+            self.session = session
+            // JSONSerialization does not guarantee dictionary key order.
+            if let object = try? JSONSerialization.jsonObject(with: body),
+               let sorted = try? JSONSerialization.data(withJSONObject: object, options: .sortedKeys) {
+                payload = sorted
+            } else {
+                payload = body
+            }
+        }
+    }
+
+    private var restores: [Restore: [AsyncThrowingStream<Void, Error>.Continuation]] = [:]
+
+    // A nil stream elects the sender. Each follower has a separate stream
+    // so cancelling it does not cancel the underlying request or its peers.
+    func beginRestore(_ key: Restore) -> AsyncThrowingStream<Void, Error>? {
+        lock.withLock {
+            guard restores[key] != nil else {
+                restores[key] = []
+                return nil
+            }
+            return AsyncThrowingStream { restores[key]?.append($0) }
+        }
+    }
+
+    func finishRestore(_ key: Restore, error: Error?) {
+        let followers = lock.withLock { restores.removeValue(forKey: key) }
+        followers?.forEach { $0.finish(throwing: error) }
+    }
+
+    var hasRestoreWaiter: Bool {
+        lock.withLock { restores.values.contains { !$0.isEmpty } }
+    }
+
     private var transfers: [Payment: Bool] = [:]
 
     func acceptedDuringTransfer(_ id: String, userId: String, transfer: () -> Void) -> Bool {
@@ -255,10 +313,13 @@ final class TransactionReportsGate: @unchecked Sendable {
     /// the reporting session of one user.
     func reset() {
         lock.lock()
-        defer { lock.unlock() }
+        let retries = paymentRetries
+        paymentRetries.removeAll()
         session &+= 1
         pendingObservations.removeAll()
         claims.removeAll()
         reportedIds.removeAll()
+        lock.unlock()
+        for retry in retries.values { retry.cancel() }
     }
 }

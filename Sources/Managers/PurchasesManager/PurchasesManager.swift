@@ -804,6 +804,20 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             }
             let ownerUserId = try await purchasesService.send(transaction, userId: userId, options: options, trigger: trigger)
             if claim != nil { purchaseAssociationsStorage.remove(transactionId: transaction.id) }
+            // A joined replay has already journaled this acknowledgement.
+            // Do not advance it twice or overwrite a transfer during the POST.
+            if trigger == .restore, let id = transaction.id, ownerUserId == userId {
+                let state = transactionAccess.snapshot()
+                if state.revision(id) != revision {
+                    guard state.isConfirmed(id, userId: userId), gateSession == reportsGate.currentSession,
+                          await userManager.identitySnapshot == session else {
+                        if let claim { reportsGate.release(claim) }
+                        return nil
+                    }
+                    if let claim { reportsGate.markReported(claim) }
+                    return ownerUserId
+                }
+            }
             guard await userManager.identitySnapshot == session, gateSession == reportsGate.currentSession else {
                 // A successful restore still belongs to the reporting account.
                 // Keep its confirmation without replacing a newer owner.
