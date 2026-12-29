@@ -181,7 +181,7 @@ final class QonversionAssembly {
         let gate = miscAssembly.transactionReportsGate()
         let session = gate.currentSession
         return Task {
-            let added = await migration.stage(store: store, service: service, queue: queue, access: access) { id in
+            let added = await migration.stage(store: store, service: service, queue: queue, access: access, gate: gate) { id in
                 queued.contains(id) || (gate.wasReported(id) && gate.currentSession == session)
             }
             if !added.isEmpty, let base = processor as? RequestProcessor {

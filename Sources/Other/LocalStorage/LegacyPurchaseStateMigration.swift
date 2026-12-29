@@ -429,7 +429,7 @@ struct LegacyPurchaseReportMigration {
 
     @discardableResult
     func stage(store: StoreKitFacadeInterface, service: PurchasesServiceInterface, queue: RequestsStorageInterface,
-               access: TransactionAccess, alreadyHandled: (String) -> Bool = { _ in false }) async -> Set<String> {
+               access: TransactionAccess, gate: TransactionReportsGate, alreadyHandled: (String) -> Bool = { _ in false }) async -> Set<String> {
         guard !apiKey.isEmpty, !userId.isEmpty else { return [] }
         var staged = Set(host.stringArray(forKey: stagedKey) ?? [])
         let candidates = Set(sources.flatMap { purchases(in: $0) }).filter { !staged.contains($0.transaction_id) }
@@ -455,10 +455,13 @@ struct LegacyPurchaseReportMigration {
                 }
             }
             if !alreadyHandled(id) && !isQueued() {
-                service.enqueueForUserCreation(transaction, userId: userId, options: nil, trigger: .handleStoreKit2Transactions)
-                // Claim the transfer only once its new durable copy exists.
-                guard isQueued() else { continue }
-                added.insert(id)
+                var queued = false
+                let accepted = gate.acceptedDuringTransfer(id, userId: userId) {
+                    service.enqueueForUserCreation(transaction, userId: userId, options: nil, trigger: .handleStoreKit2Transactions)
+                    queued = isQueued()
+                }
+                guard queued || accepted else { continue }
+                if queued { added.insert(id) }
             }
             staged.insert(id)
             host.set(staged.sorted(), forKey: stagedKey)

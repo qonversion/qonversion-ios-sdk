@@ -892,6 +892,49 @@ extension IntegrationTests {
         XCTAssertTrue(manager.deferredPurchasesMulticast.clearBacklog().isEmpty)
     }
 
+    func testRestoreConflictDoesNotRevokeTheOriginalBuyersOfflineAccess() async throws {
+        try await checkForeignRestoreRefusal(code: "conflicting_purchase_found", retry: false)
+    }
+
+    func testRestoreFraudRemainsRetriableWithoutRevokingTheOriginalBuyersOfflineAccess() async throws {
+        try await checkForeignRestoreRefusal(code: "purchase_fraud", retry: true)
+    }
+
+    private func checkForeignRestoreRefusal(code: String, retry: Bool) async throws {
+        world.stubHappyUser()
+        let buyer = world.uid
+        let tx = Qonversion.Transaction(id: "paid-A", productId: "com.example.lifetime", purchaseDate: Date(), jws: "verified")
+        world.network.stub("POST", "/v4/users/\(buyer)/purchases", body: #"{"user_id":"\#(buyer)"}"#)
+        let accepted = await world.purchasesManager.handle(transactions: [tx])
+        XCTAssertTrue(accepted)
+        let misc = world.assembly.servicesAssembly.miscAssembly
+        let access = TransactionAccess(localStorage: misc.localStorage())
+        XCTAssertTrue(access.snapshot().isConfirmed("paid-A", userId: buyer))
+
+        try await identifySecondAccount()
+        let route = "/v4/users/\(world.uid)/purchases"
+        world.network.stub("POST", route, status: 422, body: #"{"error":{"code":"\#(code)","type":"logical","message":"Refused"}}"#)
+        world.network.stub("GET", "/v4/users/*/entitlements", body: #"{"data":[]}"#)
+        world.storeKit.restoreResult = [tx]
+        let result = try await world.purchasesManager.restoreWithResult()
+        XCTAssertEqual(world.network.recordedRequests("POST", route).first?.value(forHTTPHeaderField: "Trigger"), "Restore")
+        XCTAssertEqual(result.failures.first?.error.apiCode, code)
+        XCTAssertNil(result.entitlements["premium"])
+        XCTAssertFalse(access.snapshot().allows(tx, userId: world.uid))
+        XCTAssertEqual(misc.requestsStorage().fetchRequests().filter { $0.transactionId == "paid-A" }.count, retry ? 1 : 0)
+        XCTAssertFalse(misc.transactionReportsGate().wasReported("paid-A"))
+        XCTAssertTrue(world.storeKit.finishedTransactions.isEmpty)
+
+        await world.userManager.logout()
+        XCTAssertEqual(world.uid, buyer)
+        try await loadLifetimeCatalog()
+        world.network.stub("GET", "/v4/users/*/entitlements", status: 503)
+        world.storeKit.currentEntitlementsResult = [tx]
+        let offline = try await world.entitlementsManager.resolvedEntitlements()
+        XCTAssertEqual(offline.source, .localCalculation)
+        XCTAssertEqual(offline.entitlements["premium"]?.active, true)
+    }
+
     func testRefusedRestoreCannotReinstateALocalGrant() async throws {
         world.stubHappyUser()
         try await loadLifetimeCatalog()

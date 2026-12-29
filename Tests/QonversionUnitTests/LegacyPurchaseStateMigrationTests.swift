@@ -493,7 +493,8 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
         let services = ServicesAssembly(apiKey: apiKey, miscAssembly: misc)
         misc.servicesAssembly = services
         let queue = misc.requestsStorage()
-        await migration.stage(store: store, service: services.purchasesService(), queue: queue, access: TransactionAccess(localStorage: misc.localStorage()))
+        await migration.stage(store: store, service: services.purchasesService(), queue: queue,
+                              access: TransactionAccess(localStorage: misc.localStorage()), gate: misc.transactionReportsGate())
         return queue
     }
 
@@ -549,8 +550,71 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
             access.confirm("transferred", ownerId: "other")
         }
 
-        await migration.stage(store: store, service: service, queue: MockRequestsStorage(), access: access)
+        await migration.stage(store: store, service: service, queue: MockRequestsStorage(), access: access, gate: TransactionReportsGate())
         XCTAssertEqual(service.pendingPurchases.compactMap(\.transaction.id), ["first"])
+    }
+
+    func testLivePaymentAcceptedBetweenLegacyEnqueueAndReadDoesNotRepeatOnRelaunch() async throws {
+        host.set("buyer", forKey: LegacyDefaults.userIdKey)
+        host.set(try archive(["1": request("1", product: "coins")]), forKey: keyed)
+        let transaction = Qonversion.Transaction(id: "1", originalId: "1", productId: "coins", jws: "proof")
+        store.historicalDataResult = [transaction]
+        let network = StubNetworkProvider()
+        network.stub("POST", "/v4/users/buyer/purchases", body: #"{"user_id":"buyer"}"#)
+        network.stub("POST", "/v4/users", body: #"{"id":"buyer","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+        let assembly = QonversionAssembly(apiKey: "project", userDefaults: host)
+        assembly.servicesAssembly.networkProviderOverride = network
+        let misc = assembly.servicesAssembly.miscAssembly
+        let gate = misc.transactionReportsGate()
+        let access = TransactionAccess(localStorage: misc.localStorage())
+        let queue = misc.requestsStorage()
+        let live = assembly.servicesAssembly.purchasesService()
+        let migration = LegacyPurchaseReportMigration(host: host, mirror: mirror, apiKey: "project", userId: "buyer")
+        let interleaved = MockPurchasesService()
+        let claim = try XCTUnwrap(gate.tryTake("1"))
+        let enqueued = XCTestExpectation(description: "Legacy row persisted")
+        let accepted = DispatchSemaphore(value: 0)
+        interleaved.onEnqueueForUserCreation = { _ in
+            live.enqueueForUserCreation(transaction, userId: "buyer", options: nil, trigger: .handleStoreKit2Transactions)
+            XCTAssertEqual(queue.fetchRequests().compactMap(\.transactionId), ["1"])
+            enqueued.fulfill()
+            XCTAssertEqual(accepted.wait(timeout: .now() + 5), .success)
+        }
+        let staging = Task.detached {
+            await migration.stage(store: self.store, service: interleaved, queue: queue, access: access, gate: gate) { gate.wasReported($0) }
+        }
+        try await requireCheckpoint(enqueued)
+        _ = try await live.send(transaction, userId: "buyer")
+        XCTAssertTrue(queue.fetchRequests().isEmpty)
+        accepted.signal()
+        _ = await staging.value
+        access.confirm("1", ownerId: "buyer")
+        gate.markDelivered(claim)
+
+        let next = QonversionAssembly(apiKey: "project", userDefaults: host)
+        let wrapper = MockStoreKit2Wrapper()
+        wrapper.fetchAllResult = [transaction]
+        next.servicesAssembly.storeKitWrapperOverride = wrapper
+        next.servicesAssembly.networkProviderOverride = network
+        try await requireReplayCompletion(next.replayStoredRequests())
+        XCTAssertEqual(network.recordedRequests("POST", "/v4/users/buyer/purchases").count, 1)
+    }
+
+    func testMissingLegacyRowWithoutMatchingPaymentAcknowledgmentRetriesOnRelaunch() async throws {
+        host.set(try archive(["1": request("1", product: "coins")]), forKey: keyed)
+        store.historicalDataResult = [.init(id: "1", originalId: "1", productId: "coins", jws: "proof")]
+        let migration = LegacyPurchaseReportMigration(host: host, mirror: mirror, apiKey: "project", userId: "buyer")
+        let gate = TransactionReportsGate()
+        let service = MockPurchasesService()
+        service.onEnqueueForUserCreation = { _ in
+            gate.acknowledgeLivePayment("1", userId: "other")
+            gate.acknowledgeLivePayment("2", userId: "buyer")
+        }
+        let access = TransactionAccess(localStorage: MockLocalStorage())
+        let added = await migration.stage(store: store, service: service, queue: MockRequestsStorage(), access: access, gate: gate)
+        XCTAssertTrue(added.isEmpty)
+        let retry = await stage()
+        XCTAssertEqual(retry.fetchRequests().compactMap(\.transactionId), ["1"])
     }
 
     func testLaunchReplaysBothQueuesAsV4AfterAUserCreationOutage() async throws {

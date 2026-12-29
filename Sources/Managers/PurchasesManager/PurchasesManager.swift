@@ -236,8 +236,8 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         defer { rejectedLock.unlock() }
 
         guard userId == userIdProvider.getUserId(), session == reportsGate.currentSession else { return false }
-        // Skip the session list too if a newer acknowledgement has already won.
-        guard transactionAccess.reject(transactionId, since: revision) else { return true }
+        // A refusal cannot revoke another owner or supersede a newer acknowledgement.
+        guard transactionAccess.reject(transactionId, reportedBy: userId, since: revision) else { return true }
         var rejected: [String] = storedRejectedTransactions()
         guard !rejected.contains(transactionId) else { return true }
 

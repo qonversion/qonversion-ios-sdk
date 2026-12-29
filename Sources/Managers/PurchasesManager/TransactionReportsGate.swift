@@ -68,6 +68,28 @@ final class TransactionReportsGate: @unchecked Sendable {
     private var pendingObservations: [String: Observation] = [:]
     private var session = 0
 
+    // A verified payment can evict a just-staged row before the manager
+    // releases its claim. Observe only during the synchronous queue transfer.
+    private struct Payment: Hashable {
+        let id: String
+        let userId: String
+    }
+    private var transfers: [Payment: Bool] = [:]
+
+    func acceptedDuringTransfer(_ id: String, userId: String, transfer: () -> Void) -> Bool {
+        let payment = Payment(id: id, userId: userId)
+        lock.withLock { transfers[payment] = false }
+        transfer()
+        return lock.withLock { transfers.removeValue(forKey: payment) == true }
+    }
+
+    func acknowledgeLivePayment(_ id: String, userId: String) {
+        let payment = Payment(id: id, userId: userId)
+        lock.withLock {
+            if transfers[payment] != nil { transfers[payment] = true }
+        }
+    }
+
     var currentSession: Int {
         lock.lock()
         defer { lock.unlock() }

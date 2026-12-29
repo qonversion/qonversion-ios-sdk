@@ -512,15 +512,21 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
 
         // Evict only the original UID's exact transaction. A successful
         // delivery for another account is not proof this one was processed.
-        removeMatchingReport(request, trigger: trigger)
+        removeMatchingReport(request, trigger: trigger, confirmed: true)
         return result
     }
 
-    private func removeMatchingReport(_ request: Request, trigger: RequestTrigger?) {
+    private func removeMatchingReport(_ request: Request, trigger: RequestTrigger?, confirmed: Bool = false) {
         guard case let .createPurchase(userId, _, _, _) = request, let transactionId = request.replayTransactionId else { return }
         let dedupKey = request.replayDedupKey
-        requestsStorage.removeAll { stored in
-            stored.matchesPayment(uid: userId, id: transactionId, key: dedupKey, trigger: trigger)
+        requestsStorage.removeAll { [reportsGate] stored in
+            guard stored.matchesPayment(uid: userId, id: transactionId, key: dedupKey, trigger: trigger) else { return false }
+            // Observe acceptance under the queue lock, before the staged row
+            // disappears. A transfer can start while the response is decoded.
+            if confirmed && stored.operation == .payment {
+                reportsGate.acknowledgeLivePayment(transactionId, userId: userId)
+            }
+            return true
         }
     }
 
