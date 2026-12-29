@@ -66,7 +66,7 @@ final class PurchasesService: PurchasesServiceInterface {
     /// The width of the `purchase.screen_uid` column, and the gateway's limit.
     /// Measured in UTF-8 bytes: the gateway compares it against Go's `len()`,
     /// however its rejection message words it as characters.
-    private static let maxScreenUidLength: Int = 255
+    static let maxScreenUidLength: Int = 255
 
     private let requestProcessor: RequestProcessorInterface
     private let appBundleId: String

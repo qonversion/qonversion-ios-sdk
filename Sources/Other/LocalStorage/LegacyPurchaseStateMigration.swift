@@ -387,7 +387,7 @@ enum LegacyDefaults {
 }
 
 
-/// Recover only the identifiers from 6.18's two archives. The original
+/// Recover identifiers and attribution from 6.18's archives. The original
 /// request, receipt, URL and credentials never leave the archive. Reports are
 /// rebuilt from locally verified StoreKit history and use the normal v4 queue.
 struct LegacyPurchaseReportMigration {
@@ -398,6 +398,35 @@ struct LegacyPurchaseReportMigration {
         let transaction_id: String
         let original_transaction_id: String
         let product: String
+        let context_keys: [String]?
+        let screen_uid: String?
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            transaction_id = try fields.decode(String.self, forKey: .transaction_id)
+            original_transaction_id = try fields.decode(String.self, forKey: .original_transaction_id)
+            product = try fields.decode(String.self, forKey: .product)
+            // A malformed attribution field must never discard a paid transaction.
+            let keys = try? fields.decode([String].self, forKey: .context_keys).filter { !$0.isEmpty }
+            context_keys = keys?.isEmpty == false ? keys : nil
+            if let screen = try? fields.decode(String.self, forKey: .screen_uid),
+               !screen.isEmpty, screen.utf8.count <= PurchasesService.maxScreenUidLength {
+                screen_uid = screen
+            } else {
+                screen_uid = nil
+            }
+        }
+
+        static func options(from copies: [Purchase]) -> Qonversion.PurchaseOptions? {
+            // Different archives of the same transaction can omit attribution.
+            // Keep each unambiguous field and never infer it from another SKU attempt.
+            let keys = Set(copies.compactMap(\.context_keys))
+            let screens = Set(copies.compactMap(\.screen_uid))
+            let contextKeys = keys.count == 1 ? keys.first : nil
+            let screenUid = screens.count == 1 ? screens.first : nil
+            guard contextKeys != nil || screenUid != nil else { return nil }
+            return .init(contextKeys: contextKeys, screenUid: screenUid)
+        }
     }
 
     private struct Body: Decodable {
@@ -427,7 +456,7 @@ struct LegacyPurchaseReportMigration {
     }
 
     // A finished consumable may only appear after the host enables history.
-    // Retain identifiers, never the original requests or their credentials.
+    // Retain only identifiers and attribution, never the requests or credentials.
     func preserveMixedPurchases(from source: UserDefaults) -> Bool {
         guard let requests = archive(Self.mixed, in: source) as? [NSURLRequest] else { return true }
         let matches = requests.compactMap { purchase(in: $0) }
@@ -460,10 +489,10 @@ struct LegacyPurchaseReportMigration {
         let byId = Dictionary(grouping: candidates, by: \.transaction_id)
         for transaction in history {
             guard let id = transaction.id, !staged.contains(id),
-                  let matches = byId[id], matches.count == 1, let purchase = matches.first,
-                  transaction.originalId == purchase.original_transaction_id,
-                  transaction.productId == purchase.product, transaction.revocationDate == nil,
-                  transaction.jws?.isEmpty == false else { continue }
+                  let matches = byId[id], transaction.revocationDate == nil,
+                  transaction.jws?.isEmpty == false,
+                  matches.allSatisfy({ transaction.originalId == $0.original_transaction_id && transaction.productId == $0.product })
+            else { continue }
             // A concurrent restore, listener or launch sweep can decide the
             // next entry while this loop is staging the previous one.
             guard !access.snapshot().excludes(id, userId: userId) else { continue }
@@ -478,7 +507,8 @@ struct LegacyPurchaseReportMigration {
             if !alreadyHandled(id) && !isQueued() {
                 var queued = false
                 let accepted = gate.acceptedDuringTransfer(id, userId: userId) {
-                    service.enqueueForUserCreation(transaction, userId: userId, options: nil, trigger: .handleStoreKit2Transactions)
+                    service.enqueueForUserCreation(transaction, userId: userId, options: Purchase.options(from: matches),
+                                                   trigger: .handleStoreKit2Transactions)
                     queued = isQueued()
                 }
                 guard queued || accepted else { continue }

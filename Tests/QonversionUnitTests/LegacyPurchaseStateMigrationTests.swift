@@ -498,6 +498,68 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
         return queue
     }
 
+    private func attributedRequest(_ id: String, contexts: Any, screen: Any) throws -> NSURLRequest {
+        var row = try request(id, product: "coins") as URLRequest
+        var body = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(row.httpBody)) as? [String: Any])
+        var purchase = try XCTUnwrap(body["purchase"] as? [String: Any])
+        purchase["context_keys"] = contexts
+        purchase["screen_uid"] = screen
+        purchase["country"] = "unused"
+        body["purchase"] = purchase
+        row.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return row as NSURLRequest
+    }
+
+    func testArchivedAttributionBelongsToTheExactTransactionAndConflictsDoNotDropPayment() async throws {
+        let ids = ["attributed", "plain", "conflict", "malformed"]
+        host.set(try archive([
+            "attributed": attributedRequest("attributed", contexts: ["source"], screen: "wall"),
+            "plain": request("plain", product: "coins"),
+            "conflict": attributedRequest("conflict", contexts: ["one"], screen: "a"),
+            "malformed": attributedRequest("malformed", contexts: 42, screen: "valid")
+        ]), forKey: keyed)
+        mirror.set(try archive([
+            request("attributed", product: "coins"),
+            attributedRequest("conflict", contexts: ["two"], screen: "b"),
+            attributedRequest("malformed", contexts: true, screen: ["wrong"]),
+            attributedRequest("malformed", contexts: [""], screen: String(repeating: "a", count: 256))
+        ]), forKey: mixed)
+        store.historicalDataResult = ids.map { .init(id: $0, originalId: $0, productId: "coins", jws: "verified") }
+        let queue = await stage()
+        XCTAssertEqual(queue.fetchRequests().compactMap(\.transactionId), ids)
+        for row in queue.fetchRequests() {
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(row.body)) as? [String: Any])
+            XCTAssertEqual(body["context_keys"] as? [String], row.transactionId == "attributed" ? ["source"] : nil)
+            let screens = ["attributed": "wall", "malformed": "valid"]
+            XCTAssertEqual(body["screen_uid"] as? String, row.transactionId.flatMap { screens[$0] })
+            queue.remove(row)
+        }
+        let repeatQueue = await stage()
+        XCTAssertTrue(repeatQueue.fetchRequests().isEmpty)
+    }
+
+    func testMixedAttributionSurvivesHistoryOptInWithoutCopyingOtherFields() async throws {
+        let source = TestDefaults.makeIsolated()
+        source.set("buyer", forKey: LegacyDefaults.userIdKey)
+        let raw = try archive([attributedRequest("paid", contexts: ["spring"], screen: "offer")])
+        source.set(raw, forKey: mixed)
+        let keys = SDKStorageKeys.defaultSuiteMigrationKeys(currentApiKey: "project", standardDefaults: source)
+        DefaultSuiteMigration(source: source, destination: host).move(keys: keys, legacyProject: "project")
+        let data = try XCTUnwrap(host.data(forKey: "qonversion.keys.legacyMixedPurchases.7.project.buyer"))
+        let saved = try XCTUnwrap(try JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        XCTAssertEqual(saved.count, 1)
+        XCTAssertEqual(Set(try XCTUnwrap(saved.first).keys), ["transaction_id", "original_transaction_id", "product", "context_keys", "screen_uid"])
+        let before = await stage()
+        XCTAssertTrue(before.fetchRequests().isEmpty)
+        store.historicalDataResult = [.init(id: "paid", originalId: "paid", productId: "coins", jws: "proof")]
+        let queue = await stage()
+        let row = try XCTUnwrap(queue.fetchRequests().first)
+        let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(row.body)) as? [String: Any])
+        XCTAssertEqual(body["context_keys"] as? [String], ["spring"])
+        XCTAssertEqual(body["screen_uid"] as? String, "offer")
+        XCTAssertEqual(source.data(forKey: mixed), raw)
+    }
+
     func testStandardMixedArchiveSurvivesMissingMirrorAndLaterConsumableOptIn() async throws {
         let source = TestDefaults.makeIsolated()
         source.set("buyer", forKey: LegacyDefaults.userIdKey)
