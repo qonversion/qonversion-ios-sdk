@@ -31,12 +31,13 @@ final class UserService: UserServiceInterface, @unchecked Sendable {
     private let localStorage: LocalStorageInterface
     private let internalConfig: InternalConfig
     
-    init(requestProcessor: RequestProcessorInterface, localStorage: LocalStorageInterface, internalConfig: InternalConfig) {
+    init(requestProcessor: RequestProcessorInterface, localStorage: LocalStorageInterface, internalConfig: InternalConfig,
+         legacyDefaults: UserDefaults? = UserDefaults(suiteName: LegacyDefaults.suiteName)) {
         self.requestProcessor = requestProcessor
         self.localStorage = localStorage
         self.internalConfig = internalConfig
         
-        prepareUserId()
+        prepareUserId(legacyDefaults: legacyDefaults)
     }
     
     func generateUserId() -> String {
@@ -126,9 +127,9 @@ extension UserService {
         return isAlreadyExists(underlying)
     }
 
-    private func prepareUserId() {
+    private func prepareUserId(legacyDefaults: UserDefaults?) {
         if !localStorage.bool(forKey: LegacyDefaults.migrationCompleteKey) {
-            migrateLegacyUser()
+            migrateLegacyUser(from: legacyDefaults)
             // Account adoption stays closed even when a cache write failed.
             // The assembly retries those entries only for their recorded owner.
             localStorage.set(bool: true, forKey: LegacyDefaults.migrationCompleteKey)
@@ -138,8 +139,7 @@ extension UserService {
         rememberOriginalUserIdIfNeeded(userId)
     }
 
-    private func migrateLegacyUser() {
-        let suite = UserDefaults(suiteName: LegacyDefaults.suiteName)
+    private func migrateLegacyUser(from suite: UserDefaults?) {
         let hostUid = localStorage.string(forKey: LegacyDefaults.userIdKey) ?? localStorage.string(forKey: UserServiceStorageKeys.userIdKey.rawValue)
         let mirror = LegacyDefaults.matchingMirror(for: hostUid, suite: suite)
         func legacyString(_ key: String) -> String? {

@@ -67,6 +67,76 @@ final class RequestProcessorTests: XCTestCase {
         )
     }
 
+    func testSuccessfulDeviceUpdateSupersedesAnOfflineUpdateBeforeReplay() async throws {
+        let queue = RequestsStorage(userDefaults: TestDefaults.makeIsolated(), storeKey: "device")
+        let processor = makeProcessor(storage: queue, retriableRequestKinds: [.updateDevice])
+        networkProvider.error = URLError(.notConnectedToInternet)
+        _ = try? await processor.process(request: .updateDevice(userId: "u", body: ["os_version": "17"]), responseType: Device.self)
+        XCTAssertEqual(queue.fetchRequests().count, 1)
+        networkProvider.error = nil
+        networkProvider.responseData = Data(#"{"os_version":"18"}"#.utf8)
+        networkProvider.response = makeHTTPResponse(statusCode: 200)
+        let newer = try await processor.process(request: .updateDevice(userId: "u", body: ["os_version": "18"]), responseType: Device.self)
+        XCTAssertEqual(newer.osVersion, "18")
+        let before = networkProvider.sentRequests.count
+        await processor.processStoredRequests()?.value
+        XCTAssertEqual(networkProvider.sentRequests.count, before)
+        let last = try XCTUnwrap(networkProvider.sentRequests.last?.httpBody)
+        XCTAssertEqual(try JSONDecoder().decode(Device.self, from: last).osVersion, "18")
+    }
+
+    func testDeviceSuccessSupersedesAnOlderRetryEvenAfterItsAttemptIncreases() async throws {
+        let queue = RequestsStorage(userDefaults: TestDefaults.makeIsolated(), storeKey: "device")
+        let processor = makeProcessor(storage: queue, retriableRequestKinds: [.updateDevice])
+        let old = StoredRequest(url: baseURL + "v4/users/u/device", method: "PUT", body: Data("17".utf8),
+                                dedupKey: "updateDevice-u")
+        queue.append(old)
+        networkProvider.onSend = {
+            let attempted = StoredRequest(url: old.url, method: old.method, body: old.body,
+                                          dedupKey: old.dedupKey, attempt: old.attempt + 1)
+            queue.replace(old, with: attempted, ifGenerationIs: queue.cleanGeneration)
+            XCTAssertEqual(queue.fetchRequests(), [attempted])
+        }
+        networkProvider.responseData = Data(#"{"os_version":"18"}"#.utf8)
+        _ = try await processor.process(request: .updateDevice(userId: "u", body: ["os_version": "18"]), responseType: Device.self)
+        XCTAssertTrue(queue.fetchRequests().isEmpty)
+    }
+
+    func testDeviceSuccessDoesNotRemoveAReplacementOrANewGeneration() async throws {
+        for switchAccount in [false, true] {
+            let queue = RequestsStorage(userDefaults: TestDefaults.makeIsolated(), storeKey: "device")
+            let processor = makeProcessor(storage: queue, retriableRequestKinds: [.updateDevice])
+            let old = StoredRequest(url: baseURL + "v4/users/u/device", method: "PUT", body: Data("17".utf8),
+                                    dedupKey: "updateDevice-u")
+            let next = switchAccount ? old : StoredRequest(url: old.url, method: old.method, body: Data("19".utf8),
+                                                            dedupKey: old.dedupKey)
+            queue.append(old)
+            networkProvider.onSend = {
+                if switchAccount { queue.clean() }
+                queue.append(next)
+            }
+            networkProvider.responseData = Data(#"{"os_version":"18"}"#.utf8)
+            _ = try await processor.process(request: .updateDevice(userId: "u", body: ["os_version": "18"]), responseType: Device.self)
+            XCTAssertEqual(queue.fetchRequests(), [next])
+        }
+    }
+
+    func testOnlySuccessfulDeviceCreationClearsTheSameUsersQueuedCreation() async throws {
+        let queue = RequestsStorage(userDefaults: TestDefaults.makeIsolated(), storeKey: "device")
+        let processor = makeProcessor(storage: queue, retriableRequestKinds: [.createDevice])
+        let first = StoredRequest(url: baseURL + "v4/users/u/device", method: "POST", body: nil, dedupKey: "createDevice-u")
+        let other = StoredRequest(url: baseURL + "v4/users/v/device", method: "POST", body: nil, dedupKey: "createDevice-v")
+        queue.append(first)
+        queue.append(other)
+        let request = Request.createDevice(userId: "u", body: ["os_version": "18"])
+        networkProvider.responseData = Data("invalid".utf8)
+        _ = try? await processor.process(request: request, responseType: Device.self)
+        XCTAssertEqual(queue.fetchRequests(), [first, other])
+        networkProvider.responseData = Data(#"{"os_version":"18"}"#.utf8)
+        _ = try await processor.process(request: request, responseType: Device.self)
+        XCTAssertEqual(queue.fetchRequests(), [other])
+    }
+
     // MARK: - in-session transport retry (ObjC parity)
 
     func testAConnectionFailureIsRetriedWithinTheSameCall() async throws {

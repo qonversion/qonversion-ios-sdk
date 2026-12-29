@@ -123,6 +123,13 @@ final class EntitlementsManager: EntitlementsManagerInterface, @unchecked Sendab
     }
 }
 
+// A GET supersedes earlier ownership evidence for this user's server grants
+// only. It never transfers the underlying purchase or authorizes a local grant.
+private struct BackendGrantContext: Codable {
+    let userId: String
+    let confirmation: Int
+}
+
 private struct LocalGrantSource {
     let id: String
     let originalId: String?
@@ -168,10 +175,13 @@ private extension EntitlementsManager {
 
     func resolve(generation: Generation) async throws -> ResolvedEntitlements {
         let list: [Qonversion.Entitlement]
+        let backend: BackendGrantContext
         do {
             _ = try await userManager.obtainUser()
 
-            list = try await entitlementsService.entitlements(userId: userIdProvider.getUserId())
+            // A confirmation during the request must still invalidate its cache.
+            backend = BackendGrantContext(userId: userIdProvider.getUserId(), confirmation: transactionAccess.snapshot().latestConfirmation)
+            list = try await entitlementsService.entitlements(userId: backend.userId)
         } catch {
             let current = currentGeneration()
             if generation != current, generation.user == current.user,
@@ -186,7 +196,7 @@ private extension EntitlementsManager {
         }
 
         let entitlements = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
-        guard persist(entitlements, ifGenerationIs: generation, isBackendAnswer: true) else {
+        guard persist(entitlements, ifGenerationIs: generation, backend: entitlements.mapValues { _ in backend }, isBackendAnswer: true) else {
             throw StaleResponse()
         }
 
@@ -227,7 +237,7 @@ private extension EntitlementsManager {
         let backendTimestamp: TimeInterval = normalizedTimestamp(forKey: Constants.backendTimestampKey.rawValue)
         guard backendTimestamp > 0, Date().timeIntervalSince1970 - backendTimestamp <= Self.freshCacheLifetime else { return nil }
 
-        guard let (stored, sources) = storedEntitlements() else { return nil }
+        guard let (stored, sources, backend) = storedEntitlements() else { return nil }
 
         let now = Date()
         let holdsAnExpiredGrant: Bool = stored.values.contains { entitlement in
@@ -239,7 +249,7 @@ private extension EntitlementsManager {
 
         let access = transactionAccess.snapshot()
         let userId = userIdProvider.getUserId()
-        return stored.filter { access.allows($0.value, localSources: sources, userId: userId) }
+        return stored.filter { access.allows($0.value, localSources: sources, userId: userId, backend: backend[$0.key]) }
     }
 }
 
@@ -369,26 +379,31 @@ private extension EntitlementsManager {
             products: products,
             mapping: context.mapping
         )
-        // Old cached StoreKit grants may lack transaction IDs. Match those
-        // through their product, leaving independent sources and purchases alone.
-        let excluded = transactions.filter { access.excludes($0.id, userId: userId) }
-        let excludedStoreIds = Set(excluded.map(\.productId))
-        let excludedProducts = Set(products.filter { excludedStoreIds.contains($0.storeId) }.map(\.qonversionId))
-        let excludedPermissions = Set(excludedProducts.flatMap { context.mapping[$0] ?? [] })
-        let (cached, storedSources) = storedEntitlements() ?? ([:], nil)
+        let (cached, storedSources, backend) = storedEntitlements() ?? ([:], nil, [:])
         // Older caches only carry the renewal ID. Recover the chain when
         // verified StoreKit history is available, before filtering the grant.
         let cachedSources = storedSources?.mapValues { source in
             LocalGrantSource(id: source.id, originalId: source.originalId ?? originals[source.id])
         }
+        let productsByStoreId = Dictionary(grouping: products, by: \.storeId)
         let uncontradicted = cached.filter { id, grant in
             // A permission may also be granted by Stripe, Play or a manual grant.
             // A historical Apple refund has no authority over those sources.
             guard grant.source == .appStore || grant.source == .unknown else { return true }
-            guard !revokedIds.contains(id), access.allows(grant, localSources: cachedSources, userId: userId) else { return false }
+            let provenance = backend[id]
+            guard !revokedIds.contains(id),
+                  access.allows(grant, localSources: cachedSources, userId: userId, backend: provenance) else { return false }
             guard cachedSources?[id] == nil, grant.transactions.isEmpty else { return true }
-            if let product = grant.productId { return !excludedProducts.contains(product) }
-            return !excludedPermissions.contains(id)
+            // Without transaction IDs only a contradiction for the matching
+            // product (or its permission on older caches) is relevant.
+            return !transactions.contains { transaction in
+                guard access.excludesCached(transaction.id, originalId: transaction.originalId,
+                                            userId: userId, backend: provenance) else { return false }
+                return (productsByStoreId[transaction.productId] ?? []).contains { product in
+                    if let productId = grant.productId { return product.qonversionId == productId }
+                    return context.mapping[product.qonversionId]?.contains(id) == true
+                }
+            }
         }
 
         // Persisted UNFILTERED: the expiry filter decides what is served, never
@@ -397,11 +412,13 @@ private extension EntitlementsManager {
         // A re-purchase comes back through `calculated`, which merges on top.
         // Preserve the transaction ID only while this particular local grant
         // wins the merge. It must not be attributed to an independent grant.
+        var retained = backend.filter { uncontradicted[$0.key] != nil }
         var sources = (cachedSources ?? [:]).filter { uncontradicted[$0.key] != nil }
         let merged = EntitlementsCalculator.merge(calculated, into: uncontradicted) { id in
+            retained[id] = nil
             sources[id] = calculatedSources[id]
         }
-        guard persist(merged, ifGenerationIs: generation, isBackendAnswer: false, localSources: sources, expectedAccess: access) else {
+        guard persist(merged, ifGenerationIs: generation, backend: retained, isBackendAnswer: false, localSources: sources, expectedAccess: access) else {
             // A refusal or transfer can arrive on the same account. Reuse the
             // StoreKit context and recompute once, keeping independent grants.
             guard retryOnAccessChange, currentGeneration() == generation else { return nil }
@@ -418,13 +435,16 @@ private extension EntitlementsManager {
         private enum CodingKeys: String, CodingKey {
             case localTransactionId = "sdk_local_transaction_id"
             case localOriginalId = "sdk_local_original_transaction_id"
+            case backend = "sdk_backend_grant_context"
         }
 
         let grant: Qonversion.Entitlement
+        let backend: BackendGrantContext?
         let source: LocalGrantSource?
         let isLegacy: Bool
 
-        init(grant: Qonversion.Entitlement, source: LocalGrantSource?) {
+        init(grant: Qonversion.Entitlement, source: LocalGrantSource?, backend: BackendGrantContext?) {
+            self.backend = backend
             self.grant = grant
             self.source = source
             isLegacy = false
@@ -434,6 +454,7 @@ private extension EntitlementsManager {
             grant = try Qonversion.Entitlement(from: decoder)
             let container = try decoder.container(keyedBy: CodingKeys.self)
             isLegacy = !container.contains(.localTransactionId)
+            backend = try container.decodeIfPresent(BackendGrantContext.self, forKey: .backend)
             let originalId = try container.decodeIfPresent(String.self, forKey: .localOriginalId)
             source = try container.decodeIfPresent(String.self, forKey: .localTransactionId).map {
                 LocalGrantSource(id: $0, originalId: originalId)
@@ -443,6 +464,7 @@ private extension EntitlementsManager {
         func encode(to encoder: Encoder) throws {
             try grant.encode(to: encoder)
             var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encodeIfPresent(backend, forKey: .backend)
             try container.encode(source?.id, forKey: .localTransactionId)
             try container.encodeIfPresent(source?.originalId, forKey: .localOriginalId)
         }
@@ -450,7 +472,7 @@ private extension EntitlementsManager {
 
     /// The persisted entitlements, as they were written. Honors the configured
     /// cache lifetime — past it there is nothing to serve at all.
-    func storedEntitlements() -> (grants: [String: Qonversion.Entitlement], sources: [String: LocalGrantSource]?)? {
+    func storedEntitlements() -> (grants: [String: Qonversion.Entitlement], sources: [String: LocalGrantSource]?, backend: [String: BackendGrantContext])? {
         guard let cached = try? localStorage.object(forKey: Constants.entitlementsKey.rawValue, dataType: [String: CachedGrant].self) else {
             return nil
         }
@@ -463,15 +485,18 @@ private extension EntitlementsManager {
             return nil
         }
 
+        let backend = cached.compactMapValues(\.backend)
+        let userId = userIdProvider.getUserId()
+        guard backend.values.allSatisfy({ $0.userId == userId }) else { return nil }
         let grants = cached.mapValues(\.grant)
         if cached.values.allSatisfy(\.isLegacy) {
             return (grants, transactionAccess.localGrantSources()?.mapValues {
                 LocalGrantSource(id: $0, originalId: nil)
-            })
+            }, [:])
         }
         // A mixed snapshot cannot reliably attribute App Store grants.
-        guard !cached.values.contains(where: \.isLegacy) else { return (grants, nil) }
-        return (grants, cached.compactMapValues(\.source))
+        guard !cached.values.contains(where: \.isLegacy) else { return (grants, nil, [:]) }
+        return (grants, cached.compactMapValues(\.source), backend)
     }
 
     /// A stored timestamp, with one from the FUTURE rewritten to just outside
@@ -508,24 +533,24 @@ private extension EntitlementsManager {
     /// Check the session and, for local grants, the ownership used in the
     /// calculation. Neither can change between the check and the cache write.
     @discardableResult
-    func persist(_ entitlements: [String: Qonversion.Entitlement], ifGenerationIs generation: Generation, isBackendAnswer: Bool, localSources: [String: LocalGrantSource] = [:], expectedAccess: TransactionAccess.State? = nil) -> Bool {
+    func persist(_ entitlements: [String: Qonversion.Entitlement], ifGenerationIs generation: Generation, backend: [String: BackendGrantContext], isBackendAnswer: Bool, localSources: [String: LocalGrantSource] = [:], expectedAccess: TransactionAccess.State? = nil) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard generation == cacheGeneration else { return false }
         if let expectedAccess {
             return transactionAccess.withUnchangedState(expectedAccess) {
-                writeEntitlements(entitlements, isBackendAnswer: isBackendAnswer, localSources: localSources)
+                writeEntitlements(entitlements, backend: backend, isBackendAnswer: isBackendAnswer, localSources: localSources)
             }
         }
-        writeEntitlements(entitlements, isBackendAnswer: isBackendAnswer, localSources: localSources)
+        writeEntitlements(entitlements, backend: backend, isBackendAnswer: isBackendAnswer, localSources: localSources)
         return true
     }
 
-    private func writeEntitlements(_ entitlements: [String: Qonversion.Entitlement], isBackendAnswer: Bool, localSources: [String: LocalGrantSource]) {
+    private func writeEntitlements(_ entitlements: [String: Qonversion.Entitlement], backend: [String: BackendGrantContext], isBackendAnswer: Bool, localSources: [String: LocalGrantSource]) {
         do {
             // A failed replacement must leave the previous grants and their
             // provenance together, including the index of a pre-upgrade cache.
-            let snapshot = entitlements.mapValues { CachedGrant(grant: $0, source: localSources[$0.id]) }
+            let snapshot = entitlements.mapValues { CachedGrant(grant: $0, source: localSources[$0.id], backend: backend[$0.id]) }
             try localStorage.set(snapshot, forKey: Constants.entitlementsKey.rawValue)
             let now: TimeInterval = Date().timeIntervalSince1970
             localStorage.set(double: now, forKey: Constants.entitlementsTimestampKey.rawValue)
@@ -563,6 +588,10 @@ struct TransactionAccess {
 
         // A delayed refusal must not undo a confirmation received during its POST.
         var confirmations: [String: Int]?
+        // Keep the high-water mark across evictions. Earlier journals only
+        // counted per transaction, so start above their highest revision.
+        var confirmationSequence: Int? = nil
+        var latestConfirmation: Int { confirmationSequence ?? confirmations?.values.max() ?? 0 }
 
         func revision(_ id: String?) -> Int {
             id.flatMap { confirmations?[$0] } ?? 0
@@ -580,7 +609,8 @@ struct TransactionAccess {
 
         mutating func confirm(_ id: String, userId: String) {
             if confirmations == nil { confirmations = [:] }
-            confirmations?[id, default: 0] &+= 1
+            confirmationSequence = latestConfirmation &+ 1
+            confirmations?[id] = confirmationSequence
             throttledUsers?[id]?.remove(userId)
             if throttledUsers?[id]?.isEmpty == true { throttledUsers?[id] = nil }
             blockedUsers?[id]?.remove(userId)
@@ -621,7 +651,20 @@ struct TransactionAccess {
             return userChanged ? .unresolved : .allowed
         }
 
-        fileprivate func allows(_ grant: Qonversion.Entitlement, localSources: [String: LocalGrantSource]?, userId: String) -> Bool {
+        fileprivate func excludesCached(_ id: String?, originalId: String?, userId: String, backend: BackendGrantContext?) -> Bool {
+            // An explicit renewal owner wins over the original. Throttling
+            // only defers new grants and must not remove existing access.
+            guard excludes(id, userId: userId) ||
+                    decision(id: id, originalId: originalId, userId: userId) == .excluded else { return false }
+            guard let backend, backend.userId == userId else { return true }
+            let key = id.flatMap { owners[$0] == nil ? nil : $0 } ?? originalId
+            guard let key, let owner = owners[key], owner != userId, isConfirmed(key, userId: owner),
+                  !denials.contains(key), !blocksReport(key, userId: userId) else { return true }
+            if let id, denials.contains(id) || blocksReport(id, userId: userId) { return true }
+            return revision(key) > backend.confirmation
+        }
+
+        fileprivate func allows(_ grant: Qonversion.Entitlement, localSources: [String: LocalGrantSource]?, userId: String, backend: BackendGrantContext?) -> Bool {
             guard grant.source == .appStore || grant.source == .unknown else { return true }
             // A damaged index cannot establish which cached grants came from
             // StoreKit. Only independent sources can be reused in that case.
@@ -629,8 +672,10 @@ struct TransactionAccess {
             if let source = localSources[grant.id] {
                 return decision(id: source.id, originalId: source.originalId, userId: userId) == .allowed
             }
-            let ids = grant.transactions.compactMap(\.transactionId)
-            return ids.isEmpty || ids.contains { !excludes($0, userId: userId) }
+            let transactions = grant.transactions.filter { $0.transactionId != nil }
+            return transactions.isEmpty || transactions.contains {
+                !excludesCached($0.transactionId, originalId: $0.originalTransactionId, userId: userId, backend: backend)
+            }
         }
 
         mutating func remember(_ id: String) {
@@ -639,6 +684,7 @@ struct TransactionAccess {
             // Bound storage even on devices with long consumable histories.
             // Eviction makes unknown ownership conservative, as on a switch.
             if recent.count > 1000 {
+                if confirmationSequence == nil { confirmationSequence = latestConfirmation }
                 let expired = recent.removeFirst()
                 owners[expired] = nil
                 denials.remove(expired)

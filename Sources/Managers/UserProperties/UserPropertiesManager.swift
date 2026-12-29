@@ -88,6 +88,8 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
         let inFlight: Task<Bool, Never>?
     }
     private var committedHandoffs: [String: [Handoff]] = [:]
+    // Only the single in-flight sender can be waiting for an earlier visit to this UID.
+    private var handoffWaiter: (userId: String, continuation: CheckedContinuation<Bool, Never>)?
 
     /// Kept so the observer can be removed: a token-less registration lives
     /// as long as the process does, even after the manager is gone.
@@ -373,8 +375,21 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
             return false
         }
 
-        guard userIdProvider.getUserId() == userId else { return false }
+        guard userIdProvider.getUserId() == userId,
+              await waitForHandoffs(userId: userId, generation: generation) else { return false }
         return await postBatch(properties, userId: userId, generation: generation)
+    }
+
+    private func waitForHandoffs(userId: String, generation: Int) async -> Bool {
+        await withCheckedContinuation { continuation in
+            stateLock.withLock {
+                // A switch can have put this very send in the outgoing batch.
+                // Waiting on that drain would make the two tasks wait for each other.
+                guard generation == identityGeneration else { return continuation.resume(returning: false) }
+                guard committedHandoffs[userId] != nil else { return continuation.resume(returning: true) }
+                handoffWaiter = (userId, continuation)
+            }
+        }
     }
 
     // V4 also returns invalid_data for a bad user_id, before inspecting
@@ -496,6 +511,8 @@ final class UserPropertiesManager : UserPropertiesManagerInterface, @unchecked S
         sendingTask?.cancel()
         sendingTask = nil
         sendingInFlight?.cancel()
+        handoffWaiter?.continuation.resume(returning: false)
+        handoffWaiter = nil
         sendPropertiesRetryCount = 0
         sendPropertiesRetryDelay = Constants.sendPropertiesMinDelaySec.rawValue
         propertiesStorage.clear()
@@ -547,6 +564,10 @@ extension UserPropertiesManager: UserChangedObserver {
         while let batch = stateLock.withLock({ () -> Handoff? in
             guard committedHandoffs[userId]?.isEmpty == false else {
                 committedHandoffs.removeValue(forKey: userId)
+                if handoffWaiter?.userId == userId {
+                    handoffWaiter?.continuation.resume(returning: true)
+                    handoffWaiter = nil
+                }
                 return nil
             }
             return committedHandoffs[userId]?.removeFirst()

@@ -46,9 +46,11 @@ final class QonversionAssembly {
     private var crashReportsStorageInstance: CrashReportsStorage?
     
     required init(apiKey: String, userDefaults: UserDefaults?, launchMode: Qonversion.LaunchMode = .analytics, baseURL: String? = nil, entitlementsCacheLifetime: Qonversion.EntitlementsCacheLifetime = .month, logLevel: Qonversion.LogLevel = .verbose) {
-        let usesInternalDefaults = userDefaults == nil
+        let sources = QonversionDefaults.migrationSources(
+            hasCustomDefaults: userDefaults != nil, bundleIdentifier: Bundle.main.bundleIdentifier
+        )
         let userDefaults: UserDefaults = QonversionDefaults.resolve(userDefaults)
-        if usesInternalDefaults {
+        if sources.standard {
             QonversionDefaults.moveStandardValues(
                 to: userDefaults,
                 keys: SDKStorageKeys.defaultSuiteMigrationKeys(
@@ -62,7 +64,7 @@ final class QonversionAssembly {
         }
         let internalConfig = InternalConfig(userId: "", launchMode: launchMode, entitlementsCacheLifetime: entitlementsCacheLifetime, logLevel: logLevel)
         self.miscAssembly = MiscAssembly(apiKey: apiKey, userDefaults: userDefaults, internalConfig: internalConfig)
-        self.servicesAssembly = ServicesAssembly(apiKey: apiKey, miscAssembly: miscAssembly, baseURL: baseURL)
+        self.servicesAssembly = ServicesAssembly(apiKey: apiKey, miscAssembly: miscAssembly, baseURL: baseURL, legacyDefaults: sources.mirror)
         self.miscAssembly.servicesAssembly = self.servicesAssembly
 
         // Strictly before the uid seeding and the legacy migrations below: a
@@ -88,6 +90,7 @@ final class QonversionAssembly {
         let legacyEntitlementsMigration = LegacyEntitlementsMigration(
             localStorage: miscAssembly.localStorage(),
             logger: miscAssembly.loggerWrapper(),
+            legacyDefaults: sources.mirror,
             hostDefaults: hostDefaults
         )
         legacyEntitlementsMigration.run(apiKey: apiKey)
@@ -98,6 +101,7 @@ final class QonversionAssembly {
         let legacyPurchaseStateMigration = LegacyPurchaseStateMigration(
             localStorage: miscAssembly.localStorage(),
             logger: miscAssembly.loggerWrapper(),
+            legacyDefaults: sources.mirror,
             hostDefaults: hostDefaults
         )
         legacyPurchaseStateMigration.run(apiKey: apiKey)
@@ -127,7 +131,7 @@ final class QonversionAssembly {
     func replayStoredRequests() -> Task<Void, Never>? {
         let processor = servicesAssembly.requestProcessor()
         let migration = LegacyPurchaseReportMigration(
-            host: miscAssembly.userDefaults, mirror: UserDefaults(suiteName: LegacyDefaults.suiteName),
+            host: miscAssembly.userDefaults, mirror: servicesAssembly.legacyDefaults,
             apiKey: miscAssembly.apiKey, userId: miscAssembly.internalConfig.userId
         )
         guard migration.hasArchives else { return processor.processStoredRequests() }

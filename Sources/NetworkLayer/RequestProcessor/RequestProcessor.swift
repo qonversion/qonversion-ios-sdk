@@ -420,6 +420,15 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
         // Purchases stay bound to the reporting UID across a switch.
         let generation: Int = requestsStorage.cleanGeneration
 
+        // A successful device write supersedes only the retry that was
+        // pending before this send. A newer payload can arrive in flight.
+        let pendingDevice: StoredRequest?
+        if (request.kind == .updateDevice || request.kind == .createDevice), let key = request.replayDedupKey {
+            pendingDevice = requestsStorage.fetchRequests().first { !$0.isPurchaseReport && $0.dedupKey == key }
+        } else {
+            pendingDevice = nil
+        }
+
         // A sweep and a queue replay can see the same payment on launch.
         // During the server's wait interval, preserve its original fallback policy.
         if case let .createPurchase(uid, _, _, _) = request, let id = request.replayTransactionId,
@@ -508,6 +517,15 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                 queueForReplay(request, as: urlRequest, trigger: trigger, attempt: attemptsMade.total, ifGenerationIs: generation)
             }
             throw QonversionError(type: .invalidResponse, error: error)
+        }
+
+        if let pendingDevice, (200..<300).contains(responseCode) {
+            // A concurrent retry can increment the attempt without changing the payload.
+            requestsStorage.removeAll(ifGenerationIs: generation) { stored in
+                !stored.isPurchaseReport && stored.dedupKey == pendingDevice.dedupKey &&
+                    stored.url == pendingDevice.url && stored.method == pendingDevice.method &&
+                    stored.body == pendingDevice.body
+            }
         }
 
         // Evict only the original UID's exact transaction. A successful

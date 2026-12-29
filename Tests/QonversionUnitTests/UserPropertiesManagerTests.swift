@@ -1287,6 +1287,112 @@ private final class HandoffRecorder: @unchecked Sendable {
 }
 
 final class UserPropertiesUserSwitchTests: XCTestCase {
+    func testReturningUserFlushWaitsForTheirOwnHandoffButAnotherUserCanSend() async throws {
+        try await checkReturningUserFlush(failBoth: false)
+    }
+
+    func testFailedHandoffUnblocksReturningUserAndTheirFailedBatchRemainsRetryable() async throws {
+        try await checkReturningUserFlush(failBoth: true)
+    }
+
+    private func checkReturningUserFlush(failBoth: Bool) async throws {
+        let graph = try makeGraph(originalUid: oldUid)
+        _ = try await graph.userManager.obtainUser()
+        let manager = graph.propertiesManager
+        defer { manager.clearDelayedProperties() }
+        let processor = graph.processor
+        let first = PropertiesAsyncGate()
+        let started = XCTestExpectation(description: "A's old request is in flight")
+        processor.results = failBoth
+            ? [propertiesSaved, URLError(.timedOut), URLError(.timedOut), propertiesSaved]
+            : [propertiesSaved, propertiesSaved, propertiesSaved]
+        processor.onProcess = { [weak processor] in
+            if processor?.processedRequests.count == 1 {
+                started.fulfill()
+                await first.wait()
+            }
+        }
+        manager.setCustomUserProperty(key: "plan", value: "old")
+        _ = try await graph.userManager.identify("external-id")
+        try await requireCheckpoint(started)
+        manager.setCustomUserProperty(key: "plan", value: "other")
+        let other = XCTestExpectation(description: "B can flush while A is stalled")
+        Task {
+            try await manager.sendProperties(force: true)
+            other.fulfill()
+        }
+        guard await XCTWaiter.fulfillment(of: [other], timeout: 3) == .completed else {
+            await first.open()
+            return XCTFail("Unrelated user was blocked by the handoff")
+        }
+        XCTAssertEqual(sentPropertyUserIds(processor), [oldUid, newUid])
+        await graph.userManager.logout()
+        XCTAssertEqual(graph.config.userId, oldUid)
+        manager.setCustomUserProperty(key: "plan", value: "new")
+        let finished = DoneFlag()
+        let flush = Task {
+            try await manager.sendProperties(force: !failBoth)
+            await finished.markDone()
+        }
+        await pollUntil { graph.propertiesUserManager.obtainUserCallsCount == 2 }
+        let overtook = await waitForCompletion(of: finished, timeout: 0.2)
+        XCTAssertFalse(overtook, "The returning user's write overtook the earlier request")
+        await first.open()
+        try await graph.handoff.wait()
+        try await flush.value
+        if failBoth {
+            XCTAssertEqual(graph.propertiesStorage.all(), [.init(key: "plan", value: "new")])
+            try await manager.sendProperties()
+        }
+        XCTAssertTrue(graph.propertiesStorage.all().isEmpty)
+        let writes = processor.processedRequests.compactMap { request -> String? in
+            guard case let .sendProperties(uid, _, body, _) = request,
+                  let item = (body["properties"] as? [RequestBodyDict])?.first,
+                  let value = item["value"] as? String else { return nil }
+            return "\(uid):\(value)"
+        }
+        let expected = ["\(oldUid):old", "\(newUid):other", "\(oldUid):new"]
+        XCTAssertEqual(writes, failBoth ? expected + ["\(oldUid):new"] : expected)
+    }
+
+    func testSwitchWhileWaitingForOwnHandoffReleasesTheSenderForTheNextUser() async throws {
+        let graph = try makeGraph(originalUid: oldUid)
+        _ = try await graph.userManager.obtainUser()
+        let manager = graph.propertiesManager
+        defer { manager.clearDelayedProperties() }
+        let processor = graph.processor
+        processor.results = [propertiesSaved, propertiesSaved, propertiesSaved]
+        let gate = PropertiesAsyncGate()
+        let started = XCTestExpectation(description: "Old handoff started")
+        processor.onProcess = { [weak processor] in
+            if processor?.processedRequests.count == 1 {
+                started.fulfill()
+                await gate.wait()
+            }
+        }
+        manager.setCustomUserProperty(key: "plan", value: "old")
+        _ = try await graph.userManager.identify("external-id")
+        try await requireCheckpoint(started)
+        await graph.userManager.logout()
+        manager.setCustomUserProperty(key: "plan", value: "new")
+        let flush = Task { try await manager.sendProperties(force: true) }
+        await pollUntil { graph.propertiesUserManager.obtainUserCallsCount == 1 }
+        _ = try await graph.userManager.identify("external-id")
+        manager.setCustomUserProperty(key: "plan", value: "other")
+        let released = DoneFlag()
+        let other = Task {
+            try await flush.value
+            try await manager.sendProperties(force: true)
+            await released.markDone()
+        }
+        let independent = await waitForCompletion(of: released, timeout: 2)
+        await gate.open()
+        try await other.value
+        try await graph.handoff.wait()
+        XCTAssertTrue(independent)
+        XCTAssertEqual(sentPropertyUserIds(processor), [oldUid, newUid, oldUid])
+    }
+
 
     private let oldUid = "old-uid"
     private let newUid = "new-uid"

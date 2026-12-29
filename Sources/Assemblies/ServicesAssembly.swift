@@ -15,6 +15,7 @@ final class ServicesAssembly {
     
     private let apiKey: String
     let miscAssembly: MiscAssembly
+    let legacyDefaults: UserDefaults?
     private let baseURL: String
 
     /// The host's proxy, or nil when the SDK talks to Qonversion directly.
@@ -33,7 +34,9 @@ final class ServicesAssembly {
     var networkProviderOverride: NetworkProviderInterface?
     var storeKitWrapperOverride: StoreKitWrapperInterface?
     
-    init(apiKey: String, miscAssembly: MiscAssembly, baseURL: String? = nil) {
+    init(apiKey: String, miscAssembly: MiscAssembly, baseURL: String? = nil,
+         legacyDefaults: UserDefaults? = UserDefaults(suiteName: LegacyDefaults.suiteName)) {
+        self.legacyDefaults = legacyDefaults
         self.apiKey = apiKey
         self.miscAssembly = miscAssembly
         self.baseURL = baseURL ?? StringConstants.baseURL.rawValue
@@ -43,7 +46,8 @@ final class ServicesAssembly {
     func userService() -> UserServiceInterface {
         let requestProcessor: RequestProcessorInterface = requestProcessor()
         let localStorage: LocalStorageInterface = miscAssembly.localStorage()
-        let userService = UserService(requestProcessor: requestProcessor, localStorage: localStorage, internalConfig: miscAssembly.internalConfig)
+        let userService = UserService(requestProcessor: requestProcessor, localStorage: localStorage,
+                                      internalConfig: miscAssembly.internalConfig, legacyDefaults: legacyDefaults)
         
         return userService
     }

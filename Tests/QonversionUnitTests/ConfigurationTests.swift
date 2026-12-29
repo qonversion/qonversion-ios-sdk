@@ -61,11 +61,43 @@ final class ConfigurationTests: XCTestCase {
     // A fixed suite name maps to one file in a non-sandboxed macOS process's own
     // preferences folder — shared by every Qonversion app the user has installed.
     func testSuiteNameIsScopedToTheHostBundleIdentifier() {
-        let expectedBundleComponent = Bundle.main.bundleIdentifier ?? "default"
+        XCTAssertEqual(QonversionDefaults.suiteName(bundleIdentifier: "com.example.host", executableURL: nil),
+                       "io.qonversion.sdk.com.example.host")
+        XCTAssertNotEqual(QonversionDefaults.suiteName, "io.qonversion.sdk.default")
+    }
 
-        XCTAssertTrue(QonversionDefaults.suiteName.hasPrefix("io.qonversion.sdk."))
-        XCTAssertTrue(QonversionDefaults.suiteName.hasSuffix(expectedBundleComponent))
-        XCTAssertNotEqual(QonversionDefaults.suiteName, "io.qonversion.sdk", "the bare suite name is shared by every app on a non-sandboxed Mac")
+    func testUnbundledHostsUseTheResolvedExecutablePath() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: root) }
+        let host = root.appendingPathComponent("Host")
+        try Data().write(to: host)
+        let alias = root.appendingPathComponent("Alias")
+        try files.createSymbolicLink(at: alias, withDestinationURL: host)
+        let name = QonversionDefaults.suiteName(bundleIdentifier: nil, executableURL: host)
+        XCTAssertEqual(name, QonversionDefaults.suiteName(bundleIdentifier: "", executableURL: alias))
+        XCTAssertNotEqual(name, QonversionDefaults.suiteName(bundleIdentifier: nil, executableURL: root.appendingPathComponent("other/Host")))
+        XCTAssertLessThan(name.utf8.count, 128)
+        XCTAssertFalse(name.contains(host.path))
+    }
+
+    func testMissingExecutableUsesOneProcessSpecificDomain() {
+        let first = QonversionDefaults.suiteName(bundleIdentifier: nil, executableURL: nil)
+        XCTAssertEqual(first, QonversionDefaults.suiteName(bundleIdentifier: "", executableURL: nil))
+        XCTAssertTrue(first.hasPrefix("io.qonversion.sdk._process."))
+        XCTAssertNotNil(UUID(uuidString: String(first.split(separator: ".").last ?? "")))
+    }
+
+    func testOnlyUnbundledAutomaticStorageExcludesBothAmbiguousDomains() {
+        for id: String? in [nil, "", "com.example.host"] {
+            let automatic = QonversionDefaults.migrationSources(hasCustomDefaults: false, bundleIdentifier: id)
+            XCTAssertEqual(automatic.standard, id == "com.example.host")
+            XCTAssertEqual(automatic.mirror != nil, id == "com.example.host")
+            let explicit = QonversionDefaults.migrationSources(hasCustomDefaults: true, bundleIdentifier: id)
+            XCTAssertFalse(explicit.standard)
+            XCTAssertNotNil(explicit.mirror)
+        }
     }
 
     func testAssemblyWithoutCustomDefaultsUsesTheSdkSuite() {
