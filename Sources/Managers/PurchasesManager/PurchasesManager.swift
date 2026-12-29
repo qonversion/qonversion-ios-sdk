@@ -794,6 +794,11 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             let ownerUserId = try await purchasesService.send(transaction, userId: userId, options: options, trigger: trigger)
             if claim != nil { purchaseAssociationsStorage.remove(transactionId: transaction.id) }
             guard await userManager.identitySnapshot == session, gateSession == reportsGate.currentSession else {
+                // A successful restore still belongs to the reporting account.
+                // Keep its confirmation without replacing a newer owner.
+                if trigger == .restore, let id = transaction.id {
+                    try transactionAccess.recordReplay(id, reportedBy: userId, result: .accepted(ownerId: ownerUserId))
+                }
                 if let claim { reportsGate.release(claim) }
                 return nil
             }
@@ -801,7 +806,10 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             // clear that refusal or invalidate one still in flight.
             if let id = transaction.id {
                 if trigger == .restore {
-                    recordTransactionOwner(id, ownerId: ownerUserId ?? userId, reportedBy: userId, in: gateSession)
+                    guard try recordAutomaticReport(transaction, ownerId: ownerUserId, reportedBy: userId, session: gateSession) else {
+                        if let claim { reportsGate.release(claim) }
+                        return nil
+                    }
                 } else if ownerUserId == nil || ownerUserId == userId {
                     try transactionAccess.recordHistory(id, reportedBy: userId)
                 }

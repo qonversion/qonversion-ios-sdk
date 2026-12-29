@@ -704,12 +704,28 @@ final class PurchasesManagerTests: XCTestCase {
         try await requireCheckpoint(restoring.entered)
         await reporting.open()
         _ = try await first.value
+        XCTAssertEqual(TransactionAccess(localStorage: localStorage).owner(of: "payment"), uid)
         XCTAssertEqual(manager.joinedRestoreTask(), second, "the old completion must not release the second user's slot")
         await restoring.open()
         _ = try await second.value
 
         XCTAssertEqual(facade.facadeRestoreCallsCount, 2)
         XCTAssertEqual(service.sentTransactions.map(\.userId), [uid, "second"])
+    }
+
+    func testLateRestoreAcceptancePreservesTheNewlyConfirmedOwner() async throws {
+        let reporting = TestGate("old report")
+        facade.restoreResult = [makeTransaction(id: "payment")]
+        service.onSend = { await reporting.wait() }
+        let first = manager.joinedRestoreTask()
+        try await requireCheckpoint(reporting.entered)
+        config.userId = "second"
+        manager.userDidChange()
+        let access = TransactionAccess(localStorage: localStorage)
+        access.confirm("payment", ownerId: "second")
+        await reporting.open()
+        _ = try await first.value
+        XCTAssertEqual(access.owner(of: "payment"), "second")
     }
 
     func testRestoreRunsAgainAfterTheFirstOneFinishes() async throws {
