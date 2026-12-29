@@ -345,7 +345,7 @@ Task {
 }
 ```
 
-Keep one long-lived consumer per event stream. Both `deferredPurchases` and `promoPurchaseIntents` broadcast live events to all active subscribers. Events with no subscriber wait in memory for the next one. If a reader exits early, unread events that no other subscriber has received become available again.
+Keep one long-lived consumer per event stream. Both `deferredPurchases` and `promoPurchaseIntents` broadcast live events to all active subscribers. Within the same account, events with no subscriber wait in memory for the next one. In Analytics mode, switching accounts clears pending events for unfinished purchases. A new subscriber on a different account does not receive the previous account’s purchase. If a reader exits early, unread events that no other subscriber has received become available again.
 
 Deduplicate deliveries by transaction ID and persist fulfilled purchases. The in-memory buffer disappears when the process exits. StoreKit may redeliver unfinished transactions on a later launch.
 

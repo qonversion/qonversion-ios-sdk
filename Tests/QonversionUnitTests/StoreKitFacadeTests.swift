@@ -286,8 +286,10 @@ private final class RecordingFacadeDelegate: StoreKitFacadeDelegate {
     var updatedTransactions: [Qonversion.Transaction] { lock.withLock { transactions } }
     let receivedUpdate = XCTestExpectation(description: "Transaction delivered to the delegate")
 
+    #if !os(watchOS) && !os(tvOS) && !os(visionOS)
     @available(iOS 16.4, macOS 14.4, *)
     func promoPurchaseIntent(_ intent: StoreKit.PurchaseIntent) { }
+    #endif
 
     func transactionUpdated(_ transaction: Qonversion.Transaction) {
         lock.withLock { transactions.append(transaction) }

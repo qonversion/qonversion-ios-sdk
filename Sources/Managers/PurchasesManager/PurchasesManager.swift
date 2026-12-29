@@ -1476,13 +1476,10 @@ extension PurchasesManager: UserChangedObserver {
         // an access snapshot is invalid the moment the uid moves.
         entitlementsMulticast.clearBacklog()
 
-        // A deferred purchase nobody heard is not simply dropped — unclaiming
-        // its transaction lets the funnel emit it again, with the entitlements
-        // recalculated for the new user. One the SDK already finished has no
-        // such second delivery, so it keeps waiting for a subscriber: the
-        // purchase happened on this device whoever the user is now. Its
-        // entitlements are rebuilt rather than replayed — the buffered snapshot
-        // describes the previous user's access.
+        // Unfinished transactions remain eligible for StoreKit redelivery
+        // to their owner. Never forward another account's Analytics event.
+        // SDK-finished purchases cannot be redelivered by StoreKit, so
+        // rebuild their pending events without the old entitlement snapshot.
         let undelivered = deferredPurchasesMulticast.clearBacklog().map(\.value)
         // The owner transition also expires the old fresh window for clients
         // that resolve entitlements during teardown.

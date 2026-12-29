@@ -2507,12 +2507,26 @@ final class PurchasesManagerTests: XCTestCase {
         XCTAssertTrue(received.isEmpty, "the previous user's snapshot must not reach the new user's subscriber")
     }
 
-    func testUserChangeClearsTheDeferredPurchasesBacklogAndUnclaimsItsTransactionForRedelivery() async {
-        // Nobody heard the approval before the switch. It must not be simply
-        // dropped: the transaction is unclaimed so the funnel can emit it
-        // again, recalculated for whoever is the user now — a subscriber that
-        // arrives after the switch must not be handed the stale pre-switch
-        // backlog entry instead.
+    func testAnalyticsDoesNotReplayAnUnheardPurchaseToAnotherAccount() async throws {
+        manager = makeManager(launchMode: .analytics)
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "owned-by-first")]
+        await manager.processUnfinishedTransactions()
+        XCTAssertEqual(manager.deferredPurchasesMulticast.backlogCount, 1)
+        XCTAssertEqual(service.sentTransactions.count, 1)
+
+        config.userId = "second"
+        userManager.user = try JSONDecoder.qonversionTest.decode(
+            Qonversion.User.self,
+            from: Data(#"{"id":"second","created_at":"2023-11-14T22:13:20Z","environment":"prod"}"#.utf8))
+        manager.userDidChange()
+        await manager.processUnfinishedTransactions()
+        XCTAssertEqual(manager.deferredPurchasesMulticast.backlogCount, 0)
+        XCTAssertEqual(service.sentTransactions.count, 1)
+        XCTAssertTrue(facade.finishedTransactions.isEmpty)
+    }
+
+    func testSameUIDCanReceiveAnUnfinishedTransactionAgainAfterSessionReset() async {
+        // The session changes while the transaction still belongs to this UID.
         manager = makeManager(launchMode: .analytics)
         entitlementsManager.entitlementsResult = ["previous_user_entitlement": entitlement(id: "previous_user_entitlement")]
 

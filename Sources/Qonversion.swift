@@ -314,18 +314,22 @@ public final class Qonversion: @unchecked Sendable {
     ///
     /// * a purchase produced while one or more streams are being iterated
     ///   reaches all of them at that moment;
-    /// * a purchase produced while nobody is listening waits — with no
-    ///   deadline — for the next stream and is handed to that one alone;
+    /// * within the same account, a purchase produced while nobody is
+    ///   listening waits for the next stream and is handed to that one alone;
     /// * a purchase that has already reached a stream is never repeated to a
     ///   stream created later, so a screen that re-appears and subscribes
     ///   again does not grant the content twice;
     /// * a purchase nobody received before the app was terminated comes back
     ///   on a later launch, as long as its transaction is still unfinished.
     ///
-    /// Across account changes the stream keeps queued transactions and
-    /// refreshes their entitlements when read. Values already handed to your
-    /// loop cannot be recalled. If an account changes while processing a
-    /// value, check entitlements again before applying it.
+    /// In Analytics mode, switching accounts clears undelivered events for
+    /// unfinished transactions. A new subscriber on a different account
+    /// does not receive the previous account's purchase. Your app remains
+    /// responsible for finishing the transaction.
+    ///
+    /// For transactions already finished by the SDK, queued events are
+    /// rebuilt with current entitlements. If the account changes while
+    /// processing an event, check entitlements again before applying it.
     ///
     /// A stream you create and drop without iterating counts as having
     /// received what was waiting, so build the stream where you consume it —
