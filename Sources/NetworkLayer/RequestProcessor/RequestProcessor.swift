@@ -234,7 +234,10 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                             if accepted && stored.operation == .history {
                                 try self.transactionAccess?.recordHistory(id, reportedBy: userId)
                             } else {
-                                try self.transactionAccess?.recordReplay(id, reportedBy: userId, result: result)
+                                let currentRestore = stored.operation == .restore && claim != nil &&
+                                    gate.currentSession == replaySession && self.userIdProvider?.getUserId() == userId
+                                try self.transactionAccess?.recordReplay(id, reportedBy: userId, result: result,
+                                                                         restoreRevision: currentRestore ? revision : nil)
                             }
                             // An inactive buyer has no gate callback. Retire only
                             // the settled payment, never a later same-SKU attempt.
@@ -245,7 +248,14 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                         self.requestsStorage.remove(stored)
                         if let claim {
                             let userId = stored.purchaseUserId
-                            completions.append(Task { await gate.completeReplay(claim, userId: userId, result: result) })
+                            if accepted, let id = stored.transactionId, let owner = self.transactionAccess?.owner(of: id), owner != userId {
+                                // The HTTP request succeeded, but a different account owns
+                                // delivery. Resume any parked observation without marking
+                                // this transaction as reported for the current user.
+                                completions.append(Task { await gate.handOffFailedReplay(claim) })
+                            } else {
+                                completions.append(Task { await gate.completeReplay(claim, userId: userId, result: result) })
+                            }
                         }
                     }
                 } catch {

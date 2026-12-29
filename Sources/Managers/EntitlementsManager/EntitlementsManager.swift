@@ -790,7 +790,8 @@ struct TransactionAccess {
     /// The reporting UID lives in the queued endpoint. A valid decision
     /// outlives that UID's gate session, but cannot undo a later ownership
     /// transfer. Persist before the caller drops the only queued copy.
-    func recordReplay(_ transactionId: String, reportedBy userId: String, result: TransactionReportsGate.ReplayResult) throws {
+    func recordReplay(_ transactionId: String, reportedBy userId: String, result: TransactionReportsGate.ReplayResult,
+                      restoreRevision: Int? = nil) throws {
         try Self.lock.withLock {
             var state = read()
             switch result {
@@ -800,7 +801,13 @@ struct TransactionAccess {
                 if state.blockedUsers == nil { state.blockedUsers = [:] }
                 state.blockedUsers?[transactionId, default: []].insert(userId)
             case .accepted(let ownerId):
-                guard state.owners[transactionId] == nil || state.owners[transactionId] == userId else { return }
+                // Only an explicit restore in the active session can replace
+                // a prior owner. A transfer during the POST always wins.
+                if let restoreRevision {
+                    guard state.revision(transactionId) == restoreRevision else { return }
+                } else if let owner = state.owners[transactionId], owner != userId {
+                    return
+                }
                 state.remember(transactionId)
                 state.queued.remove(transactionId)
                 state.confirm(transactionId, userId: userId)

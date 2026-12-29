@@ -223,11 +223,16 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         guard userId == userIdProvider.getUserId(), session == reportsGate.currentSession else { return false }
 
         transactionAccess.confirm(transactionId, ownerId: ownerId.isEmpty ? userId : ownerId)
+        clearSessionRejection(transactionId)
+        return true
+    }
+
+    // Caller holds rejectedLock.
+    private func clearSessionRejection(_ transactionId: String) {
         let rejected = storedRejectedTransactions()
         if rejected.contains(transactionId) {
             try? localStorage.set(rejected.filter { $0 != transactionId }, forKey: Constants.rejectedTransactionsKey.rawValue)
         }
-        return true
     }
 
     @discardableResult
@@ -377,8 +382,14 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     // which also protects clearing the previous session's rejection list.
     func recordReplayDecision(_ id: String, userId: String, result: TransactionReportsGate.ReplayResult, session: Int) {
         switch result {
-        case .accepted(let ownerId):
-            recordTransactionOwner(id, ownerId: ownerId ?? userId, reportedBy: userId, in: session)
+        case .accepted:
+            // The journal may have preserved a newer owner's restore. An
+            // observer must never turn that decision into a second transfer.
+            rejectedLock.lock()
+            defer { rejectedLock.unlock() }
+            guard userId == userIdProvider.getUserId(), session == reportsGate.currentSession,
+                  transactionAccess.snapshot().isConfirmed(id, userId: userId) else { return }
+            clearSessionRejection(id)
         case .blocked:
             break // Already persisted before the replay released its claim.
         case .rejected(let revision):
@@ -1301,9 +1312,9 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             reportsGate.release(claim)
             return
         }
-        if let claim, !alreadyReported, let id = transaction.id,
+        if let claim, let id = transaction.id,
            let owner = transactionAccess.owner(of: id), owner != reportUserId {
-            // Do not race a queued purchase by reposting it for a new user.
+            // Neither post nor deliver a replay that belongs to a different account.
             reportsGate.release(claim)
             return
         }

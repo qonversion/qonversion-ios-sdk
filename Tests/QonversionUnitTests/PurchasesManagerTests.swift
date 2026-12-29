@@ -4003,6 +4003,63 @@ final class PurchasesManagerTests: XCTestCase {
 
     private enum ReplayInterruption { case uninterrupted, failedRestore, revocation, anotherRateLimit }
 
+    func testReplayedPaymentCannotReplaceARestoredOwnerOrReachThePreviousBuyer() async throws {
+        try await checkReplayedOwner(trigger: .purchase, expectedOwner: "restored-owner")
+    }
+
+    func testReplayedExplicitRestoreTransfersThePriorOwnerOnce() async throws {
+        try await checkReplayedOwner(trigger: .restore, expectedOwner: uid)
+    }
+
+    func testReplayedRestoreCannotOverrideATransferDuringItsRequest() async throws {
+        try await checkReplayedOwner(trigger: .restore, expectedOwner: "newer-owner", transferDuringSend: true)
+    }
+
+    func testReplayedRestoreCannotTransferAfterUidChangesBeforeSessionReset() async throws {
+        try await checkReplayedOwner(trigger: .restore, expectedOwner: "restored-owner", switchDuringSend: true)
+    }
+
+    private func checkReplayedOwner(trigger: RequestTrigger, expectedOwner: String,
+                                    transferDuringSend: Bool = false, switchDuringSend: Bool = false) async throws {
+        let gate = TransactionReportsGate()
+        let queue = RequestsStorage(userDefaults: TestDefaults.makeIsolated(), storeKey: "delayed")
+        let network = MockNetworkProvider()
+        network.responseData = Data("{\"user_id\":\"\(uid)\"}".utf8)
+        let access = TransactionAccess(localStorage: localStorage)
+        let decoder = ResponseDecoder(decoder: JSONDecoder.qonversionTest)
+        let processor = RequestProcessor(
+            baseURL: "https://api.qonversion.io/", networkProvider: network, headersBuilder: MockHeadersBuilder(),
+            errorHandler: NetworkErrorHandler(criticalErrorCodes: [], decoder: decoder), decoder: decoder,
+            retriableRequestKinds: [.createPurchase],
+            requestsStorage: queue, rateLimiter: MockRateLimiter(), transportRetryDelayCeiling: 0,
+            reportsGate: gate, userIdProvider: config, transactionAccess: access
+        )
+        let liveService = PurchasesService(requestProcessor: processor, appBundleId: "test")
+        manager = makeManager(launchMode: .subscriptionManagement, reportsGate: gate, purchaseService: liveService)
+        let id = "restored-payment"
+        access.bindIfUnknown(id, to: uid)
+        queue.append(StoredRequest(url: "https://api.qonversion.io/v4/users/\(uid)/purchases",
+            method: "POST", body: Data("{}".utf8), dedupKey: "createPurchase-\(uid)-\(id)",
+            trigger: trigger.rawValue, transactionId: id))
+        access.confirm(id, ownerId: "restored-owner")
+        if transferDuringSend {
+            network.onSend = { access.confirm(id, ownerId: "newer-owner") }
+        } else if switchDuringSend {
+            network.onSend = { [unowned self] in self.config.userId = "next-user" }
+        }
+        let revision = access.snapshot().revision(id)
+        try await requireReplayCompletion(processor.processStoredRequests())
+        XCTAssertTrue(queue.fetchRequests().isEmpty)
+        XCTAssertEqual(access.owner(of: id), expectedOwner)
+        XCTAssertEqual(gate.wasReported(id), expectedOwner == uid)
+        XCTAssertEqual(access.snapshot().revision(id), revision + (transferDuringSend || expectedOwner == uid ? 1 : 0))
+        facade.unfinishedTransactionsResult = [makeTransaction(id: id)]
+        await manager.processUnfinishedTransactions()
+        XCTAssertEqual(facade.finishedTransactions.count, expectedOwner == uid ? 1 : 0)
+        XCTAssertEqual(manager.deferredPurchasesMulticast.clearBacklog().count, expectedOwner == uid ? 1 : 0)
+        XCTAssertEqual(network.sentRequests.count, 1)
+    }
+
     private func checkDelayedPaymentReplay(_ interruption: ReplayInterruption) async throws {
         let gate = TransactionReportsGate()
         let queue = RequestsStorage(userDefaults: TestDefaults.makeIsolated(), storeKey: "delayed")
