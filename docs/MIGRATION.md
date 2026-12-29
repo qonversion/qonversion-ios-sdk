@@ -1,13 +1,12 @@
-# Migrating from the Objective-C SDK (5.x / 6.x)
+# Migrating from the Objective-C SDK (5.x / 6.x) to Swift SDK 7
 
 This SDK is a full Swift rewrite with an async/await-first API. Existing installs migrate automatically — the stored Qonversion user id is picked up on the first launch of the new version, so your users keep their identity, purchases and entitlements. No data migration code is needed.
 
 On that first launch the SDK also carries over the Objective-C SDK's local
 caches: the cached entitlements (with their sources, renew states, dates and
 store transactions) and the product → entitlements mapping. That mapping is
-what powers the offline local entitlement calculation, so a user who updates
-the app and opens it without a network keeps their access instead of losing it
-until the first successful request. The old keys are consumed once read.
+what lets the SDK calculate access from verified StoreKit purchases offline.
+The SDK can also reuse valid cached access. The old keys are consumed once read.
 
 The previous SDK's offline purchase reports remain archived during the
 upgrade. See [Offline purchase queue](#offline-purchase-queue-of-the-objective-c-sdk).
@@ -16,7 +15,7 @@ upgrade. See [Offline purchase queue](#offline-purchase-queue-of-the-objective-c
 
 - iOS 15.0+ / macOS 12.0+ / tvOS 15.0+ / watchOS 8.0+ / visionOS 1.0+ (previously iOS 9)
 - The public API is Swift. Objective-C apps can call it through an app-owned Swift adapter, or stay on 6.x.
-- Swift Package Manager only — CocoaPods and Carthage are not supported anymore
+- Use Swift Package Manager and [set the minimum version to 7.0.0](../README.md#installation). A requirement of `from: "6.0.0"` stays on 6.x. CocoaPods and Carthage are no longer supported.
 - Purchases run natively on StoreKit 2; StoreKit 1 is not used
 - App Store promoted purchases surface via `promoPurchaseIntents` on iOS 16.4+ and macOS 14.4+ (a known gap on iOS 15.0–16.3). StoreKit declares `PurchaseIntent` unavailable on watchOS, tvOS and visionOS, so there the stream exists but finishes immediately — a `for await` over it is safe and returns at once
 - On visionOS, call `setPurchaseConfirmationScene(_:)` before purchasing — see [visionOS purchases](#visionos-purchases)
@@ -31,14 +30,14 @@ Every completion-handler API became `async`. Errors are thrown instead of passed
 |---|---|
 | `Qonversion.initWithConfig(configuration)` | `Qonversion.initialize(with: configuration)` |
 | `identify(userID)` / `identify(userID, completion)` | `try await identify(userID)` |
-| `logout()` | `await logout()` — await it before the next `identify` |
+| `logout()` | `await logout()` — use for explicit sign-out |
 | `userInfo(completion)` | `try await userInfo()` |
 | `products(completion)` | `try await products()` returns an array. Match `product.qonversionId` to look up a dashboard product. |
 | `purchaseWithResult(product, options, completion)` | `try await purchase(product, options: options)` |
 | `restore(completion)` | `try await restore()` |
 | `checkEntitlements(completion)` | `try await checkEntitlements()` |
 | `checkTrialIntroEligibility(productIds, completion)` | `try await checkTrialIntroEligibility(productIds)` returns a status per product ID, without the 6.x eligibility wrapper. |
-| `getPromotionalOfferForProduct(product, discount, completion)` | `try await getPromotionalOffer(for: product, discountId: discountId)` |
+| `getPromotionalOfferForProduct(product, discount, completion)` | `try await getPromotionalOffer(for: product, discountId: discountId, appAccountToken: token)` |
 | `syncHistoricalData()` | `syncHistoricalData()` — unchanged, still once per install |
 | `setDeferredPurchasesListener(listener)` | `for await purchase in Qonversion.shared.deferredPurchases { ... }` |
 | `setEntitlementsUpdateListener(listener)` *(deprecated)* | `entitlementsUpdates` — the entitlements-only projection of the same stream |
@@ -53,25 +52,35 @@ Every completion-handler API became `async`. Errors are thrown instead of passed
 | `invalidateRemoteConfigsCache` | `invalidateRemoteConfigsCache()` — unchanged: synchronous, no request of its own |
 | `presentCodeRedemptionSheet()` | unchanged; plus `presentOfferCodeRedeemSheet(in:)` on iOS 16+ |
 | `isFallbackFileAccessible()` | unchanged |
-| `QONEnvironment` on the configuration | Removed — see [The environment flag is gone](#the-environment-flag-is-gone). |
+| `QONEnvironment` on the configuration | Pass `environment: .sandbox` to `Configuration` for test builds. See [Sandbox users](#sandbox-users). |
 
 ### User, product and storage names
 
 - Read `user.id` for the former `user.qonversionId`, and `product.storeId` for `product.storeID`.
-- Use `product.displayPrice` for localized display and `product.subscription?.subscriptionPeriod` for the billing interval. A free trial is an introductory offer whose `paymentMode` is `.freeTrial`. Its `period` and `periodCount` describe the duration. StoreKit metadata can be absent while the store is unavailable.
+- Use `product.displayPrice` for localized display and `product.subscription?.subscriptionPeriod` for the billing interval. StoreKit metadata can be absent while the store is unavailable.
+- Use `product.category` for `.subscription`, `.inApp` or `.unknown`. The more specific `product.type` distinguishes consumables, non-consumables, non-renewing subscriptions and auto-renewable subscriptions.
+- Version 6.18 exposed paid introductory periods in `trialPeriod` too. Read those from `product.subscription?.introductoryOffer?.period` in 7.
+- Use `product.hasTrialOffer` and `product.trialPeriod` for a configured free trial. `product.hasIntroOffer` covers paid introductory pricing only (`.payAsYouGo` or `.payUpFront`). Read the price and billing schedule from `product.subscription?.introductoryOffer`.
+- Without StoreKit metadata the category is `.unknown`, both flags are false and the trial period is `nil`. Check `checkTrialIntroEligibility(_:)` before promising an offer to a user. An `.eligible` status can apply to paid pricing. Only show a free trial if `product.hasTrialOffer` is also true. The product still describes the configured offer after that user has consumed it.
 - If you set a custom suite in 6.x, pass the same `UserDefaults(suiteName:)` to `Configuration(userDefaults:)` on upgrade.
 
 ### External identities
 
 Keep the existing external ID on upgrade. The SDK percent-encodes it when building the request path. The v4 SDK contract accepts email addresses, including `+`. It requires an ID of 1–255 UTF-8 bytes and excludes slash and the standalone path segments `.` and `..`. The stage contract suite includes an email identify round trip.
 
+Call `try await Qonversion.shared.identify(newID)` directly to switch accounts, including when the new ID has never signed in. If the current profile already belongs to another account and the server returns `user_already_converted`, the SDK requests a separate profile for the new ID. An existing ID selects its linked profile.
+
+Use `await Qonversion.shared.logout()` when the user explicitly signs out. It restores the installation’s original user ID, which can stay the same if the first sign-in linked a new external ID to that user. If sign-out is in progress, let it complete before the next sign-in. If identification fails, keep the next account's paid features unavailable until identification succeeds.
+
 ### Apps that make their own purchases in Analytics mode
 
 Before adopting 7.0, move the host purchase path from `SKPaymentQueue` to StoreKit 2.
+Deliver the verified purchase to its rightful account idempotently, even when
+Qonversion is offline. Persist delivery by transaction ID across retries.
 Pass the verified StoreKit 2 result to `handlePurchases(_:)` before finishing it
 in the host. An unverified result, a pending concurrent report or a temporary
 reporting failure returns `false`. Retry unconfirmed transactions before finishing
-them. A terminally rejected purchase can return `true`, so read entitlements
+them. If the transaction belongs to a previous account, keep it pending until that account returns. Do not retry under the next account. A terminally rejected purchase can return `true`, so read entitlements
 separately when granting access.
 Apps that still make and finish SK1 payments
 can keep the 6.x SDK for automatic tracking.
@@ -81,6 +90,10 @@ SDK report. Once the host finished a consumable, neither the unfinished sweep no
 history sync recovered it with the default StoreKit history configuration.
 
 ### Listeners became streams
+
+The deferred stream also receives renewals and transactions from other devices.
+Check the product type and deduplicate by transaction ID before granting goods.
+Observe revocations through `entitlementsUpdates`. Use a long-lived consumer per event stream. Live subscribers can receive the same transaction. Unread events can be delivered to a replacement subscriber while the app is running. The buffer does not survive process termination.
 
 Delegate/listener protocols are gone. Both streams follow the style of StoreKit's `Transaction.updates`: every access returns an independent stream, subscribe from as many places as you need, and promo purchase intents arriving before your first subscription are buffered. To accept an App Store promoted purchase, subscribe to `promoPurchaseIntents` and call `purchase()` on the intent. In 6.x the SDK accepted the store payment by default when the app had no delegate.
 
@@ -112,7 +125,11 @@ do {
     let result = try await Qonversion.shared.purchase(product)
 } catch let error as QonversionError {
     switch error.type {
-    case .purchaseCancelled: break            // the user changed their mind — not a failure
+    case .purchaseReportingFailed:
+        // Store purchase succeeded. Do not buy again. Check access or offer Restore.
+        _ = try await Qonversion.shared.checkEntitlements()
+    case .purchaseCanceled: break            // the user changed their mind — not a failure
+    case .purchaseInProgress: break           // another purchase call for this product is running
     case .purchasePending: break              // Ask to Buy / SCA: completes later via deferredPurchases
     default: showError(error.message)         // error.error carries the underlying failure
     }
@@ -162,7 +179,7 @@ SDK's `QONErrorCodeRemoteConfigurationNotAvailable`. Everywhere else the 404
 family stays `.resourceNotFound`.
 
 A load abandoned because the SDK switched users (a logout, or an identify that
-resolved to another user) fails with `.cancelled` rather than a bare
+resolved to another user) fails with `.canceled` rather than a bare
 `CancellationError` — the call is safe to repeat once the switch is done.
 
 `userInfo()` answers from the persisted user record when the network fetch
@@ -206,7 +223,9 @@ of crashing. Nothing changes on iOS, macOS, tvOS or watchOS.
 
 ### Purchase result
 
-`purchase` returns `PurchaseResult` with the verified store `transaction` and the resulting `entitlements`. The transaction is finished only after Qonversion confirms the purchase; when Qonversion is unreachable, the purchase still succeeds with locally calculated entitlements and the report is retried automatically.
+On a clean install, `purchase()` and `restore()` require a backend user before they call StoreKit. If creating or loading that user fails, these calls throw. Retry when the network is available. The bundled fallback file can support offline access checks, but cannot create the user.
+
+`purchase` returns `PurchaseResult` with the verified store `transaction` and the resulting `entitlements`. If the purchase report fails because Qonversion is unreachable, the SDK can return locally calculated entitlements and keep the report for a retry. Local access does not confirm server delivery. If the app never runs again, the SDK cannot guarantee delivery.
 
 ## Removed APIs
 
@@ -216,26 +235,85 @@ of crashing. Nothing changes on iOS, macOS, tvOS or watchOS.
 | `purchase(productID, completion)` and other deprecated purchase variants | `purchase(_:options:)` with a `Qonversion.Product` |
 | `attribution(data, fromProvider)` | Removed — was already a deprecated no-op; attribution works automatically |
 | `setNotificationsToken` / `handleNotification` | Removed — were deprecated automation APIs |
-| `launchMode` implicit default | `Configuration(apiKey:launchMode:)` requires an explicit mode |
-| `QONEnvironment` / `environment:` on the configuration | Removed — see below |
+| `launchMode` implicit default | `Configuration(projectKey:launchMode:)` requires an explicit mode |
 
-### The environment flag is gone
+## Sandbox users
 
-The Objective-C SDK carried a sandbox marker — `QONEnvironment` on the
-configuration — and sent it with every request; the Swift rewrite additionally
-put it in the user creation body. Neither exists any more: this SDK sends no
-environment marker at all, and `Configuration` has no `environment` parameter.
-Drop the argument from your `Configuration(...)` call; there is nothing to pass
-in its place.
+Use the regular project key and choose the user environment before initialization.
+The default is `.production`. For example, a test build can use:
 
-The marker was a host-declared claim about the build, not an observed fact, so
-it was wrong whenever a host forgot to flip it — a `.sandbox` value shipped to
-the App Store labelled real production data as test data. Removing it means the
-SDK no longer makes that claim on your behalf.
+```swift
+let configuration = Qonversion.Configuration(
+    projectKey: projectKey,
+    launchMode: .subscriptionManagement,
+    environment: .sandbox
+)
+Qonversion.initialize(with: configuration)
+```
 
-If environment separation is needed later, it will be reintroduced deliberately,
-with a backend contract behind it. Until then, do not expect the backend to
-split your data by build type on the SDK's word.
+This marks new Qonversion users as sandbox users even before their first purchase.
+StoreKit determines the environment of each transaction independently. The SDK
+adds the `test_` prefix to the credential once. A key that already starts with
+`test_` keeps its sandbox behavior even with the default configuration.
+
+Use separate installations for testing and production. Changing the effective
+key between launches resets local SDK state, including the anonymous user and
+cached entitlements. A 6.x upgrade can reuse an existing user ID. This setting
+does not reclassify previously created users.
+
+## Detailed restore results
+
+Keep calling `restore()` for the dictionary of entitlements. To handle individual
+transaction reporting failures alongside access, call `restoreWithResult()` once
+instead. Both methods continue to the next transaction after a failed report.
+
+```swift
+let result = try await Qonversion.shared.restoreWithResult()
+let premium = result.entitlements["premium"]?.active == true
+for failure in result.failures {
+    print(failure.productId, failure.error.apiCode ?? failure.error.message)
+}
+```
+
+The simple method can throw after a partial success, for example on an
+unclassified 422. Use the detailed method to preserve both access and errors.
+An empty failures array does not prove a complete restore. A user change can
+discard earlier reports and a failed store read can return existing access.
+A failure identifies the StoreKit product, optional transaction ID and error.
+An offline purchase may grant access locally even if its report failed.
+Use entitlements to decide access. The failures list covers attempted reports
+only. A store read failure can still return existing backend entitlements.
+Handle thrown errors when the overall restore cannot return access.
+
+### Purchase reports that require action
+
+When v4 returns HTTP 422 with `restore_required`, offer the user an explicit
+Restore action. For `invalid_transaction`, inspect the failure before trying
+again. Neither response confirms delivery. The SDK keeps the transaction
+unfinished and stops automatic reporting for that user and transaction.
+A successful Restore clears the restriction. Use `restoreWithResult()` to
+inspect individual failures alongside any available entitlements.
+
+In Analytics mode, `handlePurchases(_:)` returns `false` for these responses.
+The app still owns StoreKit completion. Avoid immediate retry loops.
+
+A legacy `purchase_fraud` response can mean that store data is temporarily
+unavailable. The SDK keeps the signed report for a later check. HTTP 429
+and 503 also retain the report and delay retries, respecting `Retry-After`.
+Only 503 of these two responses permits a new local entitlement calculation.
+
+A purchase acknowledgement must include the same `user_id` as the request.
+An empty or different ID leaves delivery unconfirmed. Restore and history
+sync keep the current profile and its identity. There is no need to identify
+again after either call.
+
+## Historical purchases
+
+Both `restore()` and `syncHistoricalData()` report the latest verified,
+non-revoked subscription transaction for each original transaction ID and
+product ID pair. Separate purchases of the same one-time product are reported
+by transaction ID. The SDK can only report transactions available from StoreKit.
+An upgrade preserves the once-per-install history sync flag.
 
 ## User fields
 
@@ -321,33 +399,7 @@ For the standard integration, link the `Qonversion` package product. It includes
 
 For an app migrating from the `Qonversion/NoIdfa` CocoaPods subspec or the `QonversionNoIdfa` SPM product, link `QonversionNoIdfa`. This omits the provider and its AdSupport dependency. Both products expose the `Qonversion` module. Select one core product per app.
 
-### The identifier is no longer a user property
-
-**Action required if you read the IDFA back out of Qonversion, or feed user
-properties into another system.**
-
-`collectAdvertisingId()` used to do two things: attach the identifier to the
-device record *and* set it as the `_q_advertising_id` user property. It now
-attaches it to the device record only, under the wire key `advertisingId`. The
-signature and the meaning of the call are unchanged — this is about where the
-value lands.
-
-The identifier is device data, and it was being stored twice, in two places
-with two lifetimes, from one call. The device record is the one that belongs to
-it.
-
-What you feel:
-
-- `userProperties()` no longer returns `_q_advertising_id`.
-- Integrations fed from user properties no longer receive the identifier
-  through Qonversion. If one of yours relies on it, send it from your app.
-
-`Qonversion.UserPropertyKey.advertisingId` still exists, so an app that wants
-the old behavior can set the property itself with
-`setUserProperty(key: .advertisingId, value:)` — the SDK just no longer does it
-for you.
-
-### One knock-on effect: the Facebook anonymous id
+### Facebook anonymous ID
 
 When collecting Facebook integration data, the SDK reads the Facebook anonymous ID if the advertising identifier is unavailable. This includes apps using the `QonversionNoIdfa` product and devices where tracking permission was denied.
 
@@ -396,15 +448,15 @@ outstanding reports with your server. Apple recommends server-side tracking
 of consumable deliveries before enabling
 [`SKIncludeConsumableInAppPurchaseHistory`](https://developer.apple.com/documentation/bundleresources/information-property-list/skincludeconsumableinapppurchasehistory).
 
-## Maintainer workflow for a 7.x alpha
+## Preparing a stable 7.x release
 
-Preview the SDK version from the package root:
+Preview the version change from the package root.
 
 ```sh
-ruby fastlane/prepare_alpha.rb 7.0.0-alpha.1
+ruby fastlane/prepare_release.rb 7.0.0
 ```
 
-On the release branch based on `major/base`, apply the same change with
-`fastlane bump version:7.0.0-alpha.1` and review the change to
-`Sources/SDKVersion.swift`. The lane updates the local version. Publishing
-an SPM version is a separate release decision after the alpha acceptance checks.
+Run `fastlane bump version:7.0.0` to update `Sources/SDKVersion.swift` locally.
+The command accepts stable 7.x versions only. Check the diff and run
+`ruby .github/scripts/test_prepare_release.rb`. The lane does not create a tag or
+publish a release. The Swift package tag and the SDK version must match.

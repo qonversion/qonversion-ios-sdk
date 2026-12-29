@@ -41,6 +41,7 @@ final class DeviceInfoCollector: DeviceInfoCollectorInterface {
 
     private let advertisingIdReader: AdvertisingIdReader
     private let installDateProvider: InstallDateProvider
+    private let userDefaults: UserDefaults
     private let vendorIdResolver: VendorIdResolver
 
     init(
@@ -50,6 +51,7 @@ final class DeviceInfoCollector: DeviceInfoCollectorInterface {
         let advertisingIdReader = AdvertisingIdReader()
         self.advertisingIdReader = advertisingIdReader
         self.installDateProvider = installDateProvider
+        self.userDefaults = userDefaults
         self.vendorIdResolver = VendorIdResolver(userDefaults: userDefaults)
     }
 
@@ -66,7 +68,7 @@ final class DeviceInfoCollector: DeviceInfoCollectorInterface {
         let advertisingId: String? = advertisingId()
         let vendorId: String? = await vendorId()
 
-        let deviceInfo = Device(
+        var deviceInfo = Device(
             osName: OsName,
             osVersion: osVersion,
             model: model,
@@ -78,6 +80,8 @@ final class DeviceInfoCollector: DeviceInfoCollectorInterface {
             installDate: installDate
         )
 
+        let source = HeadersBuilder.resolvedSource(sdkVersion: SDKVersion.current, userDefaults: userDefaults)
+        deviceInfo.versions = Device.Versions(sdk: SDKVersion.current, source: source.sourceVersion)
         return deviceInfo
     }
     

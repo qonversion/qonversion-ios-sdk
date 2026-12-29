@@ -54,6 +54,10 @@ struct EntitlementsView: View {
                 Task { await appState.restore() }
             }
 
+            ActionButton(title: "Restore with Details", color: .blue) {
+                Task { await appState.restoreWithResult() }
+            }
+
             ActionButton(title: "Sync Historical Data", color: .orange) {
                 appState.syncHistoricalData()
             }

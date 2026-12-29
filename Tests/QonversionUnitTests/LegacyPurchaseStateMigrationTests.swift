@@ -626,7 +626,8 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
         store.historicalDataResult = [.init(id: "1", originalId: "1", productId: "coins", jws: "proof")]
         let production = await stage()
         XCTAssertTrue(production.fetchRequests().isEmpty)
-        let debug = await stage(apiKey: "test_project")
+        let sandbox = Qonversion.Configuration(projectKey: "project", launchMode: .analytics, environment: .sandbox)
+        let debug = await stage(apiKey: sandbox.apiKey)
         XCTAssertEqual(debug.fetchRequests().compactMap(\.transactionId), ["1"])
     }
 }

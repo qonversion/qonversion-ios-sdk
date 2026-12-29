@@ -72,6 +72,8 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
     /// Bumped on every user switch: a load started for the previous user must
     /// not cache or persist its catalog for the new one.
     private var cacheGeneration = 0
+    // A user switch invalidates cache writes but leaves StoreKit prices valid.
+    private var storefrontGeneration = 0
 
     var loadedProducts: [Qonversion.Product] {
         get {
@@ -230,7 +232,13 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
         defer { clearProductsTask(task) }
 
         do {
-            return try await task.value
+            let products = try await task.value
+            // A storefront update can arrive after enrichment and before the
+            // caller resumes. Preserve only the catalog, as on a store outage.
+            guard lock.withLock({ lookup.storefront == storefrontGeneration }) else {
+                return products.map { Qonversion.Product(qonversionId: $0.qonversionId, storeId: $0.storeId) }
+            }
+            return products
         } catch {
             // An expired catalog can keep a paywall alive only for the same
             // user and storefront that supplied it.
@@ -243,18 +251,19 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
 
     /// Bind the task to its generation here, before the task can be scheduled
     /// on the far side of a user or storefront change.
-    private func productsLookup() -> (cached: [Qonversion.Product], generation: Int, task: Task<[Qonversion.Product], Error>?) {
+    private func productsLookup() -> (cached: [Qonversion.Product], generation: Int, storefront: Int, task: Task<[Qonversion.Product], Error>?) {
         lock.lock()
         let cached = _loadedProducts
         let generation = cacheGeneration
+        let storefront = storefrontGeneration
         if !cached.isEmpty, let lastProductsLoadedAt, now() - lastProductsLoadedAt < catalogCacheLifetime {
             lock.unlock()
-            return (cached, generation, nil)
+            return (cached, generation, storefront, nil)
         }
         if let inFlight = _productsTask {
             lock.unlock()
             onLoadJoined?()
-            return (cached, generation, inFlight)
+            return (cached, generation, storefront, inFlight)
         }
         defer { lock.unlock() }
 
@@ -263,7 +272,7 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
             return try await self.loadProducts(generation: generation)
         }
         _productsTask = task
-        return (cached, generation, task)
+        return (cached, generation, storefront, task)
     }
 
     private func clearProductsTask(_ task: Task<[Qonversion.Product], Error>) {
@@ -311,6 +320,10 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
             store(resultProducts, ifGenerationIs: generation)
 
             return resultProducts
+        } catch is StoreKitFacade.StorefrontChanged {
+            // The facade may observe the switch before this manager. Never
+            // reuse the old storefront's cached prices in that window.
+            return products
         } catch {
             // Answered but deliberately NOT cached: caching the unenriched
             // catalog would make a transient store outage last the session.
@@ -471,6 +484,7 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
         // stop a load started before the change from writing the old
         // storefront's prices straight back, or being joined after it.
         cacheGeneration += 1
+        storefrontGeneration += 1
         _loadedProducts = []
         _productsTask = nil
         // An emptied catalog must not read as freshly loaded.
@@ -481,6 +495,8 @@ final class ProductsManager: ProductsManagerInterface, ProductsDataSource, @unch
     private func enriched(_ products: [Qonversion.Product], generation: Int) async -> [Qonversion.Product] {
         do {
             return try await storeEnriched(products)
+        } catch is StoreKitFacade.StorefrontChanged {
+            return products
         } catch {
             logger.error(error.localizedDescription)
             return matchingEnrichment(for: products, generation: generation)

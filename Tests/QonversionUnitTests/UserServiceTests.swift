@@ -456,6 +456,21 @@ final class UserServiceTests: XCTestCase {
         XCTAssertEqual(resultUid, "QON_a")
     }
 
+    func testSeparateIdentityOmitsUidAndRequiresServerUid() async throws {
+        let processor = MockRequestProcessor()
+        let service = UserService(requestProcessor: processor, localStorage: makeStorage(), internalConfig: InternalConfig(userId: "QON_a"))
+        processor.results = [try decodeIdentityStub(id: "Y", userId: "QON_b"), try decodeIdentityStub(id: "Y", userId: nil)]
+        let result = try await service.createIdentity(externalId: "Y", userId: nil)
+        XCTAssertEqual(result, "QON_b")
+        XCTAssertEqual(processor.processedRequests, [Request.createIdentity(body: ["identity_id": "Y"])])
+        do {
+            _ = try await service.createIdentity(externalId: "Y", userId: nil)
+            XCTFail("Expected missing user_id to fail")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .identityCreationFailed)
+        }
+    }
+
     func testCreateIdentityWrapsErrorsIntoIdentityCreationFailed() async {
         let processor = MockRequestProcessor()
         let service = UserService(requestProcessor: processor, localStorage: makeStorage(), internalConfig: InternalConfig(userId: "QON_a"))

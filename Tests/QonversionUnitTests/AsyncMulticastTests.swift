@@ -210,7 +210,7 @@ final class AsyncMulticastTests: XCTestCase {
 
         await doomed.stop()
         // The unregistration happens on the stream's termination callback,
-        // i.e. after the cancelled iteration unwinds.
+        // i.e. after the canceled iteration unwinds.
         await waitUntil { multicast.subscriberCount == 1 }
         multicast.yield(8)
 
@@ -250,6 +250,81 @@ final class AsyncMulticastTests: XCTestCase {
     }
 
     // MARK: - .deliveredOnce
+
+    func testPartiallyReadBacklogReturnsOnlyUnreadEvents() async {
+        let events = AsyncMulticast<Int>(backlog: .deliveredOnce, backlogLifetime: .infinity, backlogLimit: nil)
+        for i in 1...3 { events.yield(i) }
+        do {
+            var stream = events.stream(bufferingPolicy: .unbounded).makeAsyncIterator()
+            let first = await stream.next()
+            XCTAssertEqual(first, 1)
+        }
+        let next = collect(events.stream(bufferingPolicy: .unbounded))
+        events.yield(4)
+        await waitUntil { await next.received.contains(4) }
+        let actual = await next.received
+        XCTAssertEqual(actual, [2, 3, 4])
+    }
+
+    func testOverlappingSubscriptionReceivesUnreadEventsWhenOriginalReaderLeaves() async {
+        let events = AsyncMulticast<Int>(backlog: .deliveredOnce, backlogLifetime: .infinity, backlogLimit: nil)
+        let deliveries = MulticastDeliveryCounter()
+        let replacement: AsyncStream<Int>
+        do {
+            var original = events.stream(bufferingPolicy: .unbounded).makeAsyncIterator()
+            for value in 1...3 { events.yield(value) { deliveries.record() } }
+            let first = await original.next()
+            XCTAssertEqual(first, 1)
+            replacement = events.stream(bufferingPolicy: .unbounded)
+            withExtendedLifetime(original) { XCTAssertEqual(events.subscriberCount, 2) }
+        }
+        XCTAssertEqual(deliveries.count, 1)
+        XCTAssertEqual(events.backlogCount, 0)
+        let reader = collect(replacement)
+        events.yield(4)
+        await waitUntil { await reader.received.contains(4) }
+        let received = await reader.received
+        XCTAssertEqual(received, [2, 3, 4])
+        XCTAssertEqual(deliveries.count, 3)
+        await reader.stop()
+    }
+
+    func testOnlyUnreadLiveValuesWaitAgainAfterAllRecipientsLeave() async {
+        let events = AsyncMulticast<Int>(backlog: .deliveredOnce)
+        let deliveries = MulticastDeliveryCounter()
+        do {
+            let parked = events.stream()
+            var reader = events.stream().makeAsyncIterator()
+            events.yield(1) { deliveries.record() }
+            events.yield(2) { deliveries.record() }
+            let value = await reader.next()
+            XCTAssertEqual(value, 1)
+            withExtendedLifetime(parked) { XCTAssertEqual(events.subscriberCount, 2) }
+        }
+        XCTAssertEqual(deliveries.count, 1)
+        XCTAssertEqual(events.backlogCount, 1)
+        var next = events.stream().makeAsyncIterator()
+        events.yield(3)
+        let unread = await next.next()
+        let live = await next.next()
+        XCTAssertEqual([unread, live], [2, 3])
+        XCTAssertEqual(deliveries.count, 2)
+    }
+
+    func testFailedProjectionReturnsItsReservationWithoutAcknowledging() async {
+        let events = AsyncMulticast<Int>(backlog: .deliveredOnce)
+        let deliveries = MulticastDeliveryCounter()
+        events.yield(1) { deliveries.record() }
+        var reader = events.stream(bufferingPolicy: .unbounded) { _ -> Int? in nil }.makeAsyncIterator()
+        let rejected = await reader.next()
+        XCTAssertNil(rejected)
+        XCTAssertEqual(deliveries.count, 0)
+        var next = events.stream().makeAsyncIterator()
+        events.yield(2)
+        let value = await next.next()
+        XCTAssertEqual(value, 1)
+        XCTAssertEqual(deliveries.count, 1)
+    }
 
     func testAWaitingValueIsHandedToTheFirstSubscriberAndToNobodyElse() async {
         let multicast = AsyncMulticast<Int>(backlog: .deliveredOnce)

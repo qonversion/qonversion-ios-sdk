@@ -52,7 +52,7 @@ struct MessageAlerts: ViewModifier {
             } message: {
                 Text(appState.errorMessage ?? "")
             }
-            .alert("Success", isPresented: .constant(appState.successMessage != nil)) {
+            .alert("SDK status", isPresented: .constant(appState.successMessage != nil)) {
                 Button("OK") { appState.clearMessages() }
             } message: {
                 Text(appState.successMessage ?? "")

@@ -13,6 +13,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+      - name: Verify the SDK version and release script
+        run: ruby .github/scripts/test_prepare_release.rb
       - name: SPM validation
         run: |
           swift build

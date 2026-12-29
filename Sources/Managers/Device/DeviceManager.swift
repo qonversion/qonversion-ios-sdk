@@ -39,13 +39,16 @@ final class DeviceManager: DeviceManagerInterface, @unchecked Sendable {
         await enqueueCollect().value
     }
 
-    func collectAdvertisingId() {
+    func collectAdvertisingId(userPropertiesManager: UserPropertiesManagerInterface) {
         let currentDevice: Device? = storedDevice(from: Result { try deviceService.currentDevice() })
         let advertisingId: String? = deviceInfoCollector.advertisingId()
 
         guard let advertisingId else {
             return logger.warning(LoggerInfoMessages.advertisingIdUnavailable.rawValue)
         }
+
+        // The device may already have the IDFA from startup, before this explicit call.
+        userPropertiesManager.setUserProperty(key: .advertisingId, value: advertisingId)
 
         guard currentDevice?.advertisingId != advertisingId else {
             return logger.info(LoggerInfoMessages.advertisingIdAlreadyCollected.rawValue)

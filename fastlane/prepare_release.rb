@@ -1,13 +1,13 @@
 # frozen_string_literal: true
 
-module SDKAlpha
+module SDKRelease
   VERSION_FILE = 'Sources/SDKVersion.swift'
-  VERSION_LINE = /^(\s*static let current: String = )"([^"\n]+)"$/
-  ALPHA_VERSION = /\A7\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-alpha\.(?:0|[1-9]\d*)\z/
+  VERSION_LINE = /^([ \t]*static let current: String = )"([^"\n]+)"$/
+  STABLE_VERSION = /\A7\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\z/
   ROOT = File.expand_path('..', __dir__)
 
   def self.prepare(version, write: false)
-    raise ArgumentError, 'Expected a version such as 7.0.0-alpha.1' unless ALPHA_VERSION.match?(version.to_s)
+    raise ArgumentError, 'Expected a version such as 7.0.0' unless STABLE_VERSION.match?(version.to_s)
 
     path = File.join(ROOT, VERSION_FILE)
     source = File.read(path)
@@ -24,6 +24,6 @@ end
 
 if $PROGRAM_NAME == __FILE__
   version, option = ARGV
-  abort 'Usage: ruby fastlane/prepare_alpha.rb 7.x.y-alpha.N [--write]' unless (1..2).cover?(ARGV.length) && [nil, '--write'].include?(option)
-  SDKAlpha.prepare(version, write: option == '--write')
+  abort 'Usage: ruby fastlane/prepare_release.rb 7.x.y [--write]' unless (1..2).cover?(ARGV.length) && [nil, '--write'].include?(option)
+  SDKRelease.prepare(version, write: option == '--write')
 end

@@ -8,8 +8,8 @@ import Foundation
 /// Wire shape of the created purchase; only the fields the SDK consumes.
 struct PurchaseReportResponse: Decodable {
 
-    /// The resolved owner of the transaction — may differ from the reporting
-    /// user when the store account belongs to another Qonversion user.
+    /// RequestProcessor checks this against the endpoint UID before
+    /// acknowledging a live or replayed purchase.
     let userId: String?
 
     private enum CodingKeys: String, CodingKey {
@@ -92,6 +92,10 @@ final class PurchasesService: PurchasesServiceInterface {
     func enqueueForUserCreation(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger) {
         let request = purchaseRequest(transaction, userId: userId, options: options)
         requestProcessor.enqueueForUserCreation(request, trigger: trigger)
+    }
+
+    func enqueueRestore(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?) -> Bool {
+        requestProcessor.enqueueRestore(purchaseRequest(transaction, userId: userId, options: options))
     }
 
     private func purchaseRequest(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?) -> Request {

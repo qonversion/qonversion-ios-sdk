@@ -38,6 +38,7 @@ final class TransactionReportsGate: @unchecked Sendable {
     enum ReplayResult {
         case accepted(ownerId: String?)
         case rejected
+        case blocked(since: Int)
     }
 
     typealias ReplayObserver = @Sendable (String, String, ReplayResult, Int) -> Void

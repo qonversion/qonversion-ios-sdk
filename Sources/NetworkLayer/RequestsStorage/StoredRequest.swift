@@ -24,6 +24,12 @@ struct StoredRequest: Codable, Equatable {
     /// How many times the request has been sent so far.
     let attempt: Int
 
+    struct Retry: Codable, Equatable {
+        let after: Date
+        let status: Int
+    }
+    var retry: Retry?
+
     /// The store transaction this request reports, when it reports one. A
     /// delivered report evicts its queued copy by this value: substring
     /// matching on the dedup key could evict an unrelated purchase whose uid
@@ -41,6 +47,29 @@ struct StoredRequest: Codable, Equatable {
         return String(components[components.count - 2]).removingPercentEncoding
     }
 
+    // Launch sweeps and the listener can deliver the same payment. A history
+    // sync or an explicit restore has a different contract even for the same JWS.
+    enum Operation {
+        case payment, history, restore
+
+        init(trigger: String?) {
+            switch trigger {
+            case RequestTrigger.syncHistoricalData.rawValue: self = .history
+            case RequestTrigger.restore.rawValue: self = .restore
+            default: self = .payment
+            }
+        }
+    }
+
+    var operation: Operation { Operation(trigger: trigger) }
+
+    func matchesPayment(uid: String, id: String, key: String?, trigger: RequestTrigger?) -> Bool {
+        guard purchaseUserId == uid, operation == Operation(trigger: trigger?.rawValue) else { return false }
+        if let transactionId { return transactionId == id }
+        // Older SDKs only stored the dedup key. Never match a suffix of it.
+        return key != nil && dedupKey == key
+    }
+
     var isPurchaseReport: Bool {
         transactionId != nil || dedupKey?.hasPrefix("createPurchase-") == true
     }
@@ -49,7 +78,7 @@ struct StoredRequest: Codable, Equatable {
     /// This prerequisite must survive eviction of a separate createUser retry.
     let requiresUserCreation: Bool
 
-    init(url: String, method: String, body: Data?, dedupKey: String?, trigger: String? = nil, attempt: Int = 1, transactionId: String? = nil, requiresUserCreation: Bool = false) {
+    init(url: String, method: String, body: Data?, dedupKey: String?, trigger: String? = nil, attempt: Int = 1, transactionId: String? = nil, requiresUserCreation: Bool = false, retry: Retry? = nil) {
         self.url = url
         self.method = method
         self.body = body
@@ -58,6 +87,7 @@ struct StoredRequest: Codable, Equatable {
         self.attempt = attempt
         self.transactionId = transactionId
         self.requiresUserCreation = requiresUserCreation
+        self.retry = retry
     }
 
     init(from decoder: Decoder) throws {
@@ -70,6 +100,7 @@ struct StoredRequest: Codable, Equatable {
         trigger = try container.decodeIfPresent(String.self, forKey: .trigger)
         attempt = try container.decodeIfPresent(Int.self, forKey: .attempt) ?? 1
         transactionId = try container.decodeIfPresent(String.self, forKey: .transactionId)
+        retry = try container.decodeIfPresent(Retry.self, forKey: .retry)
         requiresUserCreation = try container.decodeIfPresent(Bool.self, forKey: .requiresUserCreation) ?? false
     }
 
@@ -81,6 +112,7 @@ struct StoredRequest: Codable, Equatable {
         case trigger
         case attempt
         case transactionId
+        case retry
         case requiresUserCreation
     }
 }

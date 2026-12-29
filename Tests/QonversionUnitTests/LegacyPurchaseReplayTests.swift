@@ -51,7 +51,7 @@ final class LegacyPurchaseReplayTests: XCTestCase {
                                    dedupKey: "createPurchase-previous-retry", transactionId: "retry"))
 
         let network = StubNetworkProvider()
-        network.stub("POST", path)
+        network.stub("POST", path, body: #"{"user_id":"buyer"}"#)
         network.stub("POST", previous, status: 503)
         network.stub("POST", "/v4/users", body: #"{"id":"buyer","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
         let store = ParkedHistory()
@@ -73,7 +73,7 @@ final class LegacyPurchaseReplayTests: XCTestCase {
         // A fresh gate cannot hide a missed transfer marker.
         let next = MockStoreKit2Wrapper()
         next.fetchAllResult = ["shared", "new", "pending"].map(verifiedPurchase)
-        network.stub("POST", previous)
+        network.stub("POST", previous, body: #"{"user_id":"previous"}"#)
         await launch(store: next, network: network).replayStoredRequests()?.value
         XCTAssertEqual(try receipts(network), ["current", "verified-new", "verified-pending"])
         XCTAssertEqual(network.recordedRequests("POST", previous).count, 2)
@@ -87,7 +87,7 @@ final class LegacyPurchaseReplayTests: XCTestCase {
         defaults.set(try archive(["shared", "new"]), forKey: archiveKey)
         let store = ParkedHistory()
         let network = StubNetworkProvider()
-        network.stub("POST", path)
+        network.stub("POST", path, body: #"{"user_id":"buyer"}"#)
         network.stub("POST", "/v4/users", body: #"{"id":"buyer","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
         let assembly = launch(store: store, network: network)
         assembly.servicesAssembly.purchasesService().enqueueForUserCreation(
@@ -111,7 +111,7 @@ final class LegacyPurchaseReplayTests: XCTestCase {
         defaults.set("buyer", forKey: LegacyDefaults.userIdKey)
         defaults.set(try archive(["shared"]), forKey: archiveKey)
         let network = StubNetworkProvider()
-        network.stub("POST", path)
+        network.stub("POST", path, body: #"{"user_id":"buyer"}"#)
         network.stub("POST", "/v4/users", body: #"{"id":"buyer","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
         network.stub("GET", "/v4/users/buyer/entitlements", body: #"{"object":"list","data":[]}"#)
         let store = ParkedHistory()

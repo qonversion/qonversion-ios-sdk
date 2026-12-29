@@ -77,7 +77,11 @@ final class StoreKitWrapper: StoreKitWrapperInterface, @unchecked Sendable {
     }
 
     /// Extracted so the mapping stays testable without a real StoreKit product.
-    static func storeOptions(for options: Qonversion.PurchaseOptions) -> Set<Product.PurchaseOption> {
+    static func storeOptions(
+        for options: Qonversion.PurchaseOptions,
+        makePromo: (String, String, UUID, Data, Int) -> Product.PurchaseOption =
+            Product.PurchaseOption.promotionalOffer(offerID:keyID:nonce:signature:timestamp:)
+    ) -> Set<Product.PurchaseOption> {
         var purchaseOptions: Set<Product.PurchaseOption> = []
         if options.quantity > 1 {
             purchaseOptions.insert(.quantity(options.quantity))
@@ -86,12 +90,8 @@ final class StoreKitWrapper: StoreKitWrapperInterface, @unchecked Sendable {
             purchaseOptions.insert(.appAccountToken(appAccountToken))
         }
         if let promoOffer = options.promoOffer {
-            purchaseOptions.insert(.promotionalOffer(
-                offerID: promoOffer.offerId,
-                keyID: promoOffer.keyId,
-                nonce: promoOffer.nonce,
-                signature: promoOffer.signature,
-                timestamp: promoOffer.timestamp
+            purchaseOptions.insert(makePromo(
+                promoOffer.offerId, promoOffer.keyId, promoOffer.nonce, promoOffer.signature, promoOffer.timestamp
             ))
         }
         if #available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *) {
@@ -143,7 +143,7 @@ final class StoreKitWrapper: StoreKitWrapperInterface, @unchecked Sendable {
                 outcome = .unverified(verificationError)
             }
         case .userCancelled:
-            outcome = .userCancelled
+            outcome = .userCanceled
         case .pending:
             outcome = .pending
         @unknown default:
@@ -228,7 +228,7 @@ final class StoreKitWrapper: StoreKitWrapperInterface, @unchecked Sendable {
         promoIntentsTask = Task { [weak self] in
             for await purchaseIntent in PurchaseIntent.intents {
                 guard let self, !Task.isCancelled else { return }
-                self.delegate?.promoPurchaseIntent(product: purchaseIntent.product)
+                self.delegate?.promoPurchaseIntent(purchaseIntent)
             }
         }
     }

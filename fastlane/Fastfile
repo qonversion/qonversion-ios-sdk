@@ -1,6 +1,6 @@
-require_relative 'prepare_alpha'
+require_relative 'prepare_release'
 
-desc 'Prepare the Swift SDK version for the explicit 7.x alpha'
+desc 'Set the local Swift SDK version for a stable 7.x release'
 lane :bump do |options|
-  SDKAlpha.prepare(options[:version], write: true)
+  SDKRelease.prepare(options[:version], write: true)
 end

@@ -16,8 +16,8 @@ enum MulticastBacklog: Sendable, Equatable {
     /// state again costs the host nothing.
     case replayed
 
-    /// The value waits and is handed to the FIRST subscriber that arrives,
-    /// which consumes it: nobody after that receives it. For events the host
+    /// The first subscriber reserves the value until it reads it. If that
+    /// subscriber leaves first, the unread value waits again. For events the host
     /// acts on, where a second delivery would repeat the action.
     case deliveredOnce
 }
@@ -70,6 +70,7 @@ final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
     }
 
     private struct Entry: Sendable {
+        let sequence: UInt64
         let element: Element
         let addedAt: Date
         let delivery: Delivery?
@@ -82,6 +83,15 @@ final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuations: [UUID: AsyncStream<Entry>.Continuation] = [:]
     private var backlogEntries: [Entry] = []
+    private var sequence: UInt64 = 0
+
+    // A buffered event is not a delivery. Keep one reservation per event
+    // until any live recipient reads it or the last recipient disconnects.
+    private struct Reservation {
+        let entry: Entry
+        var recipients: Set<UUID>
+    }
+    private var unread: [UInt64: Reservation] = [:]
 
     init(
         backlog: MulticastBacklog = .dropped,
@@ -129,10 +139,14 @@ final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
         continuation.onTermination = { [weak self] _ in self?.unregister(id: id) }
         register(id: id, continuation: continuation)
 
-        return AsyncStream(unfolding: {
+        return AsyncStream(unfolding: { [weak self] in
             var iterator = source.makeAsyncIterator()
             guard let entry = await iterator.next(), !Task.isCancelled,
-                  let output = await transform(entry.element), !Task.isCancelled else { return nil }
+                  let output = await transform(entry.element), !Task.isCancelled else {
+                continuation.finish()
+                return nil
+            }
+            guard self?.didRead(entry, by: id) != false else { return nil }
             entry.delivery?.acknowledge()
             return output
         }, onCancel: { continuation.finish() })
@@ -144,15 +158,23 @@ final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         pruneBacklogLocked()
-        let entry = Entry(element: element, addedAt: now(), delivery: onDelivery.map(Delivery.init))
+        sequence += 1
+        let entry = Entry(sequence: sequence, element: element, addedAt: now(), delivery: onDelivery.map(Delivery.init))
         if backlog == .replayed || (backlog == .deliveredOnce && continuations.isEmpty) {
             appendBacklogLocked(entry)
+        }
+        if !continuations.isEmpty { broadcastLocked(entry) }
+    }
+
+    private func broadcastLocked(_ entry: Entry) {
+        if backlog == .deliveredOnce {
+            unread[entry.sequence] = Reservation(entry: entry, recipients: Set(continuations.keys))
         }
 
         // Serialize the nonblocking enqueues so concurrent producers agree on
         // the order across subscribers. No delivery hook runs on this path.
-        for continuation in continuations.values {
-            continuation.yield(entry)
+        for (id, continuation) in continuations {
+            enqueueLocked(entry, to: id, using: continuation)
         }
     }
 
@@ -185,21 +207,71 @@ final class AsyncMulticast<Element: Sendable>: @unchecked Sendable {
         pruneBacklogLocked()
 
         for entry in backlogEntries {
-            continuation.yield(entry)
+            if backlog == .deliveredOnce {
+                unread[entry.sequence] = Reservation(entry: entry, recipients: [id])
+            }
+            enqueueLocked(entry, to: id, using: continuation)
         }
         if backlog == .deliveredOnce {
             backlogEntries.removeAll()
         }
     }
 
+    private func enqueueLocked(_ entry: Entry, to id: UUID, using continuation: AsyncStream<Entry>.Continuation) {
+        // Respect explicitly bounded buffers without retaining evicted entries.
+        if case .dropped(let dropped) = continuation.yield(entry), backlog == .deliveredOnce {
+            unread[dropped.sequence]?.recipients.remove(id)
+            if unread[dropped.sequence]?.recipients.isEmpty == true {
+                unread.removeValue(forKey: dropped.sequence)
+            }
+        }
+    }
+
+    private func didRead(_ entry: Entry, by id: UUID) -> Bool {
+        guard backlog == .deliveredOnce else { return true }
+        return lock.withLock {
+            // Cancellation may have returned this reservation while the
+            // projection was suspended. Never take it from its new recipient.
+            guard continuations[id] != nil else { return false }
+            unread.removeValue(forKey: entry.sequence)
+            return true
+        }
+    }
+
     private func unregister(id: UUID) {
         lock.lock()
+        defer { lock.unlock() }
         continuations.removeValue(forKey: id)
-        lock.unlock()
+        guard backlog == .deliveredOnce else { return }
+
+        var returned: [Entry] = []
+        for key in Array(unread.keys) {
+            guard unread[key]?.recipients.remove(id) != nil,
+                  unread[key]?.recipients.isEmpty == true,
+                  let reservation = unread.removeValue(forKey: key) else { continue }
+            returned.append(reservation.entry)
+        }
+        guard !returned.isEmpty else { return }
+        // A replacement may have subscribed while the departing reader
+        // still owned these entries. It must not need to subscribe again.
+        if !continuations.isEmpty {
+            for entry in returned.sorted(by: { $0.sequence < $1.sequence }) {
+                broadcastLocked(entry)
+            }
+            return
+        }
+        backlogEntries.append(contentsOf: returned)
+        backlogEntries.sort { $0.sequence < $1.sequence }
+        pruneBacklogLocked()
+        trimBacklogLocked()
     }
 
     private func appendBacklogLocked(_ entry: Entry) {
         backlogEntries.append(entry)
+        trimBacklogLocked()
+    }
+
+    private func trimBacklogLocked() {
         if let backlogLimit, backlogEntries.count > backlogLimit {
             backlogEntries.removeFirst(backlogEntries.count - backlogLimit)
         }

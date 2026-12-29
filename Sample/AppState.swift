@@ -5,6 +5,8 @@
 //  Copyright © 2026 Qonversion Inc. All rights reserved.
 //
 
+import AdSupport
+import AppTrackingTransparency
 import SwiftUI
 import Qonversion
 
@@ -21,6 +23,7 @@ final class AppState: ObservableObject {
     /// Flattened out of RemoteConfigList: the single-config call answers with
     /// one RemoteConfig and the list call with a wrapper, and the wrapper
     /// cannot be built by hand outside the SDK.
+    @Published var remoteConfigList: Qonversion.RemoteConfigList?
     @Published var remoteConfigs: [Qonversion.RemoteConfig] = []
     @Published var userInfo: Qonversion.User?
     private var identityGeneration = 0
@@ -70,6 +73,10 @@ final class AppState: ObservableObject {
     private func observePromoPurchaseIntents() async {
         for await intent in Qonversion.shared.promoPurchaseIntents {
             addSDKEvent("Promo purchase intent: \(intent.productId)")
+            guard !ConfigurationManager.isAnalytics else {
+                addSDKEvent("Analytics: open this product to purchase through StoreKit")
+                continue
+            }
             do {
                 let generation = identityGeneration
                 let result: Qonversion.PurchaseResult = try await intent.purchase()
@@ -77,7 +84,7 @@ final class AppState: ObservableObject {
                 entitlements = result.entitlements
                 successMessage = "Promo purchase completed"
             } catch {
-                report(error, whenCancelled: "Promo purchase cancelled")
+                report(error, whenCanceled: "Promo purchase canceled")
             }
         }
     }
@@ -138,6 +145,24 @@ final class AppState: ObservableObject {
         }
     }
 
+    func restoreWithResult() async {
+        await run {
+            let generation = self.identityGeneration
+            let result = try await Qonversion.shared.restoreWithResult()
+            guard generation == self.identityGeneration else { return }
+            self.entitlements = result.entitlements
+            if result.failures.isEmpty {
+                self.successMessage = "Entitlements: \(result.entitlements.count). No failed transaction reports."
+            } else {
+                let failures = result.failures.map { failure in
+                    "\(failure.productId): \(failure.error.apiCode ?? failure.error.message)"
+                }
+                self.errorMessage = "Failed reports: \(failures.count). Entitlements: \(result.entitlements.count).\n"
+                    + failures.joined(separator: "\n")
+            }
+        }
+    }
+
     func syncHistoricalData() {
         Qonversion.shared.syncHistoricalData()
         successMessage = "Historical data sync started"
@@ -145,14 +170,14 @@ final class AppState: ObservableObject {
 
     // MARK: - Purchase
 
-    func purchase(_ product: Qonversion.Product) async {
+    func purchase(_ product: Qonversion.Product, options: Qonversion.PurchaseOptions? = nil) async {
         isLoading = true
         errorMessage = nil
         defer { isLoading = false }
 
         do {
             let generation = identityGeneration
-            let result: Qonversion.PurchaseResult = try await Qonversion.shared.purchase(product)
+            let result: Qonversion.PurchaseResult = try await Qonversion.shared.purchase(product, options: options)
             guard generation == identityGeneration else { return }
             entitlements = result.entitlements
             successMessage = "Purchase successful!"
@@ -160,7 +185,7 @@ final class AppState: ObservableObject {
             // A cancellation is a normal outcome of a purchase, not a failure
             // to report — the old sample checked result.isCanceledByUser for
             // the same reason.
-            report(error, whenCancelled: nil, whenPending: "Purchase is pending…")
+            report(error, whenCanceled: nil, whenPending: "Purchase is pending…")
         }
     }
 
@@ -171,22 +196,37 @@ final class AppState: ObservableObject {
             let generation = self.identityGeneration
             let config: Qonversion.RemoteConfig = try await Qonversion.shared.remoteConfig(contextKey: contextKey)
             guard generation == self.identityGeneration else { return }
+            self.remoteConfigList = nil
             self.remoteConfigs = [config]
         }
     }
 
-    func loadRemoteConfigList(contextKeys: [String]?) async {
+    func loadRemoteConfigList(contextKeys: [String]?, includeEmptyContextKey: Bool = true) async {
         await run {
             let generation = self.identityGeneration
             let list: Qonversion.RemoteConfigList
             if let keys: [String] = contextKeys, !keys.isEmpty {
-                list = try await Qonversion.shared.remoteConfigList(contextKeys: keys, includeEmptyContextKey: true)
+                list = try await Qonversion.shared.remoteConfigList(
+                    contextKeys: keys,
+                    includeEmptyContextKey: includeEmptyContextKey
+                )
             } else {
                 list = try await Qonversion.shared.remoteConfigList()
             }
             guard generation == self.identityGeneration else { return }
+            self.remoteConfigList = list
             self.remoteConfigs = list.remoteConfigs
+            if list.remoteConfigs.isEmpty {
+                self.successMessage = "No remote configs matched this request."
+            }
         }
+    }
+
+    func invalidateRemoteConfigsCache() {
+        Qonversion.shared.invalidateRemoteConfigsCache()
+        remoteConfigList = nil
+        remoteConfigs = []
+        successMessage = "Remote config cache cleared. Request a config or list to refresh the results."
     }
 
     func attachToExperiment(experimentId: String, groupId: String) async {
@@ -231,7 +271,13 @@ final class AppState: ObservableObject {
         await Qonversion.shared.logout()
         resetUserData(to: nil)
         await loadUserInfo()
-        successMessage = "Logged out successfully!"
+        if let userInfo {
+            successMessage = userInfo.identityId == nil
+                ? "Logged out. User info shows an anonymous user."
+                : "Logout returned, but user info still contains an identity."
+        } else {
+            successMessage = "Logout returned. User info could not be refreshed."
+        }
     }
 
     private func resetUserData(to user: Qonversion.User?) {
@@ -239,6 +285,7 @@ final class AppState: ObservableObject {
         userInfo = user
         userProperties = nil
         entitlements = [:]
+        remoteConfigList = nil
         remoteConfigs = []
     }
 
@@ -266,7 +313,7 @@ final class AppState: ObservableObject {
         isLoading = true
         await Qonversion.shared.forceSendProperties()
         isLoading = false
-        successMessage = "Properties sent"
+        successMessage = "Property flush requested"
     }
 
     // MARK: - Other
@@ -278,19 +325,48 @@ final class AppState: ObservableObject {
         return accessible
     }
 
-    func collectAdvertisingId() {
-        Qonversion.shared.collectAdvertisingId()
-        successMessage = "Advertising ID collected!"
+    func collectAdvertisingId() async {
+        guard UIApplication.shared.applicationState == .active else {
+            errorMessage = "Return to the app and try again."
+            return
+        }
+        var status = ATTrackingManager.trackingAuthorizationStatus
+        if status == .notDetermined {
+            status = await ATTrackingManager.requestTrackingAuthorization()
+        }
+        switch status {
+        case .authorized:
+            guard ASIdentifierManager.shared().advertisingIdentifier.uuidString != "00000000-0000-0000-0000-000000000000" else {
+                errorMessage = "Tracking is allowed, but this device returned an empty advertising ID."
+                return
+            }
+            Qonversion.shared.collectAdvertisingId()
+            successMessage = "Advertising ID collection requested."
+        case .denied:
+            errorMessage = "Tracking is denied. Check Settings → Privacy & Security → Tracking."
+        case .restricted:
+            errorMessage = "Tracking is restricted on this device."
+        case .notDetermined:
+            errorMessage = "Tracking permission is still pending. Try again when the app is active."
+        @unknown default:
+            errorMessage = "Tracking authorization status is unavailable."
+        }
     }
 
     func collectAppleSearchAdsAttribution() {
         Qonversion.shared.collectAppleSearchAdsAttribution()
-        successMessage = "Apple Search Ads attribution collected!"
+        successMessage = "Apple Search Ads attribution requested."
     }
 
     func presentCodeRedemptionSheet() {
         Qonversion.shared.presentCodeRedemptionSheet()
-        successMessage = "Code redemption sheet presented!"
+    }
+
+    @available(iOS 16.0, *)
+    func presentOfferCodeRedeemSheet(in scene: UIWindowScene) async {
+        await run {
+            try await Qonversion.shared.presentOfferCodeRedeemSheet(in: scene)
+        }
     }
 
     // MARK: - Messages and events
@@ -322,18 +398,18 @@ private extension AppState {
         }
     }
 
-    /// Turns a thrown error into the right user-facing message. A cancelled
-    /// purchase gets no error alert; `whenCancelled` is the optional note to
+    /// Turns a thrown error into the right user-facing message. A canceled
+    /// purchase gets no error alert; `whenCanceled` is the optional note to
     /// show instead.
-    func report(_ error: Error, whenCancelled: String?, whenPending: String? = nil) {
+    func report(_ error: Error, whenCanceled: String?, whenPending: String? = nil) {
         guard let qonversionError = error as? QonversionError else {
             errorMessage = error.localizedDescription
             return
         }
 
         switch qonversionError.type {
-        case .purchaseCancelled:
-            successMessage = whenCancelled
+        case .purchaseCanceled:
+            successMessage = whenCanceled
         case .purchasePending:
             successMessage = whenPending ?? "Purchase is pending…"
         default:

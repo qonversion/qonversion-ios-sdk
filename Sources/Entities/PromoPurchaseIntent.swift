@@ -30,11 +30,16 @@ extension Qonversion {
         /// The App Store product id of the promoted product.
         public let productId: String
 
+        /// The win-back offer selected in the App Store, if any. Applied by
+        /// default unless the app explicitly supplies an offer at purchase.
+        public let winBackOffer: Qonversion.Product.SubscriptionOffer?
+
         private let flag = OneShotFlag()
         private let purchaseHandler: @Sendable (PurchaseOptions?) async throws -> PurchaseResult
 
-        init(productId: String, purchaseHandler: @escaping @Sendable (PurchaseOptions?) async throws -> PurchaseResult) {
+        init(productId: String, winBackOffer: Qonversion.Product.SubscriptionOffer? = nil, purchaseHandler: @escaping @Sendable (PurchaseOptions?) async throws -> PurchaseResult) {
             self.productId = productId
+            self.winBackOffer = winBackOffer
             self.purchaseHandler = purchaseHandler
         }
 
@@ -45,7 +50,14 @@ extension Qonversion {
                 throw QonversionError(type: .promoPurchaseIntentAlreadyHandled)
             }
 
-            return try await purchaseHandler(options)
+            guard let winBackOffer, options?.promoOffer == nil, options?.winBackOffer == nil else {
+                return try await purchaseHandler(options)
+            }
+            return try await purchaseHandler(PurchaseOptions(
+                quantity: options?.quantity ?? 1, contextKeys: options?.contextKeys,
+                screenUid: options?.screenUid, winBackOffer: winBackOffer,
+                appAccountToken: options?.appAccountToken
+            ))
         }
     }
 }

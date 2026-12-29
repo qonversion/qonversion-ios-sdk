@@ -168,7 +168,7 @@ final class IntegrationTests: XCTestCase {
     func testObservedTransactionIsReportedFinishedAndEmitted() async throws {
         let subMgmt = SdkWorld(userDefaults: TestDefaults.makeIsolated(), launchMode: .subscriptionManagement)
         subMgmt.stubHappyUser()
-        subMgmt.network.stub("POST", "/v4/users/*/purchases", body: #"{"object": "purchase"}"#)
+        subMgmt.network.stub("POST", "/v4/users/*/purchases", body: #"{"user_id":"\#(subMgmt.uid)"}"#)
         subMgmt.network.stub("GET", "/v4/users/*/entitlements", body: #"{"object": "list", "data": [{"id": "premium", "is_active": true}]}"#)
         guard let concreteManager = subMgmt.purchasesManager as? PurchasesManager else {
             return XCTFail("Unexpected manager type")
@@ -253,7 +253,7 @@ final class IntegrationTests: XCTestCase {
         queue.clean()
         let healthy = SdkWorld(userDefaults: world.userDefaults)
         healthy.network.stub("POST", "/v4/users", status: 422, body: #"{"error":{"code":"already_exists","message":"known"}}"#)
-        healthy.network.stub("POST", "/v4/users/*/purchases")
+        healthy.network.stub("POST", "/v4/users/*/purchases", body: #"{"user_id":"\#(healthy.uid)"}"#)
         try await replayPurchases(in: healthy)
         XCTAssertEqual(healthy.network.allRequests().compactMap { $0.url?.path }, ["/v4/users", "/v4/users/\(world.uid)/purchases"])
         let report = try XCTUnwrap(healthy.network.recordedRequests("POST", "/v4/users/*/purchases").first)
@@ -284,7 +284,7 @@ final class IntegrationTests: XCTestCase {
         let pending = relaunched.assembly.servicesAssembly.miscAssembly.requestsStorage().fetchRequests()
         XCTAssertEqual(pending.compactMap(\.transactionId), ["paid-consumable"])
         XCTAssertEqual(pending.compactMap(\.purchaseUserId), [original])
-        relaunched.network.stub("POST", "/v4/users/*/purchases")
+        relaunched.network.stub("POST", "/v4/users/*/purchases", body: #"{"user_id":"\#(original)"}"#)
         try await replayPurchases(in: relaunched)
         XCTAssertEqual(relaunched.network.recordedRequests("POST", "/v4/users/*/purchases").compactMap { $0.url?.path },
                        ["/v4/users/\(original)/purchases"])
@@ -313,7 +313,7 @@ final class IntegrationTests: XCTestCase {
         // "Next launch": a fresh assembly over the SAME UserDefaults with a
         // healthy network — the queued report must be delivered exactly once.
         let nextLaunch = SdkWorld(userDefaults: world.userDefaults)
-        nextLaunch.network.stub("POST", "/v4/users/*/purchases", body: #"{"object": "purchase"}"#)
+        nextLaunch.network.stub("POST", "/v4/users/*/purchases", body: #"{"user_id":"\#(nextLaunch.uid)"}"#)
         nextLaunch.assembly.replayStoredRequests()
 
         let deadline = Date().addingTimeInterval(3)
@@ -454,39 +454,40 @@ final class IntegrationTests: XCTestCase {
         XCTAssertFalse(misc.transactionReportsGate().wasReported("unconfirmed"))
         XCTAssertTrue(sdk.storeKit.finishedTransactions.isEmpty)
 
-        sdk.network.stub("POST", "/v4/users/*/purchases", body: #"{"user_id":"QON_owner"}"#)
+        sdk.network.stub("POST", "/v4/users/*/purchases", body: #"{"user_id":"\#(sdk.uid)"}"#)
         sdk.assembly.replayStoredRequests()
         for _ in 0..<200 where !queue.fetchRequests().isEmpty {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTAssertTrue(queue.fetchRequests().isEmpty)
-        XCTAssertEqual(access.owner(of: "unconfirmed"), "QON_owner")
+        XCTAssertEqual(access.owner(of: "unconfirmed"), sdk.uid)
         XCTAssertFalse(access.snapshot().queued.contains("unconfirmed"))
     }
 
-    func testRejectedReplayIsFinishedWithoutSurfacingASuccessfulDeferredPurchase() async throws {
+    func testLegacyFraudStaysQueuedUntilTheCorrectUIDIsConfirmed() async throws {
         let sdk = SdkWorld(userDefaults: TestDefaults.makeIsolated(), launchMode: .subscriptionManagement)
         sdk.stubHappyUser()
-        let storage = sdk.assembly.servicesAssembly.miscAssembly.requestsStorage()
-        storage.append(StoredRequest(
-            url: "https://api2.qonversion.io/v4/users/" + sdk.uid + "/purchases", method: "POST", body: Data(),
-            dedupKey: "createPurchase-" + sdk.uid + "-refused", transactionId: "refused"
-        ))
-        sdk.network.stub("POST", "/v4/users/*/purchases", status: 422,
-                         body: #"{"error":{"code":"purchase_fraud","type":"logical"}}"#)
-        sdk.assembly.replayStoredRequests()
-        for _ in 0..<200 where !storage.fetchRequests().isEmpty {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        XCTAssertTrue(storage.fetchRequests().isEmpty)
-
-        sdk.storeKit.fetchUnfinishedResult = [Qonversion.Transaction(id: "refused", productId: "paid", jws: "verified")]
+        let misc = sdk.assembly.servicesAssembly.miscAssembly
+        let queue = misc.requestsStorage()
+        let path = "/v4/users/*/purchases"
+        let tx = Qonversion.Transaction(id: "refused", productId: "paid", jws: "verified")
+        sdk.storeKit.fetchUnfinishedResult = [tx]
+        sdk.network.stub("POST", path, status: 422, body: #"{"error":{"code":"purchase_fraud","type":"logical","message":"pending"}}"#)
         await sdk.purchasesManager.processUnfinishedTransactions()
-
-        XCTAssertEqual(sdk.network.recordedRequests("POST", "/v4/users/*/purchases").count, 1)
-        XCTAssertEqual(sdk.storeKit.finishedTransactions.compactMap(\.id), ["refused"])
+        XCTAssertEqual(queue.fetchRequests().compactMap(\.transactionId), ["refused"])
+        let processor = sdk.assembly.servicesAssembly.requestProcessor()
+        await processor.processStoredRequests()?.value
+        XCTAssertEqual(queue.fetchRequests().first?.attempt, 2)
+        XCTAssertFalse(misc.transactionReportsGate().wasReported("refused"))
+        XCTAssertTrue(sdk.storeKit.finishedTransactions.isEmpty)
         let manager = try XCTUnwrap(sdk.purchasesManager as? PurchasesManager)
         XCTAssertTrue(manager.deferredPurchasesMulticast.clearBacklog().isEmpty)
+        sdk.network.stub("POST", path, body: #"{"user_id":"\#(sdk.uid)"}"#)
+        sdk.network.stub("GET", "/v4/users/*/entitlements", body: #"{"data":[]}"#)
+        await processor.processStoredRequests()?.value
+        await sdk.purchasesManager.processUnfinishedTransactions()
+        XCTAssertTrue(queue.fetchRequests().isEmpty)
+        XCTAssertEqual(sdk.storeKit.finishedTransactions.compactMap(\.id), ["refused"])
     }
 
     func testColdReportSkipsARejectionOrTransferDuringUserCreation() async {
@@ -541,7 +542,7 @@ final class IntegrationTests: XCTestCase {
             let manager = sdk.purchasesManager
             let outage = replayStatus == 200 ? URLError(.networkConnectionLost) : nil
             network.stub("POST", route, status: replayStatus, transportError: outage) { _ in
-                network.stub("POST", route, status: retryStatus)
+                network.stub("POST", route, status: retryStatus, body: #"{"user_id":"\#(sdk.uid)"}"#)
                 // The checkpoint records a test failure on timeout. Return
                 // the held response in either case to avoid a circular wait.
                 try? await Self.requireParkedSweep(manager)
@@ -549,7 +550,7 @@ final class IntegrationTests: XCTestCase {
 
             await sdk.assembly.servicesAssembly.requestProcessor().processStoredRequests()?.value
 
-            XCTAssertEqual(network.recordedRequests("POST", route).count, 2)
+            XCTAssertEqual(network.recordedRequests("POST", route).count, replayStatus == 503 ? 1 : 2)
             XCTAssertEqual(sdk.storeKit.finishedTransactions.compactMap(\.id), retryStatus == 200 ? ["tx-held"] : [])
             XCTAssertEqual(queue.fetchRequests().compactMap(\.transactionId), retryStatus == 200 ? [] : ["tx-held"])
         }
@@ -562,7 +563,7 @@ final class IntegrationTests: XCTestCase {
         let subMgmt = SdkWorld(userDefaults: TestDefaults.makeIsolated(), launchMode: .subscriptionManagement)
         subMgmt.stubHappyUser()
         let barrier = AsyncStream<Void>.makeStream()
-        subMgmt.network.stub("POST", "/v4/users/*/purchases", body: #"{"object": "purchase", "user_id": "QON_owner"}"#) { _ in
+        subMgmt.network.stub("POST", "/v4/users/*/purchases", body: #"{"user_id":"\#(subMgmt.uid)"}"#) { _ in
             var events = barrier.stream.makeAsyncIterator()
             _ = await events.next()
         }
@@ -591,7 +592,7 @@ final class IntegrationTests: XCTestCase {
         XCTAssertTrue(storage.fetchRequests().isEmpty)
         XCTAssertEqual(subMgmt.storeKit.finishedTransactions.compactMap(\.id), ["tx-dup"])
         let access = TransactionAccess(localStorage: subMgmt.assembly.servicesAssembly.miscAssembly.localStorage())
-        XCTAssertEqual(access.owner(of: "tx-dup"), "QON_owner")
+        XCTAssertEqual(access.owner(of: "tx-dup"), subMgmt.uid)
         let manager = try XCTUnwrap(subMgmt.purchasesManager as? PurchasesManager)
         XCTAssertEqual(manager.deferredPurchasesMulticast.clearBacklog().map(\.value.transaction.id), ["tx-dup"])
         XCTAssertEqual(subMgmt.network.recordedRequests("POST", "/v4/users/*/purchases").count, 1,
@@ -604,7 +605,7 @@ final class IntegrationTests: XCTestCase {
         func launch() -> SdkWorld {
             let sdk = SdkWorld(userDefaults: defaults, launchMode: .analytics)
             sdk.stubHappyUser()
-            sdk.network.stub("POST", "/v4/users/*/purchases")
+            sdk.network.stub("POST", "/v4/users/*/purchases", body: #"{"user_id":"\#(sdk.uid)"}"#)
             sdk.network.stub("GET", "/v4/users/*/entitlements", body: #"{"object":"list","data":[]}"#)
             return sdk
         }
@@ -679,7 +680,7 @@ final class IntegrationTests: XCTestCase {
         try await requireCheckpoint(registered)
 
         let oldAccess = "/v4/users/" + sdk.uid + "/entitlements"
-        sdk.network.stub("POST", "/v4/users/*/purchases")
+        sdk.network.stub("POST", "/v4/users/*/purchases", body: #"{"user_id":"\#(sdk.uid)"}"#)
         sdk.network.stub("GET", oldAccess, body: #"{"object":"list","data":[{"id":"previous","is_active":true}]}"#)
         sdk.storeKit.fetchUnfinishedResult = [Qonversion.Transaction(id: "first", productId: "paid", jws: "verified")]
         await sdk.purchasesManager.processUnfinishedTransactions()
@@ -692,6 +693,7 @@ final class IntegrationTests: XCTestCase {
         sdk.network.stub("GET", "/v4/users/QON_account_b/entitlements", body: #"{"object":"list","data":[{"id":"current","is_active":true}]}"#)
         _ = try await sdk.userManager.identify("ext")
         XCTAssertEqual(sdk.uid, "QON_account_b")
+        sdk.network.stub("POST", "/v4/users/*/purchases", body: #"{"user_id":"QON_account_b"}"#)
         sdk.storeKit.fetchUnfinishedResult = [Qonversion.Transaction(id: "second", productId: "next", jws: "verified")]
         await sdk.purchasesManager.processUnfinishedTransactions()
 
@@ -716,7 +718,7 @@ final class IntegrationTests: XCTestCase {
         XCTAssertEqual(sdk.storeKit.finishedTransactions.map(\.id), ["first", "second"])
     }
 
-    func testRestoreSwitchesToTheOwnerAndSubsequentRequestsUseTheNewUid() async throws {
+    func testRestoreRejectsForeignUIDAndSubsequentRequestsUseOriginalUID() async throws {
         world.stubHappyUser()
         _ = try await world.userManager.obtainUser()
         let originalUid: String = world.uid
@@ -726,32 +728,24 @@ final class IntegrationTests: XCTestCase {
         let before = try await world.entitlementsManager.entitlements()
         XCTAssertEqual(before.keys.sorted(), ["old_premium"])
 
-        // The store restore surfaces a transaction the backend resolves to
-        // ANOTHER Qonversion user — ObjC parity: the SDK follows it.
         world.storeKit.restoreResult = [Qonversion.Transaction(id: "tx-owner", originalId: "tx-owner", productId: "com.app.pro", jws: "jws-owner")]
         world.network.stub("POST", "/v4/users/*/purchases", body: #"{"object": "purchase", "user_id": "QON_owner"}"#)
-        world.network.stub("GET", "/v4/users/QON_owner", body: #"{"id": "QON_owner", "created_at": "2026-07-27T10:00:00Z", "environment": "prod"}"#)
-        world.network.stub("GET", "/v4/users/QON_owner/entitlements", body: #"{"object": "list", "data": [{"id": "owner_premium", "is_active": true}]}"#)
-
-        let entitlements = try await world.purchasesManager.restore()
-
-        XCTAssertEqual(world.uid, "QON_owner")
-        XCTAssertNotEqual(world.uid, originalUid)
-        XCTAssertEqual(entitlements.keys.sorted(), ["owner_premium"], "restore must answer with the new owner's entitlements, not the stale cache of the previous user")
-
-        // A later request reads the uid restore() left behind, not the one it started with.
+        do {
+            _ = try await world.purchasesManager.restore()
+            XCTFail("Foreign UID must not confirm restore")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .restoreFailed)
+        }
+        XCTAssertEqual(world.uid, originalUid)
         let userInfo = try await world.userManager.userInfo()
-        XCTAssertEqual(userInfo.id, "QON_owner")
-        XCTAssertFalse(world.network.recordedRequests("GET", "/v4/users/QON_owner").isEmpty, "a later request must be addressed to the owner, not the original uid")
+        XCTAssertEqual(userInfo.id, originalUid)
+        XCTAssertTrue(world.network.recordedRequests("GET", "/v4/users/QON_owner").isEmpty)
+        XCTAssertEqual(world.assembly.servicesAssembly.miscAssembly.requestsStorage().fetchRequests().first?.purchaseUserId, originalUid)
     }
 
-    func testRestoreReachesTheOwnerEvenThoughTheListenerAlreadyReportedTheSameTransaction() async throws {
-        // The bug cluster #7 closed: the transaction observer holds the dedup
-        // gate for the whole session, which used to make an explicit restore()
-        // of the SAME transaction skip its report entirely — and with it, the
-        // only response able to name the owner.
+    func testRestoreResendsUnderOriginalUIDAfterListenerReportedSameTransaction() async throws {
         world.stubHappyUser()
-        world.network.stub("POST", "/v4/users/*/purchases", body: #"{"object": "purchase", "user_id": "QON_owner"}"#)
+        world.network.stub("POST", "/v4/users/*/purchases", body: #"{"object": "purchase", "user_id": "\#(world.uid)"}"#)
         world.network.stub("GET", "/v4/users/QON_owner", body: #"{"id": "QON_owner", "created_at": "2026-07-27T10:00:00Z", "environment": "prod"}"#)
         world.network.stub("GET", "/v4/users/*/entitlements", body: #"{"object": "list", "data": []}"#)
         guard let concreteManager = world.purchasesManager as? PurchasesManager else {
@@ -766,7 +760,7 @@ final class IntegrationTests: XCTestCase {
         while world.network.recordedRequests("POST", "/v4/users/*/purchases").isEmpty && Date() < listenerDeadline {
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        XCTAssertEqual(world.uid, originalUid, "the automatic path alone must not switch the uid, even though the backend named another owner")
+        XCTAssertEqual(world.uid, originalUid, "the automatic path alone must not switch the uid")
 
         // The host explicitly restores the same purchase afterwards.
         world.storeKit.restoreResult = [transaction]
@@ -774,7 +768,7 @@ final class IntegrationTests: XCTestCase {
 
         XCTAssertEqual(world.network.recordedRequests("POST", "/v4/users/*/purchases").count, 2,
                        "the host-initiated restore must reach the backend even though the listener already reported this transaction")
-        XCTAssertEqual(world.uid, "QON_owner", "only the restore's own report can resolve and switch to the owner")
+        XCTAssertEqual(world.uid, originalUid)
     }
 
     // MARK: - 8. intro eligibility over the real facade and manager
@@ -830,8 +824,8 @@ extension IntegrationTests {
 
         let relaunched = SdkWorld(userDefaults: world.userDefaults)
         let network = relaunched.network
-        network.stub("POST", route) { _ in
-            network.stub("POST", route, status: 422, body: #"{"error":{"code":"purchase_fraud","type":"logical"}}"#)
+        network.stub("POST", route, body: #"{"user_id":"\#(original)"}"#) { _ in
+            network.stub("POST", route, status: 422, body: #"{"error":{"code":"conflicting_purchase_found","type":"logical"}}"#)
         }
         try await replayPurchases(in: relaunched)
 
@@ -901,7 +895,7 @@ extension IntegrationTests {
     func testRefusedRestoreCannotReinstateALocalGrant() async throws {
         world.stubHappyUser()
         try await loadLifetimeCatalog()
-        world.network.stub("POST", "/v4/users/*/purchases", status: 422, body: #"{"error":{"code":"purchase_fraud","type":"logical","message":"Refused"}}"#)
+        world.network.stub("POST", "/v4/users/*/purchases", status: 422, body: #"{"error":{"code":"conflicting_purchase_found","type":"logical","message":"Refused"}}"#)
         world.network.stub("GET", "/v4/users/*/entitlements", status: 503)
         let tx = Qonversion.Transaction(id: "refused", productId: "com.example.lifetime", purchaseDate: Date(), jws: "verified")
         world.storeKit.restoreResult = [tx]
@@ -958,16 +952,12 @@ extension IntegrationTests {
         network.stub("POST", post, body: #"{"user_id":"QON_owner"}"#) { _ in
             network.stub("POST", post, body: #"{"user_id":"\#(outgoing)"}"#)
         }
-        network.stub("GET", "/v4/users/QON_owner", body: #"{"id":"QON_owner","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
-        let products = world.productsManager
-        network.stub("GET", "/v4/users/QON_owner/entitlements", status: 503) { _ in
-            _ = try? await products.products()
-        }
-        let restored = try await world.purchasesManager.restore()
-        XCTAssertEqual(world.uid, "QON_owner")
+        network.stub("GET", "/v4/users/*/entitlements", body: #"{"data":[{"id":"two","is_active":true}]}"#)
+        let restored = try await world.purchasesManager.restoreWithResult()
+        XCTAssertEqual(world.uid, outgoing)
         XCTAssertEqual(world.network.recordedRequests("POST", post).count, 2)
-        XCTAssertEqual(Set(restored.keys), ["one"])
-        let checked = try await world.entitlementsManager.resolvedEntitlements()
-        XCTAssertEqual(Set(checked.entitlements.keys), ["one"])
+        XCTAssertEqual(restored.failures.map(\.transactionId), ["t1"])
+        XCTAssertEqual(Set(restored.entitlements.keys), ["two"])
+        XCTAssertTrue(network.recordedRequests("GET", "/v4/users/QON_owner/entitlements").isEmpty)
     }
 }

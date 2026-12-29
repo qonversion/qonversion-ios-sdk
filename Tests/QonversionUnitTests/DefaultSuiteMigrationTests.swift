@@ -121,10 +121,11 @@ final class DefaultSuiteMigrationTests: XCTestCase {
         return (SDKStorageKeys.requests(forApiKey: "project"), keys)
     }
 
-    private func report(_ id: String, user: String = "buyer", attempt: Int = 1, legacy: Bool = false) -> StoredRequest {
+    private func report(_ id: String, user: String = "buyer", attempt: Int = 1, legacy: Bool = false,
+                        trigger: RequestTrigger = .purchase) -> StoredRequest {
         StoredRequest(url: "https://api/v4/users/\(user)/purchases", method: "POST",
                       body: Data("proof-\(id)-\(attempt)".utf8), dedupKey: "createPurchase-\(user)-\(id)",
-                      trigger: "Purchase", attempt: attempt, transactionId: legacy ? nil : id, requiresUserCreation: true)
+                      trigger: trigger.rawValue, attempt: attempt, transactionId: legacy ? nil : id, requiresUserCreation: true)
     }
 
     func testOverlappingQueuesRetainDistinctPaymentsAndDoNotReplayDuplicatesAfterInterruption() throws {
@@ -149,6 +150,38 @@ final class DefaultSuiteMigrationTests: XCTestCase {
         source.set(original, forKey: key)
         migration.move(keys: keys)
         XCTAssertEqual(current.fetchRequests(), expected)
+        XCTAssertNil(source.object(forKey: key))
+    }
+
+    func testQueueMergePreservesAllOperationsForOnePaymentEvenAfterInterruption() throws {
+        let (key, keys) = prepareQueues()
+        let current = RequestsStorage(userDefaults: destination, storeKey: key)
+        let payment = report("tx", attempt: 4)
+        let restore = report("tx", trigger: .restore)
+        let history = report("tx", legacy: true, trigger: .syncHistoricalData)
+        let original = try JSONEncoder().encode([restore, history])
+        current.append(payment)
+
+        let migration = DefaultSuiteMigration(source: source, destination: destination)
+        for _ in 0..<2 {
+            _ = prepareQueues()
+            source.set(original, forKey: key)
+            migration.move(keys: keys)
+            XCTAssertEqual(current.fetchRequests(), [payment, restore, history])
+            XCTAssertNil(source.object(forKey: key))
+        }
+    }
+
+    func testQueueMergeRecognizesDifferentPaymentTriggersAsOneOperation() throws {
+        let (key, keys) = prepareQueues()
+        let current = RequestsStorage(userDefaults: destination, storeKey: key)
+        let payment = report("tx", attempt: 3, trigger: .handleStoreKit2Transactions)
+        current.append(payment)
+        let launch = report("tx", legacy: true, trigger: .initialization)
+        source.set(try JSONEncoder().encode([launch]), forKey: key)
+
+        DefaultSuiteMigration(source: source, destination: destination).move(keys: keys)
+        XCTAssertEqual(current.fetchRequests(), [payment])
         XCTAssertNil(source.object(forKey: key))
     }
 

@@ -119,10 +119,14 @@ final class DefaultSuiteMigration {
     private struct ReportIdentity: Hashable {
         let user: String
         let transaction: String
+        // Match live queue deduplication: a restore or history report cannot
+        // replace a payment for the same user and transaction.
+        let operation: StoredRequest.Operation
 
         init?(_ request: StoredRequest) {
             guard let uid = request.purchaseUserId else { return nil }
             user = uid
+            operation = request.operation
             if let id = request.transactionId, !id.isEmpty {
                 transaction = id
             } else {

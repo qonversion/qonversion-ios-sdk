@@ -83,12 +83,18 @@ final class UserService: UserServiceInterface, @unchecked Sendable {
         }
     }
 
-    func createIdentity(externalId: String, userId: String) async throws -> String {
-        let request = Request.createIdentity(body: ["identity_id": externalId, "user_id": userId])
+    func createIdentity(externalId: String, userId: String?) async throws -> String {
+        var body = ["identity_id": externalId]
+        body["user_id"] = userId
+        let request = Request.createIdentity(body: body)
         do {
             let identity: Qonversion.Identity = try await requestProcessor.process(request: request, responseType: Qonversion.Identity.self)
 
-            return identity.userId ?? userId
+            if let userId { return identity.userId ?? userId }
+            guard identity.id == externalId, let uid = identity.userId, !uid.isEmpty else {
+                throw QonversionError(type: .identityCreationFailed)
+            }
+            return uid
         } catch {
             throw QonversionError(type: .identityCreationFailed, message: nil, error: error)
         }
@@ -146,6 +152,11 @@ extension UserService {
         localStorage.set(string: legacyUserId, forKey: UserServiceStorageKeys.userIdKey.rawValue)
         let original = legacyString(Constants.legacyOriginalUserIdKey.rawValue)
         rememberOriginalUserIdIfNeeded(original ?? legacyUserId)
+        if let original, original != legacyUserId {
+            // The account switch happened before the Swift ownership journal existed.
+            // Unknown StoreKit transactions may still belong to the original UID.
+            TransactionAccess(localStorage: localStorage).userDidChange()
+        }
         if let identity = legacyString(Constants.legacyIdentityKey.rawValue) {
             localStorage.set(string: identity, forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)
         }

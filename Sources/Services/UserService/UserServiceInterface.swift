@@ -19,7 +19,7 @@ protocol UserServiceInterface: Sendable {
     /// or nil when the identity is not linked yet (backend 404).
     func identity(for externalId: String) async throws -> String?
 
-    /// Links the given external identity to the given Qonversion user id.
+    /// Links an identity to a user. Omit the uid to request a separate profile.
     /// Returns the resulting Qonversion user id the SDK must use onward.
-    func createIdentity(externalId: String, userId: String) async throws -> String
+    func createIdentity(externalId: String, userId: String?) async throws -> String
 }

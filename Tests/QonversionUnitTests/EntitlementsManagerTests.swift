@@ -1099,4 +1099,113 @@ final class EntitlementsManagerTests: XCTestCase {
 
         await assertNothingServed(.internal)
     }
+
+    func testAppleRefundPreservesStripeAccessWithTheSamePermission() async throws {
+        service.entitlementsResult = [webEntitlement(id: "premium"), webEntitlement(id: "other")]
+        _ = try await manager.entitlements()
+        setupLocalCalculationContext()
+        manager.invalidateFreshBackendCache()
+        facade.currentEntitlementsResult = []
+        facade.revokedTransactionsResult = [Qonversion.Transaction(id: "t1", productId: "com.app.pro", purchaseDate: Date().addingTimeInterval(-3600), revocationDate: Date())]
+        service.error = QonversionError(type: .internal)
+        let result = try await manager.entitlements()
+        XCTAssertEqual(result["other"]?.active, true)
+        XCTAssertEqual(result["premium"]?.source, .stripe)
+        let relaunched = try await makeManager().entitlements()
+        XCTAssertEqual(relaunched["premium"]?.active, true)
+    }
+
+    func testInvalidationDuringFirstRequestDiscardsTheOldResponse() async throws {
+        service.entitlementsResult = []
+        let gate = TestGate()
+        service.onEntitlements = { await gate.wait() }
+        async let first = manager.entitlements()
+        try await requireCheckpoint(gate.entered)
+        manager.invalidateFreshBackendCache()
+        service.entitlementsResult = [serverEntitlement(id: "premium")]
+        service.onEntitlements = nil
+        await gate.open()
+        let refreshed = try await first
+        XCTAssertEqual(refreshed["premium"]?.active, true)
+        let current = try await manager.entitlements()
+        XCTAssertEqual(current["premium"]?.active, true)
+        XCTAssertEqual(service.entitlementsCalls.count, 2)
+    }
+
+    func testInvalidatingTwoRequestsDuringABatchStillReturnsUpdatedAccess() async throws {
+        let first = TestGate("before first report")
+        let second = TestGate("before second report")
+        service.onEntitlements = { await first.wait() }
+        async let pending = manager.entitlements()
+        try await requireCheckpoint(first.entered)
+        manager.invalidateFreshBackendCache()
+        service.onEntitlements = { await second.wait() }
+        await first.open()
+        try await requireCheckpoint(second.entered)
+        manager.invalidateFreshBackendCache()
+        service.entitlementsResult = [serverEntitlement(id: "premium")]
+        service.onEntitlements = nil
+        await second.open()
+        let current = try await pending
+        XCTAssertEqual(current["premium"]?.active, true)
+        XCTAssertEqual(service.entitlementsCalls.count, 3)
+    }
+
+    func testInvalidatingAFailedRequestPreservesOfflineAccess() async throws {
+        setupLocalCalculationContext()
+        service.error = QonversionError(type: .internal)
+        let gate = TestGate()
+        service.onEntitlements = { await gate.wait() }
+        async let pending = manager.entitlements()
+        try await requireCheckpoint(gate.entered)
+        manager.invalidateFreshBackendCache()
+        await gate.open()
+        let current = try await pending
+        XCTAssertEqual(current["premium"]?.active, true)
+    }
+
+    func testPurchaseFallbackRecomputesAfterConcurrentInvalidation() async throws {
+        setupLocalCalculationContext()
+        service.entitlementsResult = [webEntitlement(id: "web")]
+        _ = try await manager.entitlements()
+        storage.onDoubleRead = { [weak self] _ in
+            self?.storage.onDoubleRead = nil
+            self?.manager.invalidateFreshBackendCache()
+        }
+        let current = await manager.localFallbackEntitlements(for: facade.currentEntitlementsResult)
+        XCTAssertEqual(Set(current.keys), ["premium", "web"])
+    }
+
+    func testLateResponseCannotReplaceAnAlreadyRefreshedPurchase() async throws {
+        let gate = TestGate()
+        service.onEntitlements = { await gate.wait() }
+        async let stale = manager.entitlements()
+        try await requireCheckpoint(gate.entered)
+        manager.invalidateFreshBackendCache()
+        service.onEntitlements = nil
+        service.entitlementsResult = [serverEntitlement(id: "premium")]
+        let completed = XCTestExpectation(description: "New response precedes the old one")
+        let manager = try XCTUnwrap(self.manager)
+        let newRequest = Task {
+            defer { completed.fulfill() }
+            return try await manager.entitlements()
+        }
+        await fulfillment(of: [completed], timeout: 2)
+        await gate.open()
+        let results = try await [stale, newRequest.value]
+        XCTAssertEqual(results.map { $0["premium"]?.active }, [true, true])
+        XCTAssertEqual(service.entitlementsCalls.count, 2)
+    }
+
+    func testLegacyAccountSwitchPreventsOfflineGrantOfAnUnownedPurchase() async throws {
+        storage.set(string: uid, forKey: "com.qonversion.keys.storedUserID")
+        storage.set(string: "QON_true_original", forKey: "com.qonversion.keys.originalUserID")
+        _ = UserService(requestProcessor: MockRequestProcessor(), localStorage: storage, internalConfig: config)
+        XCTAssertEqual(storage.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue), "QON_true_original")
+        XCTAssertEqual(storage.string(forKey: UserServiceStorageKeys.userIdKey.rawValue), uid)
+        setupLocalCalculationContext()
+        service.error = QonversionError(type: .internal)
+        let result = try? await makeManager().entitlements()
+        XCTAssertNotEqual(result?["premium"]?.active, true)
+    }
 }

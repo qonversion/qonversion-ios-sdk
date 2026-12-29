@@ -48,10 +48,16 @@ class RequestsStorage: RequestsStorageInterface, @unchecked Sendable {
 
         var requests: [StoredRequest] = fetchStoredRequests()
         if let dedupKey = request.dedupKey, let index = requests.firstIndex(where: {
-            $0.dedupKey == dedupKey && (!request.isPurchaseReport || $0.purchaseUserId == request.purchaseUserId)
+            $0.dedupKey == dedupKey && (!request.isPurchaseReport ||
+                ($0.purchaseUserId == request.purchaseUserId && $0.operation == request.operation))
         }) {
             if request.isPurchaseReport {
-                if let updated = requests[index].addingPrerequisites(from: request) {
+                let original = requests[index]
+                var updated = original.addingPrerequisites(from: request) ?? original
+                if let retry = request.retry, retry.after > (original.retry?.after ?? .distantPast) {
+                    updated.retry = retry
+                }
+                if updated != original {
                     requests[index] = updated
                     persist(requests)
                 }
@@ -166,6 +172,6 @@ extension StoredRequest {
     func addingPrerequisites(from duplicate: StoredRequest) -> StoredRequest? {
         guard duplicate.requiresUserCreation, !requiresUserCreation else { return nil }
         return StoredRequest(url: url, method: method, body: body, dedupKey: dedupKey, trigger: trigger,
-                             attempt: attempt, transactionId: transactionId, requiresUserCreation: true)
+                             attempt: attempt, transactionId: transactionId, requiresUserCreation: true, retry: retry)
     }
 }

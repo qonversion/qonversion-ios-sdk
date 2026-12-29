@@ -12,16 +12,16 @@ import XCTest
 final class QonversionErrorTests: XCTestCase {
 
     func testThrownErrorIsCatchableWithATypedSwitch() {
-        let error: Error = QonversionError(type: .purchaseCancelled)
+        let error: Error = QonversionError(type: .purchaseCanceled)
 
         guard let qonversionError = error as? QonversionError else {
             return XCTFail("Expected QonversionError")
         }
         switch qonversionError.type {
-        case .purchaseCancelled:
+        case .purchaseCanceled:
             break
         default:
-            XCTFail("Expected .purchaseCancelled, got \(qonversionError.type)")
+            XCTFail("Expected .purchaseCanceled, got \(qonversionError.type)")
         }
     }
 
@@ -213,13 +213,13 @@ final class QonversionErrorTests: XCTestCase {
         XCTAssertFalse(error.isUnacceptablePurchase, "the gateway refused the body the SDK built, not the purchase itself")
     }
 
-    func testAFraudVerdictIsAnUnacceptablePurchase() {
+    func testLegacyFraudIsRetriable() {
         let error = QonversionError(type: .fraudPurchase,
                                     additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 422],
                                     apiCode: "purchase_fraud",
                                     apiType: "logical")
 
-        XCTAssertTrue(error.isUnacceptablePurchase)
+        XCTAssertFalse(error.isUnacceptablePurchase)
     }
 
     func testAFraudCodeOnARateLimitedRequestIsNotAnUnacceptablePurchase() {
@@ -256,6 +256,6 @@ final class QonversionErrorTests: XCTestCase {
                                            apiType: "logical")
         let wrapped = QonversionError(type: .purchaseReportingFailed, error: backendError)
 
-        XCTAssertTrue(wrapped.isUnacceptablePurchase, "the manager sees the wrapping error, not the backend's own")
+        XCTAssertFalse(wrapped.isUnacceptablePurchase)
     }
 }

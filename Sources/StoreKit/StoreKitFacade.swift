@@ -263,12 +263,16 @@ class StoreKitFacade: StoreKitFacadeInterface, UnverifiedTransactionReporter, @u
         #endif
     }
 
+    struct StorefrontChanged: Error {}
+
     func products(for ids: [String]) async throws -> [StoreProductWrapper] {
         // Snapshotted before the suspension: the storefront may change while
         // the request is in flight.
         let generation: Int = productsCacheGeneration
         let products: [StoreKit.Product] = try await storeKitWrapper.products(for: ids)
-        storeLoadedProducts(products, ifGenerationIs: generation)
+        guard storeLoadedProducts(products, ifGenerationIs: generation) else {
+            throw StorefrontChanged()
+        }
 
         return products.map { StoreProductWrapper(product: $0) }
     }
@@ -280,8 +284,8 @@ class StoreKitFacade: StoreKitFacadeInterface, UnverifiedTransactionReporter, @u
 extension StoreKitFacade: StoreKitWrapperDelegate {
 
     @available(iOS 16.4, macOS 14.4, *)
-    func promoPurchaseIntent(product: Product) {
-        delegate?.promoPurchaseIntent(product: product)
+    func promoPurchaseIntent(_ intent: StoreKit.PurchaseIntent) {
+        delegate?.promoPurchaseIntent(intent)
     }
 }
 #endif

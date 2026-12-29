@@ -333,6 +333,7 @@ extension Qonversion {
 
         // MARK: - Private
         
+        let storeProductType: StoreKit.Product.ProductType?
         private let _storeKitTransaction: Any?
         
         // Workaround to make offer variable available for specific OS versions
@@ -342,6 +343,7 @@ extension Qonversion {
             id: String?,
             originalId: String? = nil,
             productId: String = "",
+            storeProductType: StoreKit.Product.ProductType? = nil,
             subscriptionGroupId: String? = nil,
             purchaseDate: Date? = nil,
             originalPurchaseDate: Date? = nil,
@@ -357,6 +359,7 @@ extension Qonversion {
             self.revocationDate = revocationDate
             self.originalId = originalId
             self.productId = productId
+            self.storeProductType = storeProductType
             self.subscriptionGroupId = subscriptionGroupId
             self.purchaseDate = purchaseDate
             self.originalPurchaseDate = originalPurchaseDate
@@ -376,6 +379,7 @@ extension Qonversion {
             self.revocationDate = transaction.revocationDate
             self.originalId = String(transaction.originalID)
             self.productId = transaction.productID
+            self.storeProductType = transaction.productType
             self.subscriptionGroupId = transaction.subscriptionGroupID
             self.purchaseDate = transaction.purchaseDate
             self.originalPurchaseDate = transaction.originalPurchaseDate

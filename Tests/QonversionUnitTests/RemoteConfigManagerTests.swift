@@ -99,7 +99,7 @@ final class RemoteConfigManagerTests: XCTestCase {
                 try await load()
                 XCTFail("A switch during fallback selection must cancel the load")
             } catch {
-                XCTAssertEqual((error as? QonversionError)?.type, .cancelled)
+                XCTAssertEqual((error as? QonversionError)?.type, .canceled)
             }
         }
     }
@@ -315,13 +315,13 @@ final class RemoteConfigManagerTests: XCTestCase {
             _ = try await single
             XCTFail("The old caller received the new user's cached config")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled)
+            XCTAssertEqual(error.type, .canceled)
         }
         do {
             _ = try await filtered
             XCTFail("The old caller received the new user's cached list")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled)
+            XCTAssertEqual(error.type, .canceled)
         }
         XCTAssertTrue(remoteConfigService.loadRemoteConfigContextKeys.isEmpty)
         XCTAssertTrue(remoteConfigService.loadListContextKeysArgs.isEmpty)
@@ -633,7 +633,7 @@ final class RemoteConfigManagerTests: XCTestCase {
     }
 
     func testTheAbandonedLoaderSurfacesAQonversionError() async throws {
-        // The awaiter of a load cancelled by a user switch used to receive a
+        // The awaiter of a load canceled by a user switch used to receive a
         // bare CancellationError — a Swift runtime type leaking straight out
         // of the public API, which no `catch let error as QonversionError`
         // can classify.
@@ -650,13 +650,13 @@ final class RemoteConfigManagerTests: XCTestCase {
             _ = try await staleLoad
             XCTFail("Expected the abandoned load to fail")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled)
+            XCTAssertEqual(error.type, .canceled)
         } catch {
             XCTFail("A raw \(type(of: error)) must never reach the host")
         }
     }
 
-    func testACancelledLoadIsNotAnsweredFromTheBundledFallback() async throws {
+    func testACanceledLoadIsNotAnsweredFromTheBundledFallback() async throws {
         // URLError(.cancelled) satisfies allowsLocalEntitlementsFallback, so
         // without an explicit check the abandoned load quietly served the
         // bundled config for a user that is no longer current.
@@ -674,37 +674,37 @@ final class RemoteConfigManagerTests: XCTestCase {
             _ = try await staleLoad
             XCTFail("Expected the abandoned load to fail")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled, "a user switch is not an outage — the fallback must not answer it")
+            XCTAssertEqual(error.type, .canceled, "a user switch is not an outage — the fallback must not answer it")
         } catch {
             XCTFail("A raw \(type(of: error)) must never reach the host")
         }
     }
 
-    func testACancelledListLoadIsNotAnsweredFromTheBundledFallback() async throws {
+    func testACanceledListLoadIsNotAnsweredFromTheBundledFallback() async throws {
         stubFallbackConfigs()
-        let cancelled = QonversionError(type: .loadingRemoteConfigListFailed, message: nil, error: URLError(.cancelled))
-        remoteConfigService.error = cancelled
+        let canceled = QonversionError(type: .loadingRemoteConfigListFailed, message: nil, error: URLError(.cancelled))
+        remoteConfigService.error = canceled
 
         do {
             _ = try await manager.loadRemoteConfigList()
-            XCTFail("Expected the cancelled load to fail")
+            XCTFail("Expected the canceled load to fail")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled)
+            XCTAssertEqual(error.type, .canceled)
         } catch {
             XCTFail("A raw \(type(of: error)) must never reach the host")
         }
     }
 
-    func testACancelledContextKeyedListLoadIsNotAnsweredFromTheBundledFallback() async throws {
+    func testACanceledContextKeyedListLoadIsNotAnsweredFromTheBundledFallback() async throws {
         stubFallbackConfigs()
-        let cancelled = QonversionError(type: .loadingRemoteConfigListFailed, message: nil, error: URLError(.cancelled))
-        remoteConfigService.error = cancelled
+        let canceled = QonversionError(type: .loadingRemoteConfigListFailed, message: nil, error: URLError(.cancelled))
+        remoteConfigService.error = canceled
 
         do {
             _ = try await manager.loadRemoteConfigList(contextKeys: ["main"], includeEmptyContextKey: false)
-            XCTFail("Expected the cancelled load to fail")
+            XCTFail("Expected the canceled load to fail")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled)
+            XCTAssertEqual(error.type, .canceled)
         } catch {
             XCTFail("A raw \(type(of: error)) must never reach the host")
         }
@@ -730,7 +730,7 @@ final class RemoteConfigManagerTests: XCTestCase {
             _ = try await staleLoad
             XCTFail("Expected the abandoned list load to fail")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled, "the previous user's configs must never reach the host")
+            XCTAssertEqual(error.type, .canceled, "the previous user's configs must never reach the host")
         } catch {
             XCTFail("A raw \(type(of: error)) must never reach the host")
         }
@@ -752,7 +752,7 @@ final class RemoteConfigManagerTests: XCTestCase {
             _ = try await staleLoad
             XCTFail("Expected the abandoned list load to fail")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled, "the previous user's configs must never reach the host")
+            XCTAssertEqual(error.type, .canceled, "the previous user's configs must never reach the host")
         } catch {
             XCTFail("A raw \(type(of: error)) must never reach the host")
         }
@@ -846,7 +846,7 @@ final class RemoteConfigManagerTests: XCTestCase {
         XCTAssertEqual(remoteConfigService.loadRemoteConfigContextKeys.count, 2)
     }
 
-    func testCancelledFirstRequestAfterInvalidationNeverReissues() async throws {
+    func testCanceledFirstRequestAfterInvalidationNeverReissues() async throws {
         stubFallbackConfigs()
         remoteConfigService.remoteConfigResponses = [.failure(URLError(.cancelled))]
         let gate = CacheTestGate()
@@ -1098,7 +1098,7 @@ final class RemoteConfigManagerTests: XCTestCase {
             let config: Qonversion.RemoteConfig = try await load
             XCTFail("Expected the abandoned load to fail, got \(String(describing: config.source?.identifier))")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled)
+            XCTAssertEqual(error.type, .canceled)
         } catch {
             XCTFail("A raw \(type(of: error)) must never reach the host")
         }
@@ -1128,7 +1128,7 @@ final class RemoteConfigManagerTests: XCTestCase {
             let config: Qonversion.RemoteConfig = try await load
             XCTFail("Expected the abandoned load to fail, got \(String(describing: config.source?.identifier))")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled, "the previous user's evaluations — superseded or not — must never reach the host")
+            XCTAssertEqual(error.type, .canceled, "the previous user's evaluations — superseded or not — must never reach the host")
         } catch {
             XCTFail("A raw \(type(of: error)) must never reach the host")
         }
@@ -1215,7 +1215,7 @@ final class RemoteConfigManagerTests: XCTestCase {
             try await manager.detachUserFromExperiment(id: "exp")
             XCTFail("An assignment must not cross a switch at the user gate")
         } catch {
-            XCTAssertEqual((error as? QonversionError)?.type, .cancelled)
+            XCTAssertEqual((error as? QonversionError)?.type, .canceled)
         }
         XCTAssertTrue(remoteConfigService.detachedExperimentIds.isEmpty)
     }
@@ -1306,7 +1306,7 @@ final class RemoteConfigManagerTests: XCTestCase {
     /// Drives one load through an invalidation (re-issue starts) and a second
     /// invalidation that deregisters the re-issue while its request is on the
     /// wire, then switches the user. `reissue` answers the re-issued request.
-    private func loadDeregisteredByTwoInvalidationsThenSwitchUser(reissue: Result<Qonversion.RemoteConfig, Error>, reissueWasCancelled: CancellationProbe) async throws -> Result<Qonversion.RemoteConfig, Error> {
+    private func loadDeregisteredByTwoInvalidationsThenSwitchUser(reissue: Result<Qonversion.RemoteConfig, Error>, reissueWasCanceled: CancellationProbe) async throws -> Result<Qonversion.RemoteConfig, Error> {
         remoteConfigService.remoteConfigResponses = [
             .success(makeRemoteConfig(contextKey: "main", identifier: "superseded")),
             reissue,
@@ -1319,7 +1319,7 @@ final class RemoteConfigManagerTests: XCTestCase {
                 await firstGate.wait()
             case 2:
                 await secondGate.wait()
-                await reissueWasCancelled.record(Task.isCancelled)
+                await reissueWasCanceled.record(Task.isCancelled)
             default:
                 break
             }
@@ -1342,7 +1342,7 @@ final class RemoteConfigManagerTests: XCTestCase {
         case .success(let config):
             XCTFail("\(message), got \(String(describing: config.source?.identifier))", file: file, line: line)
         case .failure(let error as QonversionError):
-            XCTAssertEqual(error.type, .cancelled, message, file: file, line: line)
+            XCTAssertEqual(error.type, .canceled, message, file: file, line: line)
         case .failure(let error):
             XCTFail("A raw \(type(of: error)) must never reach the host", file: file, line: line)
         }
@@ -1353,12 +1353,12 @@ final class RemoteConfigManagerTests: XCTestCase {
 
         let result = try await loadDeregisteredByTwoInvalidationsThenSwitchUser(
             reissue: .success(makeRemoteConfig(contextKey: "main", identifier: "reissued-for-previous-user")),
-            reissueWasCancelled: probe
+            reissueWasCanceled: probe
         )
 
         assertAbandoned(result, "a deregistered load must still not deliver the previous user's evaluation")
-        let wasCancelled: Bool? = await probe.value
-        XCTAssertEqual(wasCancelled, true, "the user switch must cancel the deregistered load too")
+        let wasCanceled: Bool? = await probe.value
+        XCTAssertEqual(wasCanceled, true, "the user switch must cancel the deregistered load too")
         XCTAssertEqual(remoteConfigService.loadRemoteConfigContextKeys.count, 2)
     }
 
@@ -1367,7 +1367,7 @@ final class RemoteConfigManagerTests: XCTestCase {
 
         let result = try await loadDeregisteredByTwoInvalidationsThenSwitchUser(
             reissue: .failure(retriableError()),
-            reissueWasCancelled: CancellationProbe()
+            reissueWasCanceled: CancellationProbe()
         )
 
         assertAbandoned(result, "neither the previous user's baseline nor the bundled fallback may answer")
@@ -1407,7 +1407,7 @@ final class RemoteConfigManagerTests: XCTestCase {
             case .success:
                 XCTFail("a list failure that outlived its user must not be answered by the fallback")
             case .failure(let error as QonversionError):
-                XCTAssertEqual(error.type, .cancelled)
+                XCTAssertEqual(error.type, .canceled)
             case .failure(let error):
                 XCTFail("A raw \(type(of: error)) must never reach the host")
             }
@@ -1495,7 +1495,7 @@ final class RemoteConfigManagerTests: XCTestCase {
         XCTAssertEqual(config.source?.identifier, "post-identify")
     }
 
-    func testAnIdentityChangeReissuesAnInFlightLoadInsteadOfCancellingIt() async throws {
+    func testAnIdentityChangeReissuesAnInFlightLoadInsteadOfCancelingIt() async throws {
         // Same uid: the in-flight evaluation still belongs to this user, so it
         // is refreshed, never failed like on a user switch.
         remoteConfigService.remoteConfigResponses = [
@@ -1647,8 +1647,8 @@ private actor OrderRecorder {
     func record(_ event: String) { events.append(event) }
 }
 
-/// Records whether the task running a service hook was cancelled.
+/// Records whether the task running a service hook was canceled.
 private actor CancellationProbe {
     var value: Bool?
-    func record(_ isCancelled: Bool) { value = isCancelled }
+    func record(_ isCanceled: Bool) { value = isCanceled }
 }

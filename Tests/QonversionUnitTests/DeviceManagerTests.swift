@@ -13,6 +13,7 @@ final class DeviceManagerTests: XCTestCase {
     private var deviceInfoCollector: MockDeviceInfoCollector!
     private var deviceService: MockDeviceService!
     private var manager: DeviceManager!
+    private let properties = MockUserPropertiesManager()
 
     override func setUp() {
         super.setUp()
@@ -116,6 +117,49 @@ final class DeviceManagerTests: XCTestCase {
     }
 
     // MARK: - collectDeviceInfo
+
+    func testVersionOnlyChangeRetriesUntilSuccessfulAndThenSkipsIdenticalSnapshots() async throws {
+        let processor = MockRequestProcessor()
+        let service = DeviceService(requestProcessor: processor, localStorage: MockLocalStorage(),
+                                    userIdProvider: InternalConfig(userId: "user"), encoder: JSONEncoder())
+        let collector = MockDeviceInfoCollector()
+        let manager = DeviceManager(deviceInfoCollector: collector, deviceService: service, logger: LoggerWrapper())
+        var device = makeTestDevice()
+        try service.save(device: device) // Pre-version cache
+        for versions in [Device.Versions(sdk: "7.0", source: "1.0"),
+                         Device.Versions(sdk: "7.1", source: "1.0"),
+                         Device.Versions(sdk: "7.1", source: "1.1")] {
+            let previous = device
+            device.versions = versions
+            collector.device = device
+            processor.results = [MockError.stubbed, previous]
+            let count = processor.processedRequests.count
+            await manager.collectDeviceInfo()
+            XCTAssertEqual(try service.currentDevice(), previous)
+            await manager.collectDeviceInfo()
+            XCTAssertEqual(try service.currentDevice(), device)
+            await manager.collectDeviceInfo()
+            XCTAssertEqual(processor.processedRequests.count, count + 2)
+        }
+        for request in processor.processedRequests {
+            guard case .updateDevice(_, _, let body, _) = request else { return XCTFail("Expected PUT") }
+            XCTAssertNil(body["versions"])
+        }
+    }
+
+    func testSnapshotUsesTheSameVersionOverrideRulesAsHeaders() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("6.18", forKey: "com.qonversion.keys.sourceVersion")
+        let collector = DeviceInfoCollector(userDefaults: defaults)
+        let native = await collector.deviceInfo()
+        XCTAssertEqual(native.versions, Device.Versions(sdk: SDKVersion.current, source: SDKVersion.current))
+        defaults.set("flutter", forKey: "com.qonversion.keys.source")
+        defaults.set("1.2", forKey: "com.qonversion.keys.sourceVersion")
+        let wrapped = await collector.deviceInfo()
+        XCTAssertEqual(wrapped.versions, Device.Versions(sdk: SDKVersion.current, source: "1.2"))
+    }
 
     func testSwitchDuringCollectionKeepsTheOriginalRequestOwnerAndCreatesOnceForTheNewUser() async throws {
         for hasStoredDevice in [false, true] {
@@ -248,7 +292,8 @@ final class DeviceManagerTests: XCTestCase {
     func testCollectAdvertisingIdWithoutIdfaDoesNothing() {
         deviceInfoCollector.advertisingIdValue = nil
 
-        manager.collectAdvertisingId()
+        manager.collectAdvertisingId(userPropertiesManager: properties)
+        XCTAssertTrue(properties.writtenProperties.isEmpty)
 
         // Early return is synchronous — no Task is spawned, safe to assert immediately.
         XCTAssertEqual(deviceService.createdDevices, [])
@@ -256,11 +301,12 @@ final class DeviceManagerTests: XCTestCase {
         XCTAssertEqual(deviceService.savedDevices, [])
     }
 
-    func testCollectAdvertisingIdAlreadyCollectedDoesNothing() {
+    func testCollectAdvertisingIdWritesPropertyEvenWhenDeviceAlreadyHasIdfa() {
         deviceService.current = makeTestDevice(advertisingId: "idfa-value")
         deviceInfoCollector.advertisingIdValue = "idfa-value"
 
-        manager.collectAdvertisingId()
+        manager.collectAdvertisingId(userPropertiesManager: properties)
+        XCTAssertEqual(properties.writtenProperties, ["_q_advertising_id": "idfa-value"])
 
         XCTAssertEqual(deviceService.createdDevices, [])
         XCTAssertEqual(deviceService.updatedDevices, [])
@@ -274,7 +320,8 @@ final class DeviceManagerTests: XCTestCase {
 
         let saved = XCTestExpectation(description: "Device saved")
         deviceService.onSave = { _ in saved.fulfill() }
-        manager.collectAdvertisingId()
+        manager.collectAdvertisingId(userPropertiesManager: properties)
+        XCTAssertEqual(properties.writtenProperties, ["_q_advertising_id": "idfa-value"])
 
         try await requireCheckpoint(saved)
         XCTAssertEqual(deviceService.createdDevices, [deviceInfoCollector.device])
@@ -287,25 +334,23 @@ final class DeviceManagerTests: XCTestCase {
 
         let saved = XCTestExpectation(description: "Device saved")
         deviceService.onSave = { _ in saved.fulfill() }
-        manager.collectAdvertisingId()
+        manager.collectAdvertisingId(userPropertiesManager: properties)
+        XCTAssertEqual(properties.writtenProperties, ["_q_advertising_id": "idfa-value"])
 
         try await requireCheckpoint(saved)
         XCTAssertEqual(deviceService.updatedDevices, [deviceInfoCollector.device])
         XCTAssertEqual(deviceService.createdDevices, [])
     }
 
-    // Fixates current behavior: collectAdvertisingId only re-runs collectDeviceInfo, which
-    // compares the freshly collected device info (NOT merged with the fresh IDFA) against
-    // the stored device. If they are equal, neither create nor update is called, so the
-    // new advertising id is never sent.
-    func testCollectAdvertisingIdDoesNothingWhenCollectedInfoEqualsStoredDevice() async throws {
+    func testCollectAdvertisingIdWritesPropertyEvenWhenDeviceSnapshotIsUnchanged() async throws {
         deviceService.current = makeTestDevice(advertisingId: nil)
         deviceInfoCollector.device = makeTestDevice(advertisingId: nil)
         deviceInfoCollector.advertisingIdValue = "idfa-value"
 
         let collecting = XCTestExpectation(description: "Advertising ID triggered device collection")
         deviceInfoCollector.onFirstDeviceInfo = { collecting.fulfill() }
-        manager.collectAdvertisingId()
+        manager.collectAdvertisingId(userPropertiesManager: properties)
+        XCTAssertEqual(properties.writtenProperties, ["_q_advertising_id": "idfa-value"])
 
         try await requireCheckpoint(collecting)
         // A pass enqueued after collection starts waits for the IDFA pass to finish.

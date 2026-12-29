@@ -206,7 +206,25 @@ final class RequestsStorageTests: XCTestCase {
         storage.append(original(false))
         storage.append(cold)
         storage.append(original(false))
-        XCTAssertEqual(makeStorage(defaults).fetchRequests(), [original(true)])
+        XCTAssertEqual(makeStorage(defaults).fetchRequests(), [original(false), cold])
+        storage.append(original(true))
+        XCTAssertEqual(makeStorage(defaults).fetchRequests(), [original(true), cold])
+    }
+
+    func testHistoryPaymentAndRestoreSurviveRestartInAnyOrder() {
+        let triggers: [RequestTrigger] = [.purchase, .restore, .syncHistoricalData]
+        for first in triggers {
+            for second in triggers where first != second {
+                let order = [first, second] + triggers.filter { $0 != first && $0 != second }
+                let defaults = TestDefaults.makeIsolated()
+                let storage = makeStorage(defaults)
+                for trigger in order + [.initialization] + order {
+                    storage.append(StoredRequest(url: "https://api/v4/users/u/purchases", method: "POST",
+                        body: nil, dedupKey: "createPurchase-u-t", trigger: trigger.rawValue, transactionId: "t"))
+                }
+                XCTAssertEqual(makeStorage(defaults).fetchRequests().compactMap(\.trigger), order.map(\.rawValue))
+            }
+        }
     }
 
     func testAppendSkipsDuplicateDedupKey() {

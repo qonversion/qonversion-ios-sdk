@@ -265,7 +265,7 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
     }
 
     /// Lists are not shared nor re-issued: an invalidation mid-flight delivers
-    /// the list uncached (6.18 parity); a user switch fails it as cancelled.
+    /// the list uncached (6.18 parity); a user switch fails it as canceled.
     private func loadList(cachedKeys: [String]? = nil, fallback: ([Qonversion.RemoteConfig]) -> [Qonversion.RemoteConfig], request: () async throws -> Qonversion.RemoteConfigList) async throws -> Qonversion.RemoteConfigList {
         var userGeneration: Int?
 
@@ -414,10 +414,10 @@ final class RemoteConfigManager: RemoteConfigManagerInterface, @unchecked Sendab
     }
 
     /// The public face of a load abandoned by a user switch: always a
-    /// QonversionError of type `.cancelled`, never a bare CancellationError
+    /// QonversionError of type `.canceled`, never a bare CancellationError
     /// nor the previous user's own failure.
     private func abandoned(_ error: Error) -> Error {
-        error.isCancellation ? error.classifiedForPublicAPI : QonversionError(type: .cancelled, message: nil, error: error)
+        error.isCancellation ? error.classifiedForPublicAPI : QonversionError(type: .canceled, message: nil, error: error)
     }
 }
 
@@ -442,7 +442,7 @@ extension RemoteConfigManager: UserChangedObserver {
 
     /// Same uid, new identity: the targeting inputs moved, but the in-flight
     /// loads still belong to this user, so they re-issue instead of being
-    /// cancelled (6.18 DEV-1236 B4 parity).
+    /// canceled (6.18 DEV-1236 B4 parity).
     func userIdentityDidChange() {
         invalidateRemoteConfigsCache()
     }

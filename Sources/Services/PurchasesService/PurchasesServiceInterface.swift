@@ -17,6 +17,9 @@ protocol PurchasesServiceInterface {
     /// Stores the complete report if the first user creation failed.
     func enqueueForUserCreation(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger)
 
+    /// Returns false if the report needs a normal delivery attempt.
+    func enqueueRestore(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?) -> Bool
+
     /// Requests a backend-signed promotional offer for the store product. The
     /// app account token becomes part of the signed payload, so it must be the
     /// one the purchase is made with.

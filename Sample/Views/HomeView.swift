@@ -20,6 +20,7 @@ struct HomeView: View {
     @State private var projectKeyInput = ""
     @State private var useCustomUrl = false
     @State private var customUrlInput = ""
+    @State private var options = ConfigurationManager.options
     @State private var showRestartAlert = false
 
     // Click tracking state
@@ -58,6 +59,11 @@ struct HomeView: View {
                 .padding()
             }
             .navigationTitle("Home")
+            .toolbar {
+                Button(action: showConfigurationDialogWithCurrentValues) {
+                    Label("Configuration", systemImage: "gearshape")
+                }
+            }
             .overlay {
                 if appState.isLoading {
                     LoadingOverlay()
@@ -69,6 +75,7 @@ struct HomeView: View {
                     projectKeyInput: $projectKeyInput,
                     useCustomUrl: $useCustomUrl,
                     customUrlInput: $customUrlInput,
+                    options: $options,
                     onApply: applyConfiguration,
                     onReset: resetConfiguration,
                     onCancel: { showConfigurationDialog = false }
@@ -94,6 +101,12 @@ struct HomeView: View {
                     .font(.subheadline)
                     .foregroundColor(.secondary)
             }
+
+            Text(ConfigurationManager.isAnalytics ? "Analytics" : "Subscription Management")
+                .font(.subheadline)
+
+            Text(ConfigurationManager.isSandbox ? "Sandbox users" : "Production users")
+                .font(.caption)
 
             // Which backend this build is talking to — the single most useful
             // thing to see when a screen comes back empty.
@@ -158,6 +171,7 @@ struct HomeView: View {
     }
 
     private func showConfigurationDialogWithCurrentValues() {
+        options = ConfigurationManager.options
         projectKeyInput = ConfigurationManager.getProjectKey()
         if let apiUrl: String = ConfigurationManager.getApiUrl() {
             useCustomUrl = true
@@ -171,7 +185,7 @@ struct HomeView: View {
 
     private func applyConfiguration() {
         let apiUrl: String? = useCustomUrl ? customUrlInput : nil
-        ConfigurationManager.storeConfiguration(projectKey: projectKeyInput, apiUrl: apiUrl)
+        ConfigurationManager.storeConfiguration(projectKey: projectKeyInput, apiUrl: apiUrl, options: options)
         showConfigurationDialog = false
         showRestartAlert = true
     }
@@ -256,6 +270,8 @@ struct ConfigurationDialogView: View {
     @Binding var useCustomUrl: Bool
     @Binding var customUrlInput: String
 
+    @Binding var options: ConfigurationManager.Options
+
     let onApply: () -> Void
     let onReset: () -> Void
     let onCancel: () -> Void
@@ -267,6 +283,33 @@ struct ConfigurationDialogView: View {
                     TextField("Enter Project Key", text: $projectKeyInput)
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
+                }
+
+                Section(header: Text("SDK")) {
+                    Picker("Launch mode", selection: $options.analytics) {
+                        Text("Subscription Management").tag(false)
+                        Text("Analytics").tag(true)
+                    }
+                    Toggle("Sandbox users", isOn: Binding(
+                        get: { options.sandbox == true || projectKeyInput.hasPrefix("test_") },
+                        set: { options.sandbox = $0 }
+                    ))
+                    .disabled(projectKeyInput.hasPrefix("test_"))
+                    Text(projectKeyInput.hasPrefix("test_")
+                         ? "A test_ key always selects Sandbox."
+                         : "Switching environments resets the local SDK user and cache on relaunch. StoreKit determines the transaction environment.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Picker("Entitlement cache", selection: $options.cache) {
+                        ForEach(ConfigurationManager.Options.lifetimes.map { $0.0 }, id: \.self) { Text($0) }
+                    }
+                    Picker("Log level", selection: $options.logLevel) {
+                        ForEach([Qonversion.LogLevel.verbose, .debug, .warning, .error, .critical, .disabled], id: \.rawValue) {
+                            Text(String(describing: $0).capitalized).tag($0.rawValue)
+                        }
+                    }
+                    Toggle("Use separate SDK storage", isOn: $options.separateStorage)
+                    Toggle("Collect IDFA on launch if authorized", isOn: $options.collectIDFA)
                 }
 
                 Section(header: Text("API Endpoint")) {

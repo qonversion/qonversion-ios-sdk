@@ -12,6 +12,7 @@ struct OtherView: View {
 
     @EnvironmentObject var appState: AppState
     @State private var fallbackAccessible: Bool?
+    @State private var sceneAnchor = UIView()
 
     var body: some View {
         ScrollView {
@@ -59,11 +60,22 @@ struct OtherView: View {
     private var iOSOnlySection: some View {
         Card(title: "iOS-Only Methods") {
             ActionButton(title: "Collect Advertising ID", color: .purple) {
-                appState.collectAdvertisingId()
+                Task { await appState.collectAdvertisingId() }
             }
 
             ActionButton(title: "Collect Apple Search Ads Attribution", color: .green) {
                 appState.collectAppleSearchAdsAttribution()
+            }
+
+            if #available(iOS 16.0, *) {
+                ActionButton(title: "Redeem Offer Code in This Window", color: .blue) {
+                    guard let scene = sceneAnchor.window?.windowScene, scene.activationState == .foregroundActive else {
+                        appState.errorMessage = "Open this window in the foreground to redeem a code."
+                        return
+                    }
+                    Task { await appState.presentOfferCodeRedeemSheet(in: scene) }
+                }
+                .background(WindowAnchor(view: sceneAnchor).frame(width: 0, height: 0))
             }
 
             ActionButton(title: "Present Code Redemption Sheet", color: .orange) {
@@ -86,7 +98,7 @@ struct OtherView: View {
                     .foregroundColor(.secondary)
             }
 
-            Text("Trigger one from App Store Connect's promoted in-app purchases. The intent appears in the SDK Events list on the Entitlements tab, and this sample completes it immediately.")
+            Text("Trigger one from App Store Connect's promoted in-app purchases. Check SDK Events on the Entitlements tab. Subscription Management starts the purchase automatically. In Analytics, open the product to buy through StoreKit.")
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
@@ -113,6 +125,14 @@ struct OtherView: View {
             return "Not Checked"
         }
     }
+}
+
+/// Resolve the scene that owns the tapped button, including in multi-window apps.
+private struct WindowAnchor: UIViewRepresentable {
+    let view: UIView
+
+    func makeUIView(context: Context) -> UIView { view }
+    func updateUIView(_ uiView: UIView, context: Context) {}
 }
 
 #Preview {

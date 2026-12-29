@@ -50,7 +50,7 @@ public final class Qonversion: @unchecked Sendable {
     /// The function is the best way to set additional configs you need to use Qonversion SDK.
     ///
     /// The first call wins. A repeated one is ignored in full — the SDK keeps
-    /// running with the `apiKey`, `launchMode`, `userDefaults`, `proxyURL` and
+    /// running with the `projectKey`, `environment`, `launchMode`, `userDefaults`, `proxyURL` and
     /// `entitlementsCacheLifetime` of the first call, and returns that same
     /// instance. Switching to another project requires restarting the process.
     /// - Parameter configuration: a config that contains key SDK settings.
@@ -151,6 +151,8 @@ public final class Qonversion: @unchecked Sendable {
     
     /// Links the current Qonversion user to your unique user id and shares purchase data.
     /// If the given id is already linked to another Qonversion user, the SDK switches to that user.
+    /// You can switch accounts directly. If the current profile already belongs to
+    /// another account, a new external ID gets a separate profile.
     /// - Parameter userId: your unique user id.
     /// - Returns: the current ``Qonversion/Qonversion/User``.
     @discardableResult
@@ -160,9 +162,9 @@ public final class Qonversion: @unchecked Sendable {
         return try await managers.userManager.identify(userId)
     }
 
-    /// Unlinks the current user from your unique user id and resets to a
-    /// fresh anonymous user. Await the call before the next identify — the
-    /// reset is guaranteed to be finished when it returns.
+    /// Clears the local identity and returns to the original anonymous user ID.
+    /// The ID can stay the same if identify linked a new account to that user.
+    /// A later userInfo() can return the server-side link. If signing out, await this call before the next identify.
     public func logout() async {
         guard let managers: Managers = currentManagers() else {
             currentLogger().warning("Qonversion.logout called before Qonversion.initialize — there is no user to reset yet.")
@@ -214,10 +216,10 @@ public final class Qonversion: @unchecked Sendable {
     /// track them (Analytics mode). Pass the verification results you receive
     /// from `Product.PurchaseResult` or `Transaction.updates`. The SDK never
     /// finishes these transactions — your app owns their lifecycle.
-    /// - Returns: true when every purchase was acknowledged or definitively
-    ///   refused by Qonversion. Returns false if a report is still in flight
-    ///   or could not be confirmed. Retry those transactions before finishing
-    ///   them. The SDK also queues reports that fail on transport.
+    /// - Returns: false for pending or unconfirmed reports, including
+    ///   `restore_required`, `invalid_transaction` and legacy `purchase_fraud`.
+    ///   Avoid immediate retry loops. A legacy validation rejection can return
+    ///   true. Check entitlements separately before granting access.
     @discardableResult
     public func handlePurchases(_ verificationResults: [VerificationResult<StoreKit.Transaction>]) async -> Bool {
         guard let managers: Managers = currentManagers() else {
@@ -242,7 +244,7 @@ public final class Qonversion: @unchecked Sendable {
     /// The call neither uploads the App Store purchase history nor changes the
     /// current Qonversion user. If a subscriber's earlier purchases are not
     /// known to Qonversion yet, call ``syncHistoricalData()`` or
-    /// ``restore()`` — both document the user switch they may cause.
+    /// ``restore()``. Both keep the current SDK user ID.
     ///
     /// - Parameter appAccountToken: The token the purchase will be made with.
     /// The App Store checks the signed offer against the purchase's
@@ -254,6 +256,7 @@ public final class Qonversion: @unchecked Sendable {
         return try await managers.purchasesManager.promotionalOffer(for: product, discountId: discountId, appAccountToken: appAccountToken)
     }
 
+    /// On iOS, promoted purchase intents require iOS 16.4 or later.
     /// A stream of purchases promoted in the App Store. Call purchase() on a
     /// received intent to proceed — right away or whenever the app is ready;
     /// dropping the intent defers the purchase. An intent arriving before the
@@ -274,13 +277,14 @@ public final class Qonversion: @unchecked Sendable {
     }
 
     /// A stream of purchases that completed outside of ``purchase(_:options:)``:
-    /// Ask to Buy and SCA approvals, renewals, refunds and purchases made on
-    /// other devices. Delivered in both launch modes; when the backend was
+    /// Ask to Buy and SCA approvals, renewals and purchases made on other devices.
+    /// Observe entitlement changes after revocation via ``entitlementsUpdates``.
+    /// Delivered in both launch modes. When the backend was
     /// unreachable the entitlements are calculated locally and
     /// ``Qonversion/Qonversion/DeferredPurchase/entitlementsSource`` says so.
     /// Like StoreKit's `Transaction.updates`, every access returns an
-    /// independent stream. Each purchase is delivered exactly once, so it is
-    /// safe to grant content straight from the loop:
+    /// independent stream. Deduplicate delivery by transaction ID across
+    /// listeners and launches before granting consumable content.
     ///
     /// * a purchase produced while one or more streams are being iterated
     ///   reaches all of them at that moment;
@@ -393,13 +397,8 @@ public final class Qonversion: @unchecked Sendable {
     /// integrates the SDK, so the existing subscribers' data reaches the
     /// analytics.
     ///
-    /// The reported transactions may belong to another Qonversion user — the
-    /// App Store account that bought them was known to Qonversion under a
-    /// different id. When the backend resolves them to that owner, the SDK
-    /// switches to it: the current Qonversion user id changes, and the link to
-    /// the identifier passed to ``identify(_:)`` is dropped, since the user the
-    /// SDK now works with is not the one that identifier was attached to. Call
-    /// ``identify(_:)`` again afterwards to restore it.
+    /// Sync keeps the current Qonversion user ID and identity. Purchases
+    /// that require an explicit transfer must go through ``restore()``.
     public func syncHistoricalData() {
         guard let managers: Managers = currentManagers() else {
             currentLogger().warning("Qonversion.syncHistoricalData called before Qonversion.initialize — nothing was synced. Call it after initializing the SDK.")
@@ -414,18 +413,24 @@ public final class Qonversion: @unchecked Sendable {
     /// Restores the user's purchases and returns the entitlements.
     /// When the backend is unreachable, entitlements are calculated locally.
     ///
-    /// The restored transactions may belong to another Qonversion user — the
-    /// App Store account they were bought with was known to Qonversion under a
-    /// different id. When the backend resolves them to that owner, the SDK
-    /// switches to it: the current Qonversion user id changes, and the link to
-    /// the identifier passed to ``identify(_:)`` is dropped, since the user the
-    /// SDK now works with is not the one that identifier was attached to. Call
-    /// ``identify(_:)`` again afterwards to restore it.
+    /// Restore keeps the current Qonversion user ID and identity. The
+    /// project's settings govern sharing or transferring access. For
+    /// individual failures use ``restoreWithResult()``.
     @discardableResult
     public func restore() async throws -> [String: Qonversion.Entitlement] {
         let managers: Managers = try requireManagers()
 
         return try await managers.purchasesManager.restore()
+    }
+
+    /// Restores purchases and reports individual failures alongside available access.
+    /// Uses the same account and offline behavior as ``restore()``. A failed report
+    /// does not stop subsequent reports. An empty failure list covers attempted reports
+    /// only. A store read failure can return existing rights, and an account change
+    /// can discard prior failures. A failure of the overall operation can throw.
+    public func restoreWithResult() async throws -> Qonversion.RestoreResult {
+        let managers: Managers = try requireManagers()
+        return try await managers.purchasesManager.restoreWithResult()
     }
 
     /// Returns the user's entitlements keyed by entitlement id.
@@ -475,7 +480,7 @@ public final class Qonversion: @unchecked Sendable {
         managers.userPropertiesManager.collectAppleSearchAdsAttribution()
     }
     
-    /// Collects advertising ID
+    /// Updates the device and the `_q_advertising_id` user property when the IDFA is available.
     /// On iOS 14.5+, after requesting the app tracking permission using ATT, you need to notify Qonversion if tracking is allowed and IDFA is available.
     public func collectAdvertisingId() {
         guard let managers: Managers = currentManagers() else {
@@ -483,7 +488,7 @@ public final class Qonversion: @unchecked Sendable {
             return
         }
 
-        managers.deviceManager.collectAdvertisingId()
+        managers.deviceManager.collectAdvertisingId(userPropertiesManager: managers.userPropertiesManager)
     }
     
     /// Sets Qonversion defined user properties, like email or appsFlyer user ID.

@@ -19,7 +19,7 @@ final class HeadersBuilderTests: XCTestCase {
         super.setUp()
         deviceInfoCollector = MockDeviceInfoCollector()
         userDefaults = TestDefaults.makeIsolated()
-        builder = HeadersBuilder(apiKey: "test-key", sdkVersion: "7.0.0", deviceInfoCollector: deviceInfoCollector, userDefaults: userDefaults)
+        builder = HeadersBuilder(apiKey: "test-key", sdkVersion: SDKVersion.current, deviceInfoCollector: deviceInfoCollector, userDefaults: userDefaults)
     }
 
     override func tearDown() {
@@ -46,7 +46,7 @@ final class HeadersBuilderTests: XCTestCase {
         let request = builtRequest()
 
         XCTAssertEqual(request.value(forHTTPHeaderField: "Source"), "iOS")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "Source-Version"), "7.0.0")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Source-Version"), SDKVersion.current)
     }
 
     func testWrapperOverridesBothSourceHeaders() {
@@ -67,7 +67,7 @@ final class HeadersBuilderTests: XCTestCase {
         let request = builtRequest()
 
         XCTAssertEqual(request.value(forHTTPHeaderField: "Source"), "iOS")
-        XCTAssertEqual(request.value(forHTTPHeaderField: "Source-Version"), "7.0.0")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Source-Version"), SDKVersion.current)
     }
 
     func testEmptyDeviceValuesAreOmittedNotSentAsEmptyStrings() {

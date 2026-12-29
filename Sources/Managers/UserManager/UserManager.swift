@@ -38,6 +38,17 @@ actor UserManager: UserManagerInterface {
     /// call with a different id waits for it to settle and then runs its own.
     private var identifyInFlight: (id: UUID, externalId: String, task: Task<Qonversion.User, Error>)?
 
+    // A caller waiting for the current link to finish has not installed its
+    // own task yet. Purchases must not slip through this handoff.
+    private var queuedIdentifies = 0
+    private var handoffWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private func resumeHandoffWaiters() {
+        let waiters = handoffWaiters
+        handoffWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
     /// Bumped by logout: a pipeline or identity continuation that resumes
     /// after the bump belongs to the previous session and must not touch
     /// the state of the new one.
@@ -91,6 +102,9 @@ actor UserManager: UserManagerInterface {
             return user
         }
 
+        // Logout also invalidates callers queued behind another identify.
+        // They are not represented by identifyInFlight and cannot be canceled there.
+        let generation = sessionGeneration
         while let inFlight = identifyInFlight {
             if inFlight.externalId == externalId {
                 // A joiner leaves through the same public entry point as the
@@ -105,7 +119,11 @@ actor UserManager: UserManagerInterface {
             // The settled marker is cleared here as well — awaiting an
             // already-finished task may not suspend, and waiting for the
             // owner to clear it would livelock the actor.
+            queuedIdentifies += 1
             _ = try? await inFlight.task.value
+            guard generation == sessionGeneration else { throw QonversionError(type: .canceled) }
+            queuedIdentifies -= 1
+            resumeHandoffWaiters()
             if identifyInFlight?.id == inFlight.id {
                 identifyInFlight = nil
             }
@@ -118,11 +136,16 @@ actor UserManager: UserManagerInterface {
         // obtainUser must not slip in without the pending identity.
         let task: Task<Qonversion.User, Error>
         if existingUser() != nil && pipeline == nil {
-            task = Task { try await self.linkIdentity(externalId) }
+            task = Task {
+                guard generation == self.sessionGeneration else { throw CancellationError() }
+                return try await self.linkIdentity(externalId)
+            }
         } else {
             pendingIdentityExternalId = externalId
             task = Task {
+                guard generation == self.sessionGeneration else { throw CancellationError() }
                 let outcome: PipelineOutcome = try await self.runPipeline()
+                guard generation == self.sessionGeneration else { throw CancellationError() }
                 if let identityError: Error = outcome.identityError {
                     throw identityError
                 }
@@ -155,6 +178,8 @@ actor UserManager: UserManagerInterface {
         // pending) at logout time must never settle afterwards — even when
         // the uid has not moved yet, which is exactly the first-identify case.
         sessionGeneration += 1
+        queuedIdentifies = 0
+        resumeHandoffWaiters()
         identityRevision += 1
         pipeline?.cancel()
         pipeline = nil
@@ -221,7 +246,11 @@ actor UserManager: UserManagerInterface {
     /// settled — user-scoped requests (remote config) must not race a uid switch.
     func awaitUserStability() async throws {
         var identifyError: Error?
-        while let inFlight = identifyInFlight {
+        while identifyInFlight != nil || queuedIdentifies > 0 {
+            guard let inFlight = identifyInFlight else {
+                await withCheckedContinuation { handoffWaiters.append($0) }
+                continue
+            }
             do {
                 _ = try await inFlight.task.value
                 identifyError = nil
@@ -264,7 +293,7 @@ actor UserManager: UserManagerInterface {
             // persisted on the device. Failing a call that needs no network is
             // a regression the host feels as "who am I?" breaking offline.
             // The error surfaces only when nothing local exists.
-            // A cancelled fetch is not an outage: the SDK abandoned it because
+            // A canceled fetch is not an outage: the SDK abandoned it because
             // the user switched, so answering from the (now previous user's)
             // persisted record would be worse than failing.
             guard !error.isCancellation else { throw error.classifiedForPublicAPI }
@@ -292,7 +321,7 @@ actor UserManager: UserManagerInterface {
         return user.with(originalAppVersion: known)
     }
 
-    /// Cancellation reaches the SDK in more than one shape: a task cancelled
+    /// Cancellation reaches the SDK in more than one shape: a task canceled
     /// while suspended in URLSession surfaces as URLError(.cancelled), wrapped
     /// in the SDK error of the failing layer.
     private static func isCancellation(_ error: Error) -> Bool {
@@ -322,8 +351,9 @@ private extension UserManager {
             return PipelineOutcome(user: user, identityError: nil)
         }
 
+        let generation = sessionGeneration
         let task = Task<PipelineOutcome, Error> {
-            let generation: Int = self.sessionGeneration
+            guard generation == self.sessionGeneration else { throw CancellationError() }
             let registeredIdentity: String? = self.pendingIdentityExternalId
             let user: Qonversion.User
             if let existing: Qonversion.User = existingUser() {
@@ -391,7 +421,25 @@ private extension UserManager {
             }
         } else {
             try ensureSameSession(generation: generation, uid: currentUid)
-            let resultUid: String = try await userService.createIdentity(externalId: externalId, userId: currentUid)
+            let resultUid: String
+            do {
+                resultUid = try await userService.createIdentity(externalId: externalId, userId: currentUid)
+            } catch let error as QonversionError where error.apiCode == "user_already_converted" {
+                // v2 created a separate profile when switching directly to a new account.
+                // v4 needs a second request without the occupied UID. After logout the
+                // original installation UID may also still belong to the first account.
+                try ensureSameSession(generation: generation, uid: currentUid)
+                let linkedId = localStorage.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)
+                if let linkedId {
+                    guard linkedId != externalId else { throw error }
+                } else {
+                    guard currentUid == localStorage.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue) else {
+                        throw error
+                    }
+                }
+                resultUid = try await userService.createIdentity(externalId: externalId, userId: nil)
+                guard resultUid != currentUid else { throw error }
+            }
             try ensureSameSession(generation: generation, uid: currentUid)
             if resultUid != currentUid {
                 try await switchUser(to: resultUid, identityExternalId: externalId)

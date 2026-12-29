@@ -24,6 +24,8 @@ struct ProductsView: View {
                 } else {
                     List {
                         Section {
+                            LabeledCaption(label: "Purchase mode", value: ConfigurationManager.isAnalytics
+                                           ? "Analytics · StoreKit" : "Subscription Management · SDK")
                             ForEach(appState.products, id: \.qonversionId) { product in
                                 NavigationLink(destination: ProductDetailView(product: product)) {
                                     ProductRow(

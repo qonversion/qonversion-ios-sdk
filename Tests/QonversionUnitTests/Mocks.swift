@@ -148,6 +148,11 @@ final class MockRequestProcessor: RequestProcessorInterface {
 
     private(set) var pendingPurchases: [Request] = []
 
+    func enqueueRestore(_ request: Request) -> Bool {
+        pendingPurchases.append(request)
+        return true
+    }
+
     func enqueueForUserCreation(_ request: Request, trigger: RequestTrigger) {
         pendingPurchases.append(request)
     }
@@ -238,7 +243,12 @@ final class MockUserPropertiesManager: UserPropertiesManagerInterface {
         return userPropertiesResult
     }
 
-    func setUserProperty(key: Qonversion.UserPropertyKey, value: String) { }
+    private var propertyWrites: [String: String] = [:]
+    var writtenProperties: [String: String] { callsLock.withLock { propertyWrites } }
+
+    func setUserProperty(key: Qonversion.UserPropertyKey, value: String) {
+        callsLock.withLock { propertyWrites[key.rawValue] = value }
+    }
 
     func setCustomUserProperty(key: String, value: String) { }
 
@@ -674,7 +684,10 @@ final class MockStoreKit2Wrapper: StoreKitWrapperInterface {
 
     var productsError: Error?
 
+    var onProducts: (() async -> Void)?
+
     func products(for ids: [String]) async throws -> [StoreKit.Product] {
+        await onProducts?()
         if let productsError { throw productsError }
         return []
     }
@@ -876,13 +889,13 @@ final class MockUserService: UserServiceInterface {
 
     private let callsLock = NSLock()
     private var _identityCalls: [String] = []
-    private var _createIdentityCalls: [(externalId: String, userId: String)] = []
+    private var _createIdentityCalls: [(externalId: String, userId: String?)] = []
     private var _callLog: [String] = []
 
     var userCallsCount: Int { callLog.filter { $0 == "user" }.count }
     var createUserCallsCount: Int { callLog.filter { $0 == "createUser" }.count }
     var identityCalls: [String] { callsLock.withLock { _identityCalls } }
-    var createIdentityCalls: [(externalId: String, userId: String)] { callsLock.withLock { _createIdentityCalls } }
+    var createIdentityCalls: [(externalId: String, userId: String?)] { callsLock.withLock { _createIdentityCalls } }
     var callLog: [String] { callsLock.withLock { _callLog } }
 
     func user() async throws -> Qonversion.User {
@@ -916,14 +929,14 @@ final class MockUserService: UserServiceInterface {
         return identityLinkedUid
     }
 
-    func createIdentity(externalId: String, userId: String) async throws -> String {
+    func createIdentity(externalId: String, userId: String?) async throws -> String {
         callsLock.withLock {
             _createIdentityCalls.append((externalId, userId))
             _callLog.append("createIdentity")
         }
         await onCreateIdentity?()
         if let createIdentityError { throw createIdentityError }
-        return createIdentityResultUid ?? userId
+        return createIdentityResultUid ?? userId ?? ""
     }
 }
 
@@ -1045,6 +1058,14 @@ final class MockPurchasesService: PurchasesServiceInterface {
     private var _pendingPurchases: [(transaction: Qonversion.Transaction, userId: String, trigger: RequestTrigger)] = []
     var pendingPurchases: [(transaction: Qonversion.Transaction, userId: String, trigger: RequestTrigger)] {
         serviceStateLock.withLock { _pendingPurchases }
+    }
+
+    func enqueueRestore(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?) -> Bool {
+        guard let id = transaction.id, !id.isEmpty else { return false }
+        serviceStateLock.withLock {
+            _pendingPurchases.append((transaction, userId, .restore))
+        }
+        return true
     }
 
     func enqueueForUserCreation(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger) {

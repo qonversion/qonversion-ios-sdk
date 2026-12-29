@@ -844,6 +844,38 @@ final class EntitiesDecodingTests: XCTestCase {
 
     // MARK: - Product
 
+    func testProductCategoryGroupsBothSubscriptionTypesAndBothOneTimeTypes() {
+        typealias Category = Qonversion.Product.ProductCategory
+        XCTAssertEqual(Category(type: .autoRenewable), .subscription)
+        XCTAssertEqual(Category(type: .nonRenewable), .subscription)
+        XCTAssertEqual(Category(type: .consumable), .inApp)
+        XCTAssertEqual(Category(type: .nonConsumable), .inApp)
+    }
+
+    func testProductOfferFlagsDescribeOnlyTheConfiguredIntroductoryPaymentMode() {
+        var product = Qonversion.Product(qonversionId: "main", storeId: "com.app.main")
+        let week = Qonversion.Product.SubscriptionPeriod(unit: .week, value: 1)
+        typealias Mode = Qonversion.Product.SubscriptionOffer.PaymentMode
+        let promo = Qonversion.Product.SubscriptionOffer(id: "promo", type: .promotional, price: 0,
+            displayPrice: "$0", period: week, periodCount: 1, paymentMode: .freeTrial)
+        for mode: Mode? in [nil, .unknown, .freeTrial, .payAsYouGo, .payUpFront] {
+            let intro = mode.map {
+                Qonversion.Product.SubscriptionOffer(id: nil, type: .introductory, price: $0 == .freeTrial ? 0 : 1,
+                    displayPrice: $0 == .freeTrial ? "$0" : "$1", period: week, periodCount: 1, paymentMode: $0)
+            }
+            product.subscription = .init(subscriptionGroupId: "group", subscriptionPeriod: .init(unit: .month, value: 1),
+                                         introductoryOffer: intro, promotionalOffers: [promo])
+            XCTAssertEqual(product.hasTrialOffer, mode == .freeTrial)
+            XCTAssertEqual(product.hasIntroOffer, mode == .payAsYouGo || mode == .payUpFront)
+            if mode == .freeTrial {
+                XCTAssertEqual(product.trialPeriod?.unit, .week)
+                XCTAssertEqual(product.trialPeriod?.value, 1)
+            } else {
+                XCTAssertNil(product.trialPeriod)
+            }
+        }
+    }
+
     func testProductDecodingUsesV4Keys() throws {
         // v4 wire keys: id / apple_product_id; extra fields are ignored and the
         // store product stays unlinked.
@@ -856,7 +888,10 @@ final class EntitiesDecodingTests: XCTestCase {
         XCTAssertFalse(product.isStoreProductLinked)
         XCTAssertNil(product.displayName)
         XCTAssertNil(product.price)
-        XCTAssertFalse(product.isStoreProductLinked)
+        XCTAssertEqual(product.category, .unknown)
+        XCTAssertFalse(product.hasTrialOffer)
+        XCTAssertFalse(product.hasIntroOffer)
+        XCTAssertNil(product.trialPeriod)
     }
 
     func testProductIgnoresAnOfferingIdOnTheWire() throws {

@@ -11,6 +11,9 @@ protocol RequestProcessorInterface {
 
     func enqueueForUserCreation(_ request: Request, trigger: RequestTrigger)
 
+    /// True only when the restore is retained for replay without a live POST.
+    func enqueueRestore(_ request: Request) -> Bool
+
     /// Resends requests that failed on transport in previous sessions.
     @discardableResult
     func processStoredRequests() -> Task<Void, Never>?

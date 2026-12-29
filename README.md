@@ -41,7 +41,7 @@ The flow: the app buys a store product → the SDK reports the purchase to Qonve
 
 ### Installation
 
-The SDK is distributed via Swift Package Manager only.
+SDK 7 is available through Swift Package Manager. For an existing 5.x or 6.x app, follow the [migration guide](docs/MIGRATION.md) before changing the version requirement.
 
 In Xcode: **File → Add Package Dependencies…**, paste the repository URL and add the `Qonversion` library to your app target:
 
@@ -53,7 +53,7 @@ Or in `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/qonversion/qonversion-ios-sdk", from: "6.0.0")
+    .package(url: "https://github.com/qonversion/qonversion-ios-sdk", from: "7.0.0")
 ],
 targets: [
     .target(name: "YourApp", dependencies: [
@@ -70,7 +70,7 @@ Initialize the SDK once, as early as possible on app launch — `application(_:d
 import Qonversion
 
 let configuration = Qonversion.Configuration(
-    apiKey: "YOUR_PROJECT_KEY",          // Qonversion Dashboard → Settings
+    projectKey: "YOUR_PROJECT_KEY",          // Qonversion Dashboard → Settings
     launchMode: .subscriptionManagement
 )
 Qonversion.initialize(with: configuration)
@@ -84,7 +84,7 @@ All configuration options:
 
 ```swift
 let configuration = Qonversion.Configuration(
-    apiKey: "YOUR_PROJECT_KEY",
+    projectKey: "YOUR_PROJECT_KEY",
     launchMode: .subscriptionManagement,
     proxyURL: "your.proxy.domain",       // optional
     entitlementsCacheLifetime: .month,   // default .month
@@ -124,20 +124,23 @@ Every install starts as an anonymous Qonversion user (`QON_...`). After your own
 let user = try await Qonversion.shared.identify("your_user_id")
 ```
 
-Two outcomes, both handled for you:
+Call `identify` directly to switch accounts. No intermediate `logout()` is required.
 
-- the id is new → it links to the current anonymous user, purchases made before sign-in stay with the account;
-- the id is already linked to another Qonversion user (sign-in on a second device) → the SDK switches to that user and drops every user-scoped cache, so entitlements and remote configs are re-fetched for the right account.
+- A new ID links to the current anonymous user. Purchases made before sign-in stay with that account.
+- If the current profile already belongs to another account, the SDK requests a separate profile for the new ID.
+- An existing ID switches to its linked profile. A profile change clears user-scoped caches so entitlements and remote configs can reload for the right account.
 
 ```swift
-await Qonversion.shared.logout()   // back to a fresh anonymous user; await it before the next identify
+await Qonversion.shared.logout()   // Return to the original user ID for this installation.
 
 let user = try await Qonversion.shared.userInfo()
 // user.id — the Qonversion user id (pass to support, find in the CRM)
 // user.identityId — your id if the user is identified
 ```
 
-Installs updated from the previous production SDK keep their Qonversion user automatically — the stored uid is migrated on first launch, no code needed.
+If you linked a new ID, the Qonversion user ID can stay the same after logout. If you switched to an existing account, logout restores the original installation ID. Use `logout()` for explicit sign-out. Wait for `identify` to succeed before showing the next account’s access.
+
+Upgrades from 6.x keep the stored Qonversion user ID. Reuse the same project key and any custom UserDefaults suite.
 
 ### Products
 
@@ -171,16 +174,20 @@ for product in products {
 
 ### Trial and intro eligibility
 
-Show "Start your free trial" only to users who will actually get one. The eligibility itself is decided on the device by StoreKit 2 (subscription group history); the SDK only needs your product catalog to map a Qonversion id to a store id, and serves that from its cache whenever it has one. A catalog it cannot resolve at all makes the call answer `.unknown` — it never fails:
+StoreKit checks eligibility for both free trials and paid introductory offers. Show a free trial only when the product has a trial and the user is eligible. If the catalog or StoreKit cannot provide an answer, the status is `.unknown`.
 
 ```swift
-let eligibility = try await Qonversion.shared.checkTrialIntroEligibility(["pro_monthly", "pro_annual"])
-
-switch eligibility["pro_monthly"] {
-case .eligible:                 break // show the trial CTA
-case .ineligible:               break // trial already consumed — show the regular price
-case .nonIntroOrTrialProduct:   break // no intro offer configured
-case .unknown, .none:           break // the store did not answer, or the id is not in your catalog
+let products = try await Qonversion.shared.products()
+if let product = products.first(where: { $0.qonversionId == "pro_monthly" }) {
+    let eligibility = try await Qonversion.shared.checkTrialIntroEligibility([product.qonversionId])
+    switch eligibility[product.qonversionId] {
+    case .eligible where product.hasTrialOffer:
+        print("Start your free trial")
+    case .eligible where product.hasIntroOffer:
+        print("See introductory pricing")
+    default:
+        print(product.displayPrice ?? "View subscription")
+    }
 }
 ```
 
@@ -194,14 +201,14 @@ result.transaction                            // the verified store transaction
 result.entitlements["premium"]?.active        // access right after the purchase
 ```
 
-The transaction is finished **only after Qonversion confirms the purchase** — an unreported purchase is never lost. A user cancellation and a pending purchase (Ask to Buy, SCA) surface as typed errors — react precisely instead of showing a generic failure:
+In Subscription Management mode, the SDK finishes the transaction **only after Qonversion confirms the purchase**. In Analytics mode, your app owns completion. Handle cancellations and pending purchases separately.
 
 ```swift
 do {
     let result = try await Qonversion.shared.purchase(product)
 } catch let error as QonversionError {
     switch error.type {
-    case .purchaseCancelled: break     // the user changed their mind — not a failure
+    case .purchaseCanceled: break     // the user changed their mind — not a failure
     case .purchasePending: break       // completes later via deferredPurchases
     default: showError(error.message)  // error.error carries the underlying failure
     }
@@ -255,7 +262,9 @@ let offer = try await Qonversion.shared.getPromotionalOffer(for: product, discou
 let options = Qonversion.PurchaseOptions(promoOffer: offer, appAccountToken: token)
 ```
 
-**If Qonversion is unreachable at purchase time**, the purchase still succeeds: entitlements are calculated on the device, the report is queued and re-sent on the next launch, and the transaction stays unfinished until the backend confirms it. You never lose a sale to a network hiccup.
+**First launch without a connection.** Both `purchase()` and `restore()` require a Qonversion user. If the SDK cannot create or load one, these calls throw before contacting StoreKit. Retry when connectivity returns.
+
+**After StoreKit accepts a purchase.** If the report fails because of a connection error or HTTP 503, the SDK can calculate entitlements locally and retry the report on a later launch. HTTP 429 delays reporting and does not unlock new access. A local grant does not confirm delivery. If the app never runs again, the SDK cannot guarantee delivery.
 
 ### Checking access
 
@@ -277,7 +286,7 @@ Call it as often as you need — on every screen, on every appearance. A backend
 | `startedDate` / `expirationDate` | Period bounds; `expirationDate == nil` means lifetime access. |
 | `productId` | The Qonversion product that granted the access. |
 
-**Offline behavior.** When Qonversion is unreachable (5xx / connection issues), entitlements are calculated locally from StoreKit data, the persisted cache (see `entitlementsCacheLifetime`) and the product → entitlements mapping — access checks keep working through outages. For the very first launch without a network connection, bundle a `qonversion_ios_fallbacks.json` file into the app:
+**Offline access checks.** If Qonversion is unreachable, `checkEntitlements()` can use valid cached access or calculate access from verified StoreKit purchases and the product-to-entitlement mapping. When neither source can provide an answer, the check can throw. Bundling `qonversion_ios_fallbacks.json` supplies the mapping even on the first launch. It does not create a backend user.
 
 ```json
 {
@@ -327,16 +336,20 @@ Task {
         // (delivered on iOS 16.4+ and macOS 14.4+; a known gap on
         // iOS 15.0-16.3. StoreKit has no promoted purchases on
         // watchOS, tvOS or visionOS: there the stream finishes at once);
-        // call purchase() now, or keep the intent and trigger it
+        // On iOS 18+ and macOS 15+, intent.purchase() applies the App Store
+        // win-back offer unless you explicitly pass a different offer.
+        // Call purchase() now, or keep the intent and trigger it
         // when the app is ready (e.g. after onboarding)
         let result = try await intent.purchase()
     }
 }
 ```
 
-`deferredPurchases` and `promoPurchaseIntents` carry events you act on, so each one is delivered exactly once. An event produced while your loop is running reaches every stream being iterated at that moment; an event produced with nobody listening waits — with no deadline — and goes to the next stream alone, so subscribing late (after onboarding) is safe and a screen that re-appears never grants the same purchase twice. Keep one long-lived loop per event stream, and build the stream where you consume it: a stream you create and drop without iterating counts as having taken what was waiting. A deferred purchase nobody received before the app was terminated comes back on a later launch while its transaction is still unfinished.
+Keep one long-lived consumer per event stream. Both `deferredPurchases` and `promoPurchaseIntents` broadcast live events to all active subscribers. Events with no subscriber wait in memory for the next one. If a reader exits early, unread events that no other subscriber has received become available again.
 
-`entitlementsUpdates` is the exception: it carries access-state snapshots, so the latest one stays readable by every stream you create afterwards.
+Deduplicate deliveries by transaction ID and persist fulfilled purchases. The in-memory buffer disappears when the process exits. StoreKit may redeliver unfinished transactions on a later launch.
+
+`entitlementsUpdates` carries access snapshots. New subscribers can read the latest buffered snapshot.
 
 ### Restore and historical data
 
@@ -344,13 +357,13 @@ Task {
 let entitlements = try await Qonversion.shared.restore()
 ```
 
-Restore syncs the user's App Store purchases with Qonversion and returns the resulting entitlements. If the purchases turn out to belong to another Qonversion user, the SDK switches to that user — the same account ends up with the access on every device. If the App Store is unreachable but Qonversion knows the user's entitlements, they are returned instead of an error.
+Restore syncs App Store purchases for the current Qonversion user and returns the resulting entitlements. Restore and history sync keep the current profile. If the App Store is unreachable, the SDK can return existing entitlements. Use [`restoreWithResult()`](docs/MIGRATION.md#detailed-restore-results) to inspect individual reporting failures.
 
 ```swift
 Qonversion.shared.syncHistoricalData()
 ```
 
-Call it once after the first launch of the app version that integrates the SDK — it reports the user's past transactions so existing subscribers appear in the analytics with their real history. The SDK guarantees it runs at most once per install.
+Call it once after the first launch of the app version that integrates the SDK — it reports the user's past transactions so existing subscribers appear in the analytics with their real history. After a successful sync, later calls on the same install do nothing. Failed syncs can be retried.
 
 ### Analytics mode
 
@@ -409,6 +422,8 @@ Choose one core product when adding the package:
 
 The framework target in this repository’s `Qonversion.xcodeproj` includes the IDFA provider. To omit it in Xcode, select `QonversionNoIdfa` when adding the Swift package.
 
+The Sample requests tracking permission when you tap **More → Other → Collect Advertising ID**. Its launch option only reads the ID after authorization. Include `NSUserTrackingUsageDescription` in your app when requesting permission. A simulator can return an all-zero identifier even after authorization.
+
 Apple Search Ads attribution uses AdServices and works with both products.
 
 ### Remote config
@@ -417,7 +432,7 @@ Remote config delivers JSON payloads controlled from the Dashboard and powers A/
 
 ```swift
 let remoteConfig = try await Qonversion.shared.remoteConfig()
-let paywallTitle = remoteConfig.payload["paywall_title"] as? String
+let paywallTitle = remoteConfig.payload?["paywall_title"] as? String
 
 // scoped by context key, e.g. per screen
 let onboardingConfig = try await Qonversion.shared.remoteConfig(contextKey: "onboarding")

@@ -33,11 +33,13 @@ protocol PurchasesManagerInterface: AnyObject {
     @discardableResult
     func purchase(_ product: Qonversion.Product, options: Qonversion.PurchaseOptions?) async throws -> Qonversion.PurchaseResult
 
-    /// Restores the user's purchases: syncs with the store, reports the
-    /// latest transaction of every product and returns the entitlements.
+    /// Restores the user's purchases: syncs with the store, reports each
+    /// subscription chain/product pair and each one-time purchase and returns the entitlements.
     /// When the backend is unreachable, entitlements are calculated locally.
     @discardableResult
     func restore() async throws -> [String: Qonversion.Entitlement]
+
+    func restoreWithResult() async throws -> Qonversion.RestoreResult
 
     /// Requests a backend-signed promotional offer for the product's discount;
     /// pass the result via ``Qonversion/Qonversion/PurchaseOptions/promoOffer``,
@@ -73,7 +75,7 @@ protocol PurchasesManagerInterface: AnyObject {
     @discardableResult
     func handle(transactions: [Qonversion.Transaction]) async -> Bool
 
-    /// Reports the historical store transactions (latest per product) to the
+    /// Reports the historical store transactions to the
     /// backend once per install. Never finishes them and never triggers the
     /// App Store sign-in prompt.
     @discardableResult

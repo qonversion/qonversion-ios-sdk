@@ -93,6 +93,14 @@ struct UserView: View {
 
             propertyKeyPicker
 
+            if let properties = appState.userProperties {
+                let selected = selectedPropertyKey == .custom
+                    ? properties.property(for: customPropertyKey)
+                    : properties.definedProperty(for: selectedPropertyKey)
+                Text("Loaded value: \(selected?.value ?? "Not set")")
+                    .font(.caption)
+            }
+
             TextField("Property Value", text: $propertyValue)
                 .textFieldStyle(.roundedBorder)
 

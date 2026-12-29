@@ -328,7 +328,7 @@ final class LegacyArchivedEntitlement: NSObject, NSCoding {
     }
 
     /// QONEntitlementRenewState: nonRenewable -1, unknown 0, willRenew 1,
-    /// cancelled 2, billingIssue 3.
+    /// canceled 2, billingIssue 3.
     static func renewState(from raw: Int) -> Qonversion.Entitlement.RenewState {
         switch raw {
         case -1:

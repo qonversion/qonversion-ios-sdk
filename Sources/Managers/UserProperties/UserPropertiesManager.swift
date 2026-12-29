@@ -690,7 +690,7 @@ extension UserPropertiesManager {
         defer { stateLock.unlock() }
         sendingInFlight = nil
 
-        // The incoming user's timer may have fired while this cancelled post
+        // The incoming user's timer may have fired while this canceled post
         // still held the slot. Same-user posts own their own retry budget.
         if generation != identityGeneration, sendingTask == nil, !propertiesStorage.all().isEmpty {
             scheduleSendingPropertiesLocked(withDelay: sendPropertiesRetryDelay)

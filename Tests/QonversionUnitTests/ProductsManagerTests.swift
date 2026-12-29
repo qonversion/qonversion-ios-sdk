@@ -222,6 +222,24 @@ final class ProductsManagerTests: XCTestCase {
         XCTAssertEqual(storeKitFacade.requestedProductIds.count, 1)
     }
 
+    func testFacadeStorefrontChangeNeverReusesExpiredEnrichment() async throws {
+        var old = makeProduct()
+        old.subscription = .init(subscriptionGroupId: "old-store", subscriptionPeriod: .init(unit: .month, value: 1))
+        manager.loadedProducts = [old]
+        clock.advance(60)
+        productsService.productsResult = [makeProduct()]
+        storeKitFacade.productsError = StoreKitFacade.StorefrontChanged()
+
+        let result = try await manager.products()
+        XCTAssertEqual(result.first?.storeId, old.storeId)
+        XCTAssertNil(result.first?.subscription)
+
+        productsService.error = MockError.stubbed
+        let offline = try await manager.products()
+        XCTAssertEqual(offline.first?.storeId, old.storeId)
+        XCTAssertNil(offline.first?.subscription)
+    }
+
     func testCatalogAndPermissionsExpireAtTheSameElapsedTimeBoundary() async throws {
         productsService.productsResult = [makeProduct(qonversionId: "old")]
         productsService.productPermissionsResult = ["old": ["premium"]]
@@ -933,6 +951,24 @@ final class ProductsManagerTests: XCTestCase {
         XCTAssertNil(localStorage.data(forKey: productsKey), "the previous user's catalog must not be persisted for the new one")
     }
 
+    func testUserSwitchAloneKeepsStorefrontInformationForTheOriginalCaller() async throws {
+        var product = makeProduct()
+        product.subscription = .init(subscriptionGroupId: "same-store", subscriptionPeriod: .init(unit: .month, value: 1))
+        productsService.productsResult = [product]
+        let gate = CacheTestGate()
+        productsService.onProducts = { await gate.wait() }
+        async let pending = manager.products()
+        defer { gate.open() }
+        try await gate.requireArrivals()
+        manager.userDidChange()
+        gate.open()
+
+        let result = try await pending
+        XCTAssertEqual(result.first?.subscription?.subscriptionGroupId, "same-store")
+        XCTAssertTrue(manager.loadedProducts.isEmpty)
+        XCTAssertNil(localStorage.data(forKey: productsKey))
+    }
+
     func testUserDidChangeInvalidatesTheInFlightProductsTask() async throws {
         productsService.productsResult = [makeProduct()]
         let gate = CacheTestGate()
@@ -1045,7 +1081,9 @@ final class ProductsStorefrontTests: XCTestCase {
         // offers belong to the old storefront and must never land in the cache
         // the change just dropped.
         let gate = CacheTestGate()
-        productsService.productsResult = [Qonversion.Product(qonversionId: "q", storeId: "s")]
+        var old = Qonversion.Product(qonversionId: "q", storeId: "s")
+        old.subscription = .init(subscriptionGroupId: "old-store", subscriptionPeriod: .init(unit: .month, value: 1))
+        productsService.productsResult = [old]
         productsService.onProducts = { await gate.wait() }
         manager.startObservingStorefrontChanges()
         try await requireCacheCheckpoint { self.storeKitFacade.hasStorefrontSubscriber }
@@ -1058,7 +1096,9 @@ final class ProductsStorefrontTests: XCTestCase {
         storeKitFacade.emitStorefrontChange()
         try await requireCacheCheckpoint { self.manager.loadedProducts.isEmpty }
         gate.open()
-        _ = try? await loading
+        let catalog = try await loading
+        XCTAssertEqual(catalog.map(\.qonversionId), ["q"])
+        XCTAssertNil(catalog.first?.subscription, "the current caller must not receive the old offers")
 
         XCTAssertTrue(manager.loadedProducts.isEmpty, "the pre-change catalog must not be cached for the new storefront")
     }

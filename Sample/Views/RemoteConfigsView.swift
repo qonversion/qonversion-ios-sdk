@@ -13,6 +13,7 @@ struct RemoteConfigsView: View {
     @EnvironmentObject var appState: AppState
 
     @State private var contextKeys = ""
+    @State private var includeEmptyContextKey = true
     @State private var singleContextKey = ""
     @State private var experimentId = ""
     @State private var groupId = ""
@@ -38,20 +39,42 @@ struct RemoteConfigsView: View {
         .messageAlerts()
     }
 
+    private var requestedKeys: [String] {
+        contextKeys.split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
     private var listSection: some View {
         Card(title: "Remote Config List") {
             TextField("Context Keys (comma-separated)", text: $contextKeys)
                 .textFieldStyle(.roundedBorder)
                 .autocapitalization(.none)
+                .disableAutocorrection(true)
+
+            if requestedKeys.isEmpty {
+                Text("Leave this field empty to load all configs, including the default.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else {
+                Toggle("Include Empty Context Key", isOn: $includeEmptyContextKey)
+            }
 
             ActionButton(title: "Get Remote Config List", color: .blue) {
+                let keys = requestedKeys
+                let includeEmpty = includeEmptyContextKey
                 Task {
-                    let keys: [String]? = contextKeys.isEmpty
-                        ? nil
-                        : contextKeys.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-                    await appState.loadRemoteConfigList(contextKeys: keys)
+                    await appState.loadRemoteConfigList(
+                        contextKeys: keys.isEmpty ? nil : keys,
+                        includeEmptyContextKey: includeEmpty
+                    )
                 }
             }
+
+            Button("Invalidate Remote Config Cache") {
+                appState.invalidateRemoteConfigsCache()
+            }
+            .disabled(appState.isLoading)
         }
     }
 
@@ -60,6 +83,14 @@ struct RemoteConfigsView: View {
             TextField("Context Key (optional)", text: $singleContextKey)
                 .textFieldStyle(.roundedBorder)
                 .autocapitalization(.none)
+
+            if let list = appState.remoteConfigList {
+                let match = singleContextKey.isEmpty
+                    ? list.remoteConfigForEmptyContextKey()
+                    : list.remoteConfig(for: singleContextKey)
+                Text("In loaded list: \(match?.source?.name ?? "No match")")
+                    .font(.caption)
+            }
 
             ActionButton(title: "Get Remote Config", color: .purple) {
                 Task {
@@ -99,8 +130,6 @@ struct RemoteConfigsView: View {
         }
     }
 
-    /// New in this SDK: a user can be pinned to a remote configuration the same
-    /// way they are pinned to an experiment group.
     private var remoteConfigurationSection: some View {
         Card(title: "Remote Configuration Assignment") {
             TextField("Remote Configuration ID", text: $remoteConfigurationId)
@@ -176,7 +205,7 @@ struct RemoteConfigCard: View {
                 withAnimation { isExpanded.toggle() }
             } label: {
                 HStack {
-                    Text("Context Key: \(config.source?.contextKey ?? "empty")")
+                    Text(config.source == nil ? "No source" : "Context Key: \(config.source?.contextKey ?? "empty")")
                         .font(.subheadline)
                         .fontWeight(.medium)
                         .foregroundColor(.primary)
@@ -190,11 +219,17 @@ struct RemoteConfigCard: View {
                 Divider()
 
                 VStack(alignment: .leading, spacing: 4) {
+                    DetailRow(label: "Source ID", value: config.source?.identifier ?? "N/A")
                     DetailRow(label: "Source Name", value: config.source?.name ?? "N/A")
                     DetailRow(label: "Source Type", value: config.source?.type.rawValue ?? "N/A")
                     DetailRow(label: "Assignment", value: config.source?.assignmentType.rawValue ?? "N/A")
                     DetailRow(label: "Experiment ID", value: config.experiment?.identifier ?? "N/A")
                     DetailRow(label: "Experiment Name", value: config.experiment?.name ?? "N/A")
+                    if let group = config.experiment?.group {
+                        DetailRow(label: "Group ID", value: group.identifier)
+                        DetailRow(label: "Group Name", value: group.name)
+                        DetailRow(label: "Group Type", value: group.type.rawValue)
+                    }
 
                     if let payload: [String: Any] = config.payload {
                         Text("Payload:")

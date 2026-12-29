@@ -39,7 +39,7 @@ class HeadersBuilder: HeadersBuilderInterface, @unchecked Sendable {
         addNonEmpty(device.appVersion, header: .appVersion, to: &request)
         addNonEmpty(device.country, header: .country, to: &request)
         addNonEmpty(device.language, header: .userLocale, to: &request)
-        let (source, sourceVersion) = resolvedSource()
+        let (source, sourceVersion) = Self.resolvedSource(sdkVersion: sdkVersion, userDefaults: userDefaults)
         request.addValue(source, forHTTPHeaderField: Header.source.rawValue)
         request.addValue(sourceVersion, forHTTPHeaderField: Header.sourceVersion.rawValue)
         request.addValue(device.osName, forHTTPHeaderField: Header.platform.rawValue)
@@ -51,7 +51,7 @@ class HeadersBuilder: HeadersBuilderInterface, @unchecked Sendable {
     /// key, so on installs upgraded from it a version override without a
     /// source override is a leftover, not a wrapper — it must be ignored or
     /// the backend would see the old native version forever.
-    private func resolvedSource() -> (source: String, sourceVersion: String) {
+    static func resolvedSource(sdkVersion: String, userDefaults: UserDefaults) -> (source: String, sourceVersion: String) {
         guard let sourceOverride: String = userDefaults.string(forKey: SourceOverrideKeys.source.rawValue) else {
             return ("iOS", sdkVersion)
         }

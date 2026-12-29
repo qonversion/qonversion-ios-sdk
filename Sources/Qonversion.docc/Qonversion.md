@@ -12,7 +12,7 @@ In-app subscription monetization: implement subscriptions and grow your app's re
 
 ```swift
 let configuration = Qonversion.Configuration(
-    apiKey: "YOUR_PROJECT_KEY",
+    projectKey: "YOUR_PROJECT_KEY",
     launchMode: .subscriptionManagement
 )
 Qonversion.initialize(with: configuration)
@@ -46,6 +46,7 @@ The API is async/await-first. Purchases run natively on StoreKit 2; transactions
 - ``Qonversion/Qonversion/getPromotionalOffer(for:discountId:)``
 - ``Qonversion/Qonversion/checkTrialIntroEligibility(_:)``
 - ``Qonversion/Qonversion/restore()``
+- ``Qonversion/Qonversion/restoreWithResult()``
 - ``Qonversion/Qonversion/syncHistoricalData()``
 - ``Qonversion/Qonversion/Product``
 - ``Qonversion/Qonversion/PurchaseOptions``

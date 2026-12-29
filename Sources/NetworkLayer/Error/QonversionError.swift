@@ -8,7 +8,7 @@
 import Foundation
 
 /// The error type of every failure the SDK throws. Switch on ``type`` to
-/// react precisely — e.g. a cancelled purchase, a pending Ask to Buy
+/// react precisely — e.g. a canceled purchase, a pending Ask to Buy
 /// purchase and a network failure deserve different paywall UX.
 // @unchecked: additionalInfo carries plist-like values only.
 public struct QonversionError: Error, @unchecked Sendable {
@@ -66,7 +66,7 @@ extension QonversionError: LocalizedError {
 
 extension Error {
 
-    /// Cancellation reaches the SDK in more than one shape: a task cancelled
+    /// Cancellation reaches the SDK in more than one shape: a task canceled
     /// while suspended in URLSession surfaces as `URLError(.cancelled)`,
     /// wrapped in the SDK error of whichever layer failed, while the SDK's own
     /// generation guards throw `CancellationError` directly.
@@ -74,7 +74,7 @@ extension Error {
         if self is CancellationError { return true }
         if let urlError = self as? URLError, urlError.code == .cancelled { return true }
         if let qonversionError = self as? QonversionError {
-            if qonversionError.type == .cancelled { return true }
+            if qonversionError.type == .canceled { return true }
             if let underlying: Error = qonversionError.error {
                 return underlying.isCancellation
             }
@@ -121,21 +121,22 @@ extension Error {
             && statusCode != ResponseCode.notFound.rawValue
     }
 
-    /// The backend refused the PURCHASE, not the request that carried it: a
-    /// fraud verdict or a payload its validation could never accept. No client
-    /// version reports such a transaction successfully, so the SDK may finish
-    /// it — which destroys the store's only copy.
-    ///
-    /// A bare 400 (`invalid_data`, `invalid_request`) and every unmapped 4xx
-    /// stay out: they say the SDK built the body wrong, and a fixed client
-    /// reports the very same purchase successfully.
+    /// These v4 responses stop automatic delivery for this UID without
+    /// acknowledging the payment. Explicit restore is a separate operation.
+    var blocksAutomaticPurchaseReport: Bool {
+        guard backendStatusCode == 422, let code = (self as? QonversionError)?.apiCode else { return false }
+        return code == "invalid_transaction" || code == "restore_required"
+    }
+
+    /// Legacy validation errors stop automatic reporting, but they never
+    /// authorize finish. purchase_fraud may mean Apple data is not ready yet.
     var isUnacceptablePurchase: Bool {
         guard isRejectedByBackend, let qonversionError = self as? QonversionError else { return false }
         // The verdict travels in the API code, which survives the wrapping the
         // layers above add; their own `type` describes the operation instead.
         guard let verdict: QonversionErrorType = QonversionErrorType(apiCode: qonversionError.apiCode) else { return false }
 
-        return verdict == .fraudPurchase || verdict == .receiptValidationError
+        return verdict == .receiptValidationError
     }
 
     /// What a public API is allowed to throw. Every public entry point
@@ -146,8 +147,8 @@ extension Error {
     var classifiedForPublicAPI: Error {
         guard isCancellation else { return self }
         // Already named for what it is; re-wrapping would only nest messages.
-        if let qonversionError = self as? QonversionError, qonversionError.type == .cancelled { return self }
+        if let qonversionError = self as? QonversionError, qonversionError.type == .canceled { return self }
 
-        return QonversionError(type: .cancelled, message: nil, error: self)
+        return QonversionError(type: .canceled, message: nil, error: self)
     }
 }

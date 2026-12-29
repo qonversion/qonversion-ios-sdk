@@ -6,14 +6,9 @@
 //
 
 import Foundation
+import Qonversion
 
-/// Where the sample points itself. Both values are read once at launch, so a
-/// change only takes effect after a restart — see HomeView's hidden dialog
-/// (tap the logo five times).
-///
-/// Keeping them in UserDefaults rather than in source is what lets the same
-/// build be aimed at production, at staging or at a local stack without
-/// editing a file that would then have to be kept out of a commit.
+/// Settings selected on Home are applied on the next launch.
 enum ConfigurationManager {
 
     private static let projectKeyKey = "project_key"
@@ -22,6 +17,36 @@ enum ConfigurationManager {
     static let defaultProjectKey = "PV77YHL7qnGvsdmpTs7gimsxUvY-Znl2"
 
     private static var userDefaults: UserDefaults { .standard }
+
+    struct Options: Codable {
+        var analytics = false
+        // Older saved options have no sandbox setting.
+        var sandbox: Bool?
+        var cache = "Month"
+        var logLevel = Qonversion.LogLevel.verbose.rawValue
+        var collectIDFA = true
+        var separateStorage = false
+
+        static let lifetimes: [(String, Qonversion.EntitlementsCacheLifetime)] = [
+            ("Week", .week), ("Two weeks", .twoWeeks), ("Month", .month),
+            ("Two months", .twoMonths), ("Three months", .threeMonths),
+            ("Six months", .sixMonths), ("Year", .year), ("Unlimited", .unlimited)
+        ]
+
+        var lifetime: Qonversion.EntitlementsCacheLifetime {
+            Self.lifetimes.first { $0.0 == cache }?.1 ?? .month
+        }
+    }
+
+    private static let optionsKey = "sample.launchOptions"
+    static let options: Options = {
+        guard let data = userDefaults.data(forKey: optionsKey),
+              let stored = try? JSONDecoder().decode(Options.self, from: data) else { return Options() }
+        return stored
+    }()
+
+    static var isSandbox: Bool { options.sandbox == true || getProjectKey().hasPrefix("test_") }
+    static var isAnalytics: Bool { options.analytics }
 
     static func getProjectKey() -> String {
         guard let stored: String = userDefaults.string(forKey: projectKeyKey), !stored.isEmpty else {
@@ -36,7 +61,8 @@ enum ConfigurationManager {
         return userDefaults.string(forKey: apiUrlKey)
     }
 
-    static func storeConfiguration(projectKey: String, apiUrl: String?) {
+    static func storeConfiguration(projectKey: String, apiUrl: String?, options: Options) {
+        userDefaults.set(try? JSONEncoder().encode(options), forKey: optionsKey)
         if projectKey.isEmpty {
             userDefaults.removeObject(forKey: projectKeyKey)
         } else {
@@ -51,6 +77,7 @@ enum ConfigurationManager {
     }
 
     static func resetConfiguration() {
+        userDefaults.removeObject(forKey: optionsKey)
         userDefaults.removeObject(forKey: projectKeyKey)
         userDefaults.removeObject(forKey: apiUrlKey)
     }

@@ -99,7 +99,7 @@ final class ContractWorld {
         // with it. Passing the string straight to the assembly skips that step
         // and every request goes to a URL no route can match.
         let configuration = Qonversion.Configuration(
-            apiKey: environment.apiKey,
+            projectKey: environment.apiKey,
             launchMode: launchMode,
             proxyURL: environment.baseURL,
             userDefaults: suite
