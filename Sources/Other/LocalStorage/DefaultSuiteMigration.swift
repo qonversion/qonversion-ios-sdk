@@ -55,7 +55,17 @@ final class DefaultSuiteMigration {
             // the project and UID before publishing user state, and copy the
             // rest of the account before UserService can seed a new identity.
             let allowed = Set(keys)
-            let identity = identityKeys.filter(allowed.contains)
+            // Preserve the logout target and external identity before the
+            // archive step can fail. The legacy UID starts that step below.
+            let identity = [
+                SDKStorageKeys.apiKey,
+                UserServiceStorageKeys.userIdKey.rawValue,
+                UserServiceStorageKeys.originalUserIdKey.rawValue,
+                UserServiceStorageKeys.externalIdentityKey.rawValue,
+                "com.qonversion.keys.originalUserID",
+                "com.qonversion.keys.identityUserID",
+                LegacyDefaults.userIdKey
+            ].filter(allowed.contains)
             let queues = allowed.filter { $0.hasPrefix(SDKStorageKeys.requests(forApiKey: "")) }
             // Copy the dedicated archive directly after the mixed one so
             // an unrelated preference cannot interrupt payment migration.

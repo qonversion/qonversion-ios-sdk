@@ -577,6 +577,8 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
             let raw = try archive([request("paid", product: "coins"), request("other", product: "coins", uid: "other")])
             let dedicated = try archive(["owned": request("owned", product: "life")])
             source.set("buyer", forKey: LegacyDefaults.userIdKey)
+            source.set("anonymous", forKey: "com.qonversion.keys.originalUserID")
+            source.set("external-B", forKey: "com.qonversion.keys.identityUserID")
             source.set(raw, forKey: mixed)
             source.set(dedicated, forKey: keyed)
             func move(_ project: String = "project") {
@@ -592,6 +594,8 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
             _ = ApiKeyChangeCleaner(localStorage: misc.localStorage(), logger: misc.loggerWrapper()).run(apiKey: "project")
             _ = services.userService()
             XCTAssertEqual(misc.internalConfig.userId, "buyer")
+            XCTAssertEqual(defaults.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue), "anonymous")
+            XCTAssertEqual(defaults.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue), "external-B")
             XCTAssertTrue(defaults.bool(forKey: LegacyDefaults.migrationCompleteKey))
 
             source.set("stale", forKey: "com.qonversion.keys.identityUserID")
