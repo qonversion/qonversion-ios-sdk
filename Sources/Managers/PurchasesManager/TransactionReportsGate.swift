@@ -122,17 +122,22 @@ final class TransactionReportsGate: @unchecked Sendable {
             }
             return nil
         }
+        // A fresh live observation owns delivery now. Only a replay needs
+        // the callback left by a throttled StoreKit observation.
+        if afterReplay != nil { pendingObservations.removeValue(forKey: id) }
         let claim = Claim(transactionId: id, wasReported: reportedIds.contains(id), kind: kind)
         claims[id] = claim
         return claim
     }
 
-    func release(_ claim: Claim) {
+    /// When a sweep reaches a throttled payment before its queued replay,
+    /// leave the StoreKit work for that replay without holding the POST claim.
+    func release(_ claim: Claim, afterReplay: Observation? = nil) {
         lock.lock()
         defer { lock.unlock() }
         guard claims[claim.transactionId] === claim else { return }
         claims.removeValue(forKey: claim.transactionId)
-        pendingObservations.removeValue(forKey: claim.transactionId)
+        pendingObservations[claim.transactionId] = afterReplay
     }
 
     func completeReplay(_ claim: Claim, userId: String?, result: ReplayResult) async {

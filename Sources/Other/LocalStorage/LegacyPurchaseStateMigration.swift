@@ -450,7 +450,9 @@ struct LegacyPurchaseReportMigration {
             // Replay or the unfinished sweep may have delivered the purchase
             // while history was suspended. A live failure may have queued it.
             func isQueued() -> Bool {
-                queue.fetchRequests().contains { $0.transactionId == id && $0.purchaseUserId == userId }
+                queue.fetchRequests().contains {
+                    $0.operation == .payment && $0.transactionId == id && $0.purchaseUserId == userId
+                }
             }
             if !alreadyHandled(id) && !isQueued() {
                 service.enqueueForUserCreation(transaction, userId: userId, options: nil, trigger: .handleStoreKit2Transactions)

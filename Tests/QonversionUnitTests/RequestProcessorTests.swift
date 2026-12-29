@@ -356,6 +356,30 @@ final class RequestProcessorTests: XCTestCase {
         }
     }
 
+    func testReplayKeepsLongRetryAfterScheduledUntilCancellation() async throws {
+        for id in ["delayed", "ready"] {
+            requestsStorage.append(StoredRequest(url: baseURL + "v4/users/u/purchases", method: "POST",
+                body: Data(id.utf8), dedupKey: "createPurchase-u-" + id, transactionId: id,
+                retry: id == "delayed" ? .init(after: Date().addingTimeInterval(90_000), status: 429) : nil))
+        }
+        networkProvider.responseData = Data(#"{"user_id":"u"}"#.utf8)
+        let replay = try XCTUnwrap(makeProcessor().processStoredRequests())
+        defer { replay.cancel() }
+        await waitUntil { self.requestsStorage.fetchRequests().count == 1 }
+        let exited = expectation(description: "The long retry should still be scheduled")
+        exited.isInverted = true
+        let observer = Task {
+            await replay.value
+            if !Task.isCancelled { exited.fulfill() }
+        }
+        await fulfillment(of: [exited], timeout: 0.1)
+        observer.cancel()
+        replay.cancel()
+        await observer.value
+        XCTAssertEqual(networkProvider.sentRequests.compactMap(\.httpBody), [Data("ready".utf8)])
+        XCTAssertEqual(requestsStorage.fetchRequests().compactMap(\.transactionId), ["delayed"])
+    }
+
     func testReplayDrainsReadyWorkBeforeDelayedReports() async throws {
         let start = Date()
         for id in ["delayed", "ready"] {

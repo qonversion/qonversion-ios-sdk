@@ -108,10 +108,11 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
             let gate = self.reportsGate
             for stored in requests {
                 if let deadline = stored.retry?.after {
-                    let delay = deadline.timeIntervalSinceNow
-                    if delay > 0 {
-                        // Longer windows stay persisted for a subsequent replay.
-                        if delay > 86_400 { continue }
+                    // Requests are sorted by deadline. Keep long Retry-After
+                    // windows scheduled, but bound each conversion to nanoseconds.
+                    while !Task.isCancelled, self.criticalError == nil {
+                        let delay = min(deadline.timeIntervalSinceNow, 86_400)
+                        guard delay > 0 else { break }
                         do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
                         catch { break }
                     }

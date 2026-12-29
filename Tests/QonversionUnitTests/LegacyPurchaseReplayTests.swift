@@ -38,6 +38,37 @@ final class LegacyPurchaseReplayTests: XCTestCase {
         }
     }
 
+    func testQueuedHistoryDoesNotRetireLegacyPaymentOnUpgrade() async throws {
+        defaults.set("buyer", forKey: LegacyDefaults.userIdKey)
+        let archived = try archive(["shared"])
+        defaults.set(archived, forKey: archiveKey)
+        let store = MockStoreKit2Wrapper()
+        let network = StubNetworkProvider()
+        network.stub("POST", "/v4/users", body: #"{"id":"buyer","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+        network.stub("POST", path, status: 500)
+        let first = launch(store: store, network: network)
+        // The first legacy scan has no verified purchase. A later manual import finds it.
+        store.fetchAllResult = []
+        await first.replayStoredRequests()?.value
+        XCTAssertTrue(try receipts(network).isEmpty)
+        store.fetchAllResult = [verifiedPurchase("shared")]
+        let synced = await first.purchasesManager().syncHistoricalData()
+        XCTAssertFalse(synced)
+        XCTAssertEqual(try receipts(network), ["verified-shared"])
+        XCTAssertEqual(first.servicesAssembly.miscAssembly.requestsStorage().fetchRequests().map(\.operation), [.history])
+
+        network.stub("POST", path, body: #"{"user_id":"buyer"}"#)
+        let second = launch(store: store, network: network)
+        await second.replayStoredRequests()?.value
+        XCTAssertTrue(second.servicesAssembly.miscAssembly.requestsStorage().fetchRequests().isEmpty)
+        let third = launch(store: store, network: network)
+        await third.replayStoredRequests()?.value
+        let triggers = network.recordedRequests("POST", path).map { $0.value(forHTTPHeaderField: "Trigger") }
+        XCTAssertEqual(triggers.filter { $0 == RequestTrigger.syncHistoricalData.rawValue }.count, 2)
+        XCTAssertEqual(triggers.filter { $0 == RequestTrigger.handleStoreKit2Transactions.rawValue }.count, 1)
+        XCTAssertEqual(defaults.data(forKey: archiveKey), archived)
+    }
+
     func testUpgradeDrainsCurrentQueueWhileHistoryIsParkedAndOnlyReplaysNewProofs() async throws {
         let archived = try archive(["shared", "new", "pending"])
         defaults.set(archived, forKey: archiveKey)

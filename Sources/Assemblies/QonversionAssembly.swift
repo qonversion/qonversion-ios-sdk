@@ -136,10 +136,11 @@ final class QonversionAssembly {
         let service = servicesAssembly.purchasesService()
         let queue = miscAssembly.requestsStorage()
         let access = TransactionAccess(localStorage: miscAssembly.localStorage())
-        // Snapshot only the payer's IDs before replay can remove the rows.
+        // Only a queued payment represents the archived payment. History and
+        // restore can have the same UID and transaction ID but different outcomes.
         // A logout during history also resets the in-memory reports gate.
         let queued = Set(queue.fetchRequests().compactMap { request -> String? in
-            guard request.purchaseUserId == migration.userId else { return nil }
+            guard request.operation == .payment, request.purchaseUserId == migration.userId else { return nil }
             if let id = request.transactionId { return id }
             // Older Swift queues only carried this ID in the dedup key.
             let prefix = "createPurchase-\(migration.userId)-"
@@ -157,7 +158,9 @@ final class QonversionAssembly {
             let ids: Set<String>
 
             func fetchRequests() -> [StoredRequest] {
-                queue.fetchRequests().filter { $0.purchaseUserId == userId && $0.transactionId.map(ids.contains) == true }
+                queue.fetchRequests().filter {
+                    $0.operation == .payment && $0.purchaseUserId == userId && $0.transactionId.map(ids.contains) == true
+                }
             }
 
             var cleanGeneration: Int { queue.cleanGeneration }

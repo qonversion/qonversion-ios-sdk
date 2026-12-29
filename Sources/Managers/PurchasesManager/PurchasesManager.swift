@@ -1327,7 +1327,12 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                 recordReportRefusal(id, userId: reportUserId, session: session)
             }
             guard session == reportsGate.currentSession else { return }
-            if let claim, !error.isUnacceptablePurchase {
+            if let claim, error.backendStatusCode == 429 {
+                reportsGate.release(claim) { [weak self] in
+                    await self?.processObservedTransaction(transaction, userId: reportUserId, trigger: trigger, replaySession: session)
+                }
+            } else if let claim {
+                // A recorded rejection must not block a later explicit restore.
                 reportsGate.release(claim)
             }
             logger.error("Failed to report an observed transaction: " + error.message)
