@@ -51,12 +51,7 @@ final class QonversionAssembly {
         )
         let userDefaults: UserDefaults = QonversionDefaults.resolve(userDefaults)
         if sources.standard {
-            QonversionDefaults.moveStandardValues(
-                to: userDefaults,
-                keys: SDKStorageKeys.defaultSuiteMigrationKeys(
-                    currentApiKey: apiKey
-                )
-            )
+            QonversionDefaults.moveStandardValues(to: userDefaults, apiKey: apiKey)
             QonversionDefaults.synchronizeStandardValues(
                 to: userDefaults,
                 keys: QonversionDefaults.sourceOverrideKeys

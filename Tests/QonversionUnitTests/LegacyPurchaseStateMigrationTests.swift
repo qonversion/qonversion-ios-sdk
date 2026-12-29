@@ -498,6 +498,53 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
         return queue
     }
 
+    func testStandardMixedArchiveSurvivesMissingMirrorAndLaterConsumableOptIn() async throws {
+        let source = TestDefaults.makeIsolated()
+        source.set("buyer", forKey: LegacyDefaults.userIdKey)
+        let raw = try archive([
+            request("paid", product: "coins"),
+            request("other-user", product: "coins", uid: "other"),
+            request("other-project", product: "coins", key: "foreign", bearer: "foreign"),
+            request("other-route", product: "coins", route: "init")
+        ])
+        source.set(raw, forKey: mixed)
+        func migrate() {
+            let keys = SDKStorageKeys.defaultSuiteMigrationKeys(currentApiKey: "project", standardDefaults: source)
+            DefaultSuiteMigration(source: source, destination: host).move(keys: keys, legacyProject: "project")
+        }
+        let reports = LegacyPurchaseReportMigration(host: host, mirror: nil, apiKey: "project", userId: "buyer")
+        host.set("different", forKey: LegacyDefaults.userIdKey)
+        migrate()
+        XCTAssertFalse(reports.hasArchives)
+        host.removeObject(forKey: LegacyDefaults.userIdKey)
+        migrate()
+        XCTAssertEqual(host.string(forKey: LegacyDefaults.userIdKey), "buyer")
+        XCTAssertNil(source.object(forKey: LegacyDefaults.userIdKey))
+        XCTAssertNil(host.object(forKey: mixed))
+        XCTAssertTrue(reports.hasArchives)
+        XCTAssertFalse(LegacyPurchaseReportMigration(host: host, mirror: nil, apiKey: "foreign", userId: "buyer").hasArchives)
+        XCTAssertFalse(LegacyPurchaseReportMigration(host: host, mirror: nil, apiKey: "project", userId: "other").hasArchives)
+
+        let saved = try XCTUnwrap(host.data(forKey: "qonversion.keys.legacyMixedPurchases.7.project.buyer"))
+        let rows = try JSONSerialization.jsonObject(with: saved) as? [[String: String]]
+        XCTAssertEqual(rows, [["transaction_id": "paid", "original_transaction_id": "paid", "product": "coins"]])
+        let beforeOptIn = await stage()
+        XCTAssertTrue(beforeOptIn.fetchRequests().isEmpty)
+        store.historicalDataResult = [.init(id: "paid", originalId: "wrong", productId: "coins", jws: "wrong")]
+        let mismatched = await stage()
+        XCTAssertTrue(mismatched.fetchRequests().isEmpty)
+        store.historicalDataResult = ["paid", "other-user", "other-project", "other-route"].map {
+            .init(id: $0, originalId: $0, productId: "coins", jws: "verified-" + $0)
+        }
+        migrate()
+        let afterOptIn = await stage()
+        XCTAssertEqual(afterOptIn.fetchRequests().compactMap(\.transactionId), ["paid"])
+        afterOptIn.remove(try XCTUnwrap(afterOptIn.fetchRequests().first))
+        let nextLaunch = await stage()
+        XCTAssertTrue(nextLaunch.fetchRequests().isEmpty)
+        XCTAssertEqual(source.data(forKey: mixed), raw)
+    }
+
     func testReal618QueueShapesTransferExactVerifiedTransactionsOnlyOnce() async throws {
         let coins = try request("0", product: "test.consumable")
         let lifetime = try request("1", product: "test.lifetime")

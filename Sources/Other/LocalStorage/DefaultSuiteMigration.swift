@@ -17,7 +17,7 @@ final class DefaultSuiteMigration {
         self.destination = destination
     }
 
-    func move(keys: [String]) {
+    func move(keys: [String], legacyProject: String? = nil) {
         Self.lock.withLock {
             // The account and project form a single snapshot. Filling individual
             // gaps from a different domain can grant its cached access to this user.
@@ -51,6 +51,13 @@ final class DefaultSuiteMigration {
                     destination.set(sourceValue, forKey: key)
                     guard let stored = destination.object(forKey: key) as? NSObject,
                           stored.isEqual(sourceValue) else { return }
+                }
+                // Only a verified 6.x identity transfer authorizes reading
+                // its mixed archive. The generic key stays with the host.
+                if key == LegacyDefaults.userIdKey, let legacyProject,
+                   let uid = sourceValue as? String, !uid.isEmpty, destination.string(forKey: key) == uid {
+                    let migration = LegacyPurchaseReportMigration(host: destination, mirror: nil, apiKey: legacyProject, userId: uid)
+                    guard migration.preserveMixedPurchases(from: source) else { return }
                 }
                 copied.append(key)
             }

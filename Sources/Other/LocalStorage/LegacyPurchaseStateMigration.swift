@@ -394,7 +394,7 @@ struct LegacyPurchaseReportMigration {
     private static let keyed = "com.qonversion.keys.requests.stored.purchases"
     private static let mixed = "storedRequests"
 
-    private struct Purchase: Decodable, Hashable {
+    private struct Purchase: Codable, Hashable {
         let transaction_id: String
         let original_transaction_id: String
         let product: String
@@ -417,8 +417,29 @@ struct LegacyPurchaseReportMigration {
         [host, LegacyDefaults.matchingMirror(for: userId, suite: mirror)].compactMap { $0 }
     }
 
+    private var mixedPurchasesKey: String {
+        "qonversion.keys.legacyMixedPurchases.\(apiKey.utf8.count).\(apiKey).\(userId)"
+    }
+
+    private var mixedPurchases: [Purchase] {
+        guard let data = host.data(forKey: mixedPurchasesKey) else { return [] }
+        return (try? JSONDecoder().decode([Purchase].self, from: data)) ?? []
+    }
+
+    // A finished consumable may only appear after the host enables history.
+    // Retain identifiers, never the original requests or their credentials.
+    func preserveMixedPurchases(from source: UserDefaults) -> Bool {
+        guard let requests = archive(Self.mixed, in: source) as? [NSURLRequest] else { return true }
+        let matches = requests.compactMap { purchase(in: $0) }
+        guard !matches.isEmpty else { return true }
+        let purchases = Set(mixedPurchases + matches)
+        guard let data = try? JSONEncoder().encode(purchases) else { return false }
+        host.set(data, forKey: mixedPurchasesKey)
+        return Set(mixedPurchases) == purchases
+    }
+
     var hasArchives: Bool {
-        sources.contains { $0.data(forKey: Self.keyed) != nil || $0.data(forKey: Self.mixed) != nil }
+        host.data(forKey: mixedPurchasesKey) != nil || sources.contains { $0.data(forKey: Self.keyed) != nil || $0.data(forKey: Self.mixed) != nil }
     }
 
     // Scoped independently of the current user's caches. A logout, a return
@@ -432,7 +453,7 @@ struct LegacyPurchaseReportMigration {
                access: TransactionAccess, gate: TransactionReportsGate, alreadyHandled: (String) -> Bool = { _ in false }) async -> Set<String> {
         guard !apiKey.isEmpty, !userId.isEmpty else { return [] }
         var staged = Set(host.stringArray(forKey: stagedKey) ?? [])
-        let candidates = Set(sources.flatMap { purchases(in: $0) }).filter { !staged.contains($0.transaction_id) }
+        let candidates = Set(mixedPurchases + sources.flatMap { purchases(in: $0) }).filter { !staged.contains($0.transaction_id) }
         guard !candidates.isEmpty, let history = try? await store.historicalData().verified else { return [] }
 
         var added = Set<String>()
