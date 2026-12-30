@@ -396,6 +396,28 @@ final class EntitlementsManagerTests: XCTestCase {
         XCTAssertFalse(reopened.snapshot().allows(next, userId: uid))
     }
 
+    func testDelayedPaymentCannotReplaceNewerRenewalEvidence() throws {
+        let access = TransactionAccess(localStorage: storage)
+        access.userDidChange()
+        func renewal(_ id: String, _ date: TimeInterval) -> Qonversion.Transaction {
+            .init(id: id, originalId: "O", storeProductType: .autoRenewable, purchaseDate: Date(timeIntervalSince1970: date))
+        }
+        access.confirm("paid", ownerId: uid, restoredOriginalId: "O", transaction: renewal("paid", 20))
+        access.confirm("older", ownerId: uid, transaction: renewal("older", 10), paymentOriginalId: "O")
+        access.reject("older")
+        let next = renewal("next", 40)
+        XCTAssertTrue(access.snapshot().allows(next, userId: uid))
+        try access.recordReplay("undated", reportedBy: uid, result: .accepted(ownerId: uid), paymentOriginalId: "O")
+        access.reject("undated")
+        XCTAssertTrue(access.snapshot().allows(next, userId: uid))
+
+        access.confirm("newer", ownerId: uid, transaction: renewal("newer", 30), paymentOriginalId: "O")
+        access.reject("paid")
+        XCTAssertTrue(access.snapshot().allows(next, userId: uid))
+        access.reject("newer")
+        XCTAssertFalse(access.snapshot().allows(next, userId: uid))
+    }
+
     func testRestoredRenewalCannotOverrideDenialsOrOutliveItsJournalEntry() {
         let access = TransactionAccess(localStorage: storage)
         access.userDidChange()

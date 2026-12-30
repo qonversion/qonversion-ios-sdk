@@ -636,7 +636,14 @@ struct TransactionAccess {
             // replace another account's restore or bypass a prior refusal.
             let paymentChain = paymentOriginalId.flatMap { original -> String? in
                 guard userId == ownerId, !excludes(original, userId: userId) else { return nil }
-                if let prior = restoredRenewals?[original], excludes(prior, userId: userId) { return nil }
+                if let prior = restoredRenewals?[original] {
+                    guard !excludes(prior, userId: userId) else { return nil }
+                    // A replay can arrive out of order. Its acknowledgement
+                    // settles this payment but cannot date it after a known renewal.
+                    if prior != id, let priorDate = subscriptionDates?[prior] {
+                        guard let date = subscriptionDates?[id], date > priorDate else { return nil }
+                    }
+                }
                 return original
             }
             // A repeated acknowledgement for the same owner is harmless.

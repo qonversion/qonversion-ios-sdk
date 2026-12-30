@@ -938,8 +938,8 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
 
     /// Associations of the original SDK-initiated purchase of this product,
     /// if the report has not delivered them yet.
-    private func reportOptions(for transaction: Qonversion.Transaction, restoring: Bool = false) -> Qonversion.PurchaseOptions? {
-        guard let associations = purchaseAssociationsStorage.associations(for: transaction, restoring: restoring) else { return nil }
+    private func reportOptions(for transaction: Qonversion.Transaction, restoring: Bool = false, liveUpdate: Bool = false) -> Qonversion.PurchaseOptions? {
+        guard let associations = purchaseAssociationsStorage.associations(for: transaction, restoring: restoring, liveUpdate: liveUpdate) else { return nil }
 
         return Qonversion.PurchaseOptions(contextKeys: associations.contextKeys, screenUid: associations.screenUid)
     }
@@ -1255,7 +1255,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
               transaction.revocationDate == nil else { return }
         if !canReportAutomatically(transaction, id: id, userId: userId) { return }
 
-        let options = isPurchasing(transaction.productId) ? nil : reportOptions(for: transaction)
+        let options = isPurchasing(transaction.productId) ? nil : reportOptions(for: transaction, liveUpdate: trigger == .purchase)
         purchasesService.enqueueForUserCreation(transaction, userId: userId, options: options, trigger: trigger,
                                                  legacyReportOnly: reportsGate.sharedUsers(for: transaction) != nil)
     }
@@ -1368,7 +1368,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         let revision = transactionAccess.snapshot().revision(transaction.id)
         do {
             if !alreadyReported {
-                let ownerId = try await purchasesService.send(transaction, userId: reportUserId, options: reportOptions(for: transaction), trigger: trigger)
+                let ownerId = try await purchasesService.send(transaction, userId: reportUserId, options: reportOptions(for: transaction, liveUpdate: trigger == .purchase), trigger: trigger)
                 purchaseAssociationsStorage.remove(transactionId: transaction.id)
                 guard try recordAutomaticReport(transaction, ownerId: ownerId, reportedBy: reportUserId, session: session) else { return }
                 // The id stays taken, so a later path only learns from the gate

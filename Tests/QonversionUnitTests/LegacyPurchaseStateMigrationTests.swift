@@ -510,6 +510,20 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
         return row as NSURLRequest
     }
 
+    func testLaterArchiveForSameBuyerAddsAttributionBeforeHistoryArrives() async throws {
+        host.set(try archive([request("paid", product: "coins")]), forKey: mixed)
+        let empty = await stage()
+        XCTAssertTrue(empty.fetchRequests().isEmpty)
+        host.set(try archive(["paid": attributedRequest("paid", contexts: ["spring"], screen: "offer")]), forKey: keyed)
+        store.historicalDataResult = [.init(id: "paid", originalId: "paid", productId: "coins", jws: "proof")]
+        let queue = await stage()
+        XCTAssertEqual(queue.fetchRequests().count, 1)
+        let data = try XCTUnwrap(queue.fetchRequests().first?.body)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(body["context_keys"] as? [String], ["spring"])
+        XCTAssertEqual(body["screen_uid"] as? String, "offer")
+    }
+
     func testQueuedRestoreDoesNotConsumeArchivedPaymentAttribution() async throws {
         host.set("buyer", forKey: LegacyDefaults.userIdKey)
         host.set(try archive(["paid": attributedRequest("paid", contexts: ["spring"], screen: "offer")]), forKey: keyed)

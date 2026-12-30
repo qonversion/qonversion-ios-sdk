@@ -60,7 +60,7 @@ final class AppState: ObservableObject {
         for await updated in Qonversion.shared.entitlementsUpdates {
             guard !switchingUser else { continue }
             entitlementUpdates += 1
-            entitlements = updated
+            entitlements = excludingRevocations(from: updated, since: entitlementUpdates)
             addSDKEvent("Entitlements updated (\(updated.count))")
         }
     }
@@ -138,7 +138,7 @@ final class AppState: ObservableObject {
     ) async -> Bool {
         guard generation == identityGeneration else { return false }
         if revision == entitlementUpdates {
-            entitlements = result
+            entitlements = excludingRevocations(from: result, since: revision)
         } else {
             let refreshRevision = entitlementUpdates
             let refreshed = try? await Qonversion.shared.checkEntitlements()

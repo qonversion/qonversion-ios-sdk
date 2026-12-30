@@ -569,7 +569,14 @@ struct LegacyPurchaseReportMigration {
         // An account change can hide a single row. Do not let the saved
         // fallback hide a valid pair when a second archive becomes readable.
         for (id, rows) in cachedRows where rows.count == 1 && rowsByID[id]?.count != 2 {
-            rowsByID[id] = rows
+            guard let (uid, saved) = rows.first, let prior = saved.first else { continue }
+            let fresh = rowsByID[id]?[uid] ?? []
+            guard fresh.allSatisfy({ $0.product == prior.product && $0.original_transaction_id == prior.original_transaction_id }) else {
+                rowsByID[id] = nil
+                continue
+            }
+            // A recovered copy for this buyer can carry previously missing context.
+            rowsByID[id, default: [:]][uid] = fresh + saved.filter { !fresh.contains($0) }
         }
         let state = access?.snapshot()
         var pending: Payments = [:]

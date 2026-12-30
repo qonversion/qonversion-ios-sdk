@@ -50,7 +50,6 @@ final class PurchaseAssociationsStorage: @unchecked Sendable {
         let previous = all[storeProductId]
         guard let options, options.contextKeys?.isEmpty == false || options.screenUid != nil else {
             // An untagged purchase must not take another pending request's context on retry.
-            guard previous != nil else { return nil }
             return Attempt(storeProductId: storeProductId, previous: previous, hasContext: false)
         }
         let attempt = Attempt(storeProductId: storeProductId, previous: previous, hasContext: true)
@@ -67,7 +66,10 @@ final class PurchaseAssociationsStorage: @unchecked Sendable {
         defer { Self.lock.unlock() }
 
         var all = load()
-        guard let current = all[attempt.storeProductId] else { return }
+        // An untagged sheet can fail to report before a later pending
+        // purchase of the same SKU even starts. Remember that exact ID.
+        let current = all[attempt.storeProductId]
+        guard !attempt.hasContext || current != nil else { return }
         if let id = transactionId, !id.isEmpty, all[Self.key(id)] == nil {
             all[Self.key(id)] = attempt.hasContext ? current : PurchaseAssociations(contextKeys: nil, screenUid: nil)
         }
@@ -79,7 +81,7 @@ final class PurchaseAssociationsStorage: @unchecked Sendable {
         persist(all)
     }
 
-    func associations(for transaction: Qonversion.Transaction, restoring: Bool = false) -> PurchaseAssociations? {
+    func associations(for transaction: Qonversion.Transaction, restoring: Bool = false, liveUpdate: Bool = false) -> PurchaseAssociations? {
         guard let id = transaction.id, !id.isEmpty else { return nil }
         Self.lock.lock()
         defer { Self.lock.unlock() }
@@ -96,7 +98,7 @@ final class PurchaseAssociationsStorage: @unchecked Sendable {
         // starts on the device clock. A restore can include older purchases
         // of this SKU, so it must still meet the exact start time.
         if let started = pending.startedAt, let purchased = transaction.purchaseDate {
-            let clockTolerance: TimeInterval = restoring ? 0 : 30
+            let clockTolerance: TimeInterval = liveUpdate && !restoring ? 30 : 0
             guard purchased.timeIntervalSince(started) >= -clockTolerance else { return nil }
         } else if restoring {
             return nil

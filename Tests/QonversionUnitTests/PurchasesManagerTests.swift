@@ -4821,19 +4821,35 @@ extension PurchasesManagerTests {
 }
 
 extension PurchasesManagerTests {
-    func testLiveApprovalToleratesClockSkewWithoutGivingRestoreAnOlderContext() async throws {
+    func testLiveApprovalToleratesClockSkewButRestoreAndSweepUseExactDates() async throws {
         await startPendingPaywallPurchase()
         let recent = makeTransaction(id: "approval", purchaseDate: Date().addingTimeInterval(-15))
         facade.restoreResult = [makeTransaction(id: "restore", purchaseDate: recent.purchaseDate)]
         _ = try await manager.restore()
-        XCTAssertNil(service.sentTransactions.last?.options)
-        facade.unfinishedTransactionsResult = [
-            makeTransaction(id: "older", purchaseDate: Date().addingTimeInterval(-60)),
-            recent,
-            makeTransaction(id: "next", purchaseDate: Date())
-        ]
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "older", purchaseDate: recent.purchaseDate)]
         await manager.processUnfinishedTransactions()
-        XCTAssertEqual(service.sentTransactions.map { $0.options?.screenUid }, [nil, nil, "pending", nil])
+        let sent = XCTestExpectation(description: "Live StoreKit approval")
+        service.onSend = { sent.fulfill() }
+        manager.transactionUpdated(recent)
+        try await requireCheckpoint(sent)
+        XCTAssertEqual(service.sentTransactions.map { $0.options?.screenUid }, [nil, nil, "pending"])
+    }
+
+    func testEarlierUntaggedRetryCannotConsumeContextInsideClockTolerance() async throws {
+        let earlier = makeTransaction(id: "earlier", purchaseDate: Date().addingTimeInterval(-10))
+        facade.purchaseResult = earlier
+        service.error = QonversionError(type: .internal, additionalInfo: [ErrorConstants.statusCodeKey.rawValue: 503])
+        _ = try? await manager.purchase(makeProduct(), options: nil)
+        service.error = nil
+        await startPendingPaywallPurchase()
+        manager = makeManager(launchMode: .subscriptionManagement)
+        let retry = XCTestExpectation(description: "Retry from StoreKit")
+        service.onSend = { retry.fulfill() }
+        manager.transactionUpdated(earlier)
+        try await requireCheckpoint(retry)
+        XCTAssertNil(service.sentTransactions.last?.options)
+        XCTAssertEqual(PurchaseAssociationsStorage(localStorage: localStorage)
+            .associations(for: makeTransaction(id: "approval", purchaseDate: Date()))?.screenUid, "pending")
     }
 }
 
