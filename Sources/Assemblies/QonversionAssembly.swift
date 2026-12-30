@@ -50,14 +50,14 @@ final class QonversionAssembly {
             hasCustomDefaults: userDefaults != nil, bundleIdentifier: Bundle.main.bundleIdentifier
         )
         let userDefaults: UserDefaults = QonversionDefaults.resolve(userDefaults)
+        let internalConfig = InternalConfig(userId: "", launchMode: launchMode, entitlementsCacheLifetime: entitlementsCacheLifetime, logLevel: logLevel)
         if sources.standard {
-            QonversionDefaults.moveStandardValues(to: userDefaults, apiKey: apiKey)
+            QonversionDefaults.moveStandardValues(to: userDefaults, apiKey: apiKey, internalConfig: internalConfig)
             QonversionDefaults.synchronizeStandardValues(
                 to: userDefaults,
                 keys: QonversionDefaults.sourceOverrideKeys
             )
         }
-        let internalConfig = InternalConfig(userId: "", launchMode: launchMode, entitlementsCacheLifetime: entitlementsCacheLifetime, logLevel: logLevel)
         self.miscAssembly = MiscAssembly(apiKey: apiKey, userDefaults: userDefaults, internalConfig: internalConfig)
         self.servicesAssembly = ServicesAssembly(apiKey: apiKey, miscAssembly: miscAssembly, baseURL: baseURL, legacyDefaults: sources.mirror)
         self.miscAssembly.servicesAssembly = self.servicesAssembly
@@ -74,6 +74,16 @@ final class QonversionAssembly {
             // defaults wipe, so the previous project's crashes would be sent
             // under the new project key.
             crashReportsStorage().clear()
+        }
+
+        // The preferred account is still in the source suite. Do not
+        // consume an unrelated mirror or close adoption before retrying.
+        if let pending = internalConfig.pendingLegacyAccount {
+            if pending.original != pending.uid {
+                TransactionAccess(localStorage: miscAssembly.localStorage()).userDidChange()
+            }
+            _ = servicesAssembly.userService()
+            return
         }
 
         // Version 6 mirrored each value into the host's configured defaults.

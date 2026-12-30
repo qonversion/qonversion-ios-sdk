@@ -73,6 +73,38 @@ final class DefaultSuiteMigrationTests: XCTestCase {
         for key in keys { XCTAssertNil(source.object(forKey: key)) }
     }
 
+    func testFailedStandardIdentityCopyKeepsTheOriginalBuyerUntilRelaunch() throws {
+        let suite = "migration-before-adoption-" + UUID().uuidString
+        let destination = try XCTUnwrap(ObservedDefaults(suiteName: suite))
+        defer { destination.removePersistentDomain(forName: suite) }
+        let source = TestDefaults.makeIsolated()
+        source.set("buyer", forKey: LegacyDefaults.userIdKey)
+        source.set("anonymous", forKey: "com.qonversion.keys.originalUserID")
+        source.set("account", forKey: "com.qonversion.keys.identityUserID")
+        let storage = LocalStorage(userDefaults: destination, encoder: JSONEncoder(), decoder: JSONDecoder())
+        func launch() -> InternalConfig {
+            let config = InternalConfig(userId: "")
+            let keys = SDKStorageKeys.defaultSuiteMigrationKeys(currentApiKey: "project", standardDefaults: source)
+            DefaultSuiteMigration(source: source, destination: destination)
+                .move(keys: keys, legacyProject: "project", internalConfig: config)
+            _ = UserService(requestProcessor: MockRequestProcessor(), localStorage: storage, internalConfig: config, legacyDefaults: nil)
+            return config
+        }
+        destination.droppedWriteKey = LegacyDefaults.userIdKey
+        let first = launch()
+        XCTAssertEqual(first.userId, "buyer")
+        XCTAssertEqual(first.pendingLegacyAccount?.original, "anonymous")
+        XCTAssertEqual(first.pendingLegacyAccount?.external, "account")
+        XCTAssertEqual(source.string(forKey: LegacyDefaults.userIdKey), "buyer")
+        XCTAssertFalse(destination.bool(forKey: LegacyDefaults.migrationCompleteKey))
+        XCTAssertNil(destination.string(forKey: UserServiceStorageKeys.userIdKey.rawValue))
+        destination.droppedWriteKey = nil
+        XCTAssertEqual(launch().userId, "buyer")
+        XCTAssertTrue(destination.bool(forKey: LegacyDefaults.migrationCompleteKey))
+        XCTAssertEqual(destination.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue), "anonymous")
+        XCTAssertEqual(destination.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue), "account")
+    }
+
     func testInterruptedCacheCopyBeforeAccountAdoption() throws {
         let grants = "com.qonversion.keys.entitlements"
         let mapping = "com.qonversion.keys.products.permissions.relation"

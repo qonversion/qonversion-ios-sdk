@@ -98,7 +98,7 @@ actor UserManager: UserManagerInterface {
         // an identify on every launch must not cost two requests.
         if identifyInFlight == nil,
            let user: Qonversion.User = existingUser(),
-           localStorage.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue) == externalId {
+           linkedExternalId == externalId {
             return user
         }
 
@@ -173,6 +173,25 @@ actor UserManager: UserManagerInterface {
         }
     }
 
+    private var linkedExternalId: String? {
+        if let pending = internalConfig.pendingLegacyAccount, !localStorage.bool(forKey: LegacyDefaults.migrationCompleteKey) {
+            return pending.external
+        }
+        return localStorage.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)
+    }
+
+    private var originalUserId: String? {
+        localStorage.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue) ?? internalConfig.pendingLegacyAccount?.original
+    }
+
+    // A deliberate identity change supersedes the pending 6.x snapshot.
+    private func retirePendingAccount() {
+        guard let pending = internalConfig.pendingLegacyAccount, !localStorage.bool(forKey: LegacyDefaults.migrationCompleteKey) else { return }
+        localStorage.set(string: pending.original, forKey: UserServiceStorageKeys.originalUserIdKey.rawValue)
+        localStorage.set(string: internalConfig.userId, forKey: UserServiceStorageKeys.userIdKey.rawValue)
+        localStorage.set(bool: true, forKey: LegacyDefaults.migrationCompleteKey)
+    }
+
     func logout() async {
         // The identity teardown is unconditional: an identify in flight (or
         // pending) at logout time must never settle afterwards — even when
@@ -187,12 +206,12 @@ actor UserManager: UserManagerInterface {
         identifyInFlight?.task.cancel()
         identifyInFlight = nil
 
-        let linkedIdentity: String? = localStorage.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)
+        let linkedIdentity: String? = linkedExternalId
         localStorage.removeObject(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)
 
         // The uid only moved if the identity turned out to belong to another
         // Qonversion user; the far more common first identify keeps it.
-        let originalUid: String? = localStorage.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue)
+        let originalUid: String? = originalUserId
         let restoresOriginalUid: Bool = originalUid?.isEmpty == false && originalUid != internalConfig.userId
         let hadLinkedIdentity: Bool = linkedIdentity?.isEmpty == false
 
@@ -227,6 +246,7 @@ actor UserManager: UserManagerInterface {
             unlinkCurrentUser()
         }
 
+        retirePendingAccount()
         userChangesNotifier.notifyUserChanged()
     }
 
@@ -438,11 +458,11 @@ private extension UserManager {
                 // v4 needs a second request without the occupied UID. After logout the
                 // original installation UID may also still belong to the first account.
                 try ensureSameSession(generation: generation, uid: currentUid)
-                let linkedId = localStorage.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)
+                let linkedId = linkedExternalId
                 if let linkedId {
                     guard linkedId != externalId else { throw error }
                 } else {
-                    guard currentUid == localStorage.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue) else {
+                    guard currentUid == originalUserId else {
                         throw error
                     }
                 }
@@ -459,6 +479,7 @@ private extension UserManager {
         // Also retire restore snapshots acquired while this same-UID link was pending.
         identityRevision += 1
         localStorage.set(string: externalId, forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)
+        retirePendingAccount()
         let user: Qonversion.User = try linkedUser(identityExternalId: externalId)
         // The uid did not move, but the identity is now attached: cached
         // evaluations (remote configs) may no longer match the server-side
@@ -543,6 +564,7 @@ private extension UserManager {
             localStorage.removeObject(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)
         }
 
+        retirePendingAccount()
         // The cleared caches belong to the previous user — clear right after
         // the uid switch, so a failed user fetch cannot leak them to the new uid.
         userChangesNotifier.notifyUserChanged()

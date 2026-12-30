@@ -128,8 +128,15 @@ extension UserService {
     }
 
     private func prepareUserId(legacyDefaults: UserDefaults?) {
+        if let pending = internalConfig.pendingLegacyAccount {
+            internalConfig.userId = pending.uid
+            return
+        }
         if !localStorage.bool(forKey: LegacyDefaults.migrationCompleteKey) {
-            migrateLegacyUser(from: legacyDefaults)
+            if let pendingUid = migrateLegacyUser(from: legacyDefaults) {
+                internalConfig.userId = pendingUid
+                return
+            }
             // Account adoption stays closed even when a cache write failed.
             // The assembly retries those entries only for their recorded owner.
             localStorage.set(bool: true, forKey: LegacyDefaults.migrationCompleteKey)
@@ -139,7 +146,9 @@ extension UserService {
         rememberOriginalUserIdIfNeeded(userId)
     }
 
-    private func migrateLegacyUser(from suite: UserDefaults?) {
+    // A non-nil UID means the copy is incomplete. Keep the legacy sources
+    // for the next launch and never generate a replacement for this buyer.
+    private func migrateLegacyUser(from suite: UserDefaults?) -> String? {
         let hostUid = localStorage.string(forKey: LegacyDefaults.userIdKey) ?? localStorage.string(forKey: UserServiceStorageKeys.userIdKey.rawValue)
         let mirror = LegacyDefaults.matchingMirror(for: hostUid, suite: suite)
         func legacyString(_ key: String) -> String? {
@@ -148,17 +157,25 @@ extension UserService {
             return value
         }
 
-        guard let legacyUserId = legacyString(LegacyDefaults.userIdKey) else { return }
+        guard let legacyUserId = legacyString(LegacyDefaults.userIdKey) else { return nil }
         localStorage.set(string: legacyUserId, forKey: UserServiceStorageKeys.userIdKey.rawValue)
         let original = legacyString(Constants.legacyOriginalUserIdKey.rawValue)
-        rememberOriginalUserIdIfNeeded(original ?? legacyUserId)
+        let logoutTarget = localStorage.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue) ?? original ?? legacyUserId
+        rememberOriginalUserIdIfNeeded(logoutTarget)
         if let original, original != legacyUserId {
             // The account switch happened before the Swift ownership journal existed.
             // Unknown StoreKit transactions may still belong to the original UID.
             TransactionAccess(localStorage: localStorage).userDidChange()
         }
-        if let identity = legacyString(Constants.legacyIdentityKey.rawValue) {
+        let identity = legacyString(Constants.legacyIdentityKey.rawValue)
+        if let identity {
             localStorage.set(string: identity, forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)
+        }
+        guard localStorage.string(forKey: UserServiceStorageKeys.userIdKey.rawValue) == legacyUserId,
+              localStorage.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue) == logoutTarget,
+              identity == nil || localStorage.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue) == identity else {
+            internalConfig.pendingLegacyAccount = (legacyUserId, logoutTarget, identity)
+            return legacyUserId
         }
         // Drop the mirror before the preferred copy. An interrupted migration
         // can still resume from the preferred account until all values are stored.
@@ -166,6 +183,7 @@ extension UserService {
             mirror?.removeObject(forKey: key)
             localStorage.removeObject(forKey: key)
         }
+        return nil
     }
 
     /// The anonymous user this install started with: identity switches move

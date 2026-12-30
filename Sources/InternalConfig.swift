@@ -36,6 +36,10 @@ final class InternalConfig: UserIdProvider, LaunchModeProvider, @unchecked Senda
         }
     }
 
+    // Set during assembly only. Keep the 6.x logout target and identity
+    // usable for this launch if an individual defaults write was refused.
+    var pendingLegacyAccount: (uid: String, original: String, external: String?)?
+
     var launchMode: Qonversion.LaunchMode
     var entitlementsCacheLifetime: Qonversion.EntitlementsCacheLifetime
     var logLevel: Qonversion.LogLevel

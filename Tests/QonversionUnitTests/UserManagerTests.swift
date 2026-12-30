@@ -473,6 +473,31 @@ final class UserManagerTests: XCTestCase {
         XCTAssertNotNil(try storage.object(forKey: userStorageKey, dataType: Qonversion.User.self))
     }
 
+    func testExplicitIdentifySupersedesAnInterruptedLegacyAdoption() async throws {
+        config.pendingLegacyAccount = (anonUid, anonUid, nil)
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        _ = try await manager.identify("new-account")
+        XCTAssertTrue(storage.bool(forKey: LegacyDefaults.migrationCompleteKey))
+        XCTAssertEqual(storage.string(forKey: identityStorageKey), "new-account")
+        XCTAssertEqual(storage.string(forKey: UserServiceStorageKeys.userIdKey.rawValue), anonUid)
+    }
+
+    func testLogoutSupersedesAnInterruptedLegacyAdoption() async {
+        storage.removeObject(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue)
+        config.pendingLegacyAccount = (identifiedUid, anonUid, "prior")
+        config.userId = identifiedUid
+        storage.set(string: identifiedUid, forKey: LegacyDefaults.userIdKey)
+        storage.set(string: "prior", forKey: "com.qonversion.keys.identityUserID")
+        await manager.logout()
+        XCTAssertEqual(config.userId, anonUid)
+        XCTAssertTrue(storage.bool(forKey: LegacyDefaults.migrationCompleteKey))
+        let next = InternalConfig(userId: "")
+        _ = UserService(requestProcessor: MockRequestProcessor(), localStorage: storage, internalConfig: next, legacyDefaults: nil)
+        XCTAssertEqual(next.userId, anonUid)
+        XCTAssertNil(storage.string(forKey: identityStorageKey))
+    }
+
     func testLogoutReturnsToTheOriginalAnonymousUser() async throws {
         // Production semantics: the original anonymous user owns the
         // pre-identify purchases — logout must come back to it, not mint

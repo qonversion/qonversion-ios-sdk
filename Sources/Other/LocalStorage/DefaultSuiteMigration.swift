@@ -18,7 +18,7 @@ final class DefaultSuiteMigration {
         self.destination = destination
     }
 
-    func move(keys: [String], legacyProject: String? = nil) {
+    func move(keys: [String], legacyProject: String? = nil, internalConfig: InternalConfig? = nil) {
         Self.lock.withLock {
             // The account and project form a single snapshot. Filling individual
             // gaps from a different domain can grant its cached access to this user.
@@ -87,6 +87,16 @@ final class DefaultSuiteMigration {
                     destination.set(sourceValue, forKey: key)
                     guard let stored = destination.object(forKey: key) as? NSObject,
                           stored.isEqual(sourceValue) else {
+                        // Account checks above must succeed before reading the old
+                        // UID. A refused write is not evidence of a fresh install.
+                        if identity.contains(key), allowed.contains(LegacyDefaults.userIdKey),
+                           let legacyProject, !legacyProject.isEmpty,
+                           (source.string(forKey: SDKStorageKeys.apiKey) ?? legacyProject) == legacyProject,
+                           let uid = source.string(forKey: LegacyDefaults.userIdKey), !uid.isEmpty {
+                            let original = source.string(forKey: "com.qonversion.keys.originalUserID") ?? ""
+                            let external = source.string(forKey: "com.qonversion.keys.identityUserID")
+                            internalConfig?.pendingLegacyAccount = (uid, original.isEmpty ? uid : original, external)
+                        }
                         if key == LegacyPurchaseReportMigration.keyed {
                             reports?.recordFailure(keyed: sourceValue as? Data)
                         }

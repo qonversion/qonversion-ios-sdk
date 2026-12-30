@@ -75,6 +75,41 @@ final class UserServiceTests: XCTestCase {
 
     // MARK: - legacy uid migration (installs updated from the previous production SDK)
 
+    func testLegacyAccountSurvivesFailedIdentityWriteAndRetriesOnRelaunch() throws {
+        final class RefusingDefaults: UserDefaults, @unchecked Sendable {
+            var refused: String?
+            override func set(_ value: Any?, forKey key: String) {
+                if key != refused { super.set(value, forKey: key) }
+            }
+        }
+        let external = UserServiceStorageKeys.externalIdentityKey.rawValue
+        for key in [userIdKey, originalUserIdKey, external] {
+            let suite = "migration-identity-" + UUID().uuidString
+            let defaults = try XCTUnwrap(RefusingDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let storage = LocalStorage(userDefaults: defaults, encoder: JSONEncoder(), decoder: JSONDecoder())
+            defaults.set("buyer", forKey: legacyUserIdKey)
+            defaults.set("anonymous", forKey: legacyOriginalUserIdKey)
+            defaults.set("account", forKey: "com.qonversion.keys.identityUserID")
+            func launch() -> String {
+                let config = InternalConfig(userId: "")
+                _ = UserService(requestProcessor: MockRequestProcessor(), localStorage: storage, internalConfig: config, legacyDefaults: nil)
+                return config.userId
+            }
+            defaults.refused = key
+            XCTAssertEqual(launch(), "buyer")
+            XCTAssertEqual(defaults.string(forKey: legacyUserIdKey), "buyer")
+            XCTAssertFalse(defaults.bool(forKey: LegacyDefaults.migrationCompleteKey))
+            defaults.refused = nil
+            XCTAssertEqual(launch(), "buyer")
+            XCTAssertEqual(defaults.string(forKey: userIdKey), "buyer")
+            XCTAssertEqual(defaults.string(forKey: originalUserIdKey), "anonymous")
+            XCTAssertEqual(defaults.string(forKey: external), "account")
+            XCTAssertTrue(defaults.bool(forKey: LegacyDefaults.migrationCompleteKey))
+            XCTAssertNil(defaults.string(forKey: legacyUserIdKey))
+        }
+    }
+
     func testInitMigratesLegacyUidToNewStorage() {
         let storage = makeStorage()
         storage.set(string: "QON_legacy_uid", forKey: "com.qonversion.keys.storedUserID")
