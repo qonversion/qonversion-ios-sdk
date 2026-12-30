@@ -517,13 +517,13 @@ struct LegacyPurchaseReportMigration {
     }
 
     var hasArchives: Bool {
-        owners.contains { host.data(forKey: $0.mixedPurchasesKey) != nil }
+        host.data(forKey: sharedKey) != nil || owners.contains { host.data(forKey: $0.mixedPurchasesKey) != nil }
             || sources.contains { $0.data(forKey: Self.keyed) != nil || $0.data(forKey: Self.mixed) != nil }
     }
 
     // Scoped independently of the current user's caches. A logout, a return
     // to the original account or a mirrored archive must not re-import a row.
-    private var stagedKey: String {
+    private func stagedKey(for userId: String) -> String {
         "qonversion.keys.legacyPurchaseReports.\(apiKey.utf8.count).\(apiKey).\(userId)"
     }
 
@@ -542,26 +542,52 @@ struct LegacyPurchaseReportMigration {
 
     typealias Payments = [String: [PendingPayment]]
 
-    func pendingPayments(queuedPayments: [StoredRequest] = []) -> Payments {
+    // Keep only validated purchase fields scoped to this project and install.
+    // StoreKit history may first arrive after the active account has changed.
+    private var sharedKey: String {
+        let original = originalUserId.flatMap { $0.isEmpty ? nil : $0 } ?? userId
+        return "qonversion.keys.legacySharedPurchases.\(apiKey.utf8.count).\(apiKey).\(original)"
+    }
+
+    private typealias SharedRows = [String: [String: [Purchase]]]
+
+    func pendingPayments(queuedPayments: [StoredRequest] = [], access: TransactionAccess? = nil) -> Payments {
         guard !apiKey.isEmpty, !userId.isEmpty else { return [:] }
         let archives = sources
-        var pending: Payments = [:]
+        var rowsByID = host.data(forKey: sharedKey).flatMap { try? JSONDecoder().decode(SharedRows.self, from: $0) } ?? [:]
+        let previousPairs = rowsByID
         for owner in owners {
             let rows = owner.mixedPurchases + archives.flatMap { owner.purchases(in: $0) }
-            for (id, matches) in Dictionary(grouping: rows, by: \.transaction_id) {
+            for (id, matches) in Dictionary(grouping: rows, by: \.transaction_id) where previousPairs[id] == nil {
                 guard let first = matches.first,
                       matches.allSatisfy({ $0.original_transaction_id == first.original_transaction_id && $0.product == first.product })
                 else { continue }
+                rowsByID[id, default: [:]][owner.userId] = matches
+            }
+        }
+        let state = access?.snapshot()
+        var pending: Payments = [:]
+        var handled: [String: Set<String>] = [:]
+        for (id, rows) in rowsByID {
+            for (uid, matches) in rows {
+                guard let first = matches.first, first.transaction_id == id else { continue }
+                if previousPairs[id] == nil && rows.count > 1 && state?.excludes(id, userId: uid) == true { continue }
+                let key = stagedKey(for: uid)
+                if handled[uid] == nil { handled[uid] = Set(host.stringArray(forKey: key) ?? []) }
                 pending[id, default: []].append(PendingPayment(
-                    userId: owner.userId, originalId: first.original_transaction_id, product: first.product,
-                    options: Purchase.options(from: matches), stagedKey: owner.stagedKey
+                    userId: uid, originalId: first.original_transaction_id, product: first.product,
+                    options: Purchase.options(from: matches), stagedKey: key
                 ))
             }
         }
+        let pairs = rowsByID.filter { id, _ in
+            guard let candidates = pending[id], candidates.count == 2 else { return false }
+            return candidates[0].originalId == candidates[1].originalId && candidates[0].product == candidates[1].product
+        }
+        if pairs != previousPairs, let data = try? JSONEncoder().encode(pairs) { host.set(data, forKey: sharedKey) }
 
         // Record queued payments before waiting for StoreKit. Keep both candidates
         // until both are staged so a restart never promotes the last one to owner.
-        var handled = Dictionary(uniqueKeysWithValues: owners.map { ($0.userId, Set(host.stringArray(forKey: $0.stagedKey) ?? [])) })
         let previous = handled
         for request in queuedPayments where request.operation == .payment {
             guard let id = request.archivedTransactionId, let uid = request.purchaseUserId, let candidates = pending[id] else { continue }
@@ -569,8 +595,8 @@ struct LegacyPurchaseReportMigration {
                 handled[candidate.userId]?.insert(id)
             }
         }
-        for owner in owners {
-            if let ids = handled[owner.userId], ids != previous[owner.userId] { host.set(ids.sorted(), forKey: owner.stagedKey) }
+        for (uid, ids) in handled where ids != previous[uid] {
+            host.set(ids.sorted(), forKey: stagedKey(for: uid))
         }
         return pending.filter { id, candidates in
             candidates.contains { handled[$0.userId]?.contains(id) == false }
@@ -581,10 +607,13 @@ struct LegacyPurchaseReportMigration {
     func stage(store: StoreKitFacadeInterface, service: PurchasesServiceInterface, queue: RequestsStorageInterface,
                access: TransactionAccess, gate: TransactionReportsGate, prepared: Payments? = nil,
                alreadyHandled: (String, String) -> Bool = { _, _ in false }) async -> [String: Set<String>] {
-        let pending = prepared ?? pendingPayments()
+        let pending = prepared ?? pendingPayments(access: access)
         guard !pending.isEmpty, let history = try? await store.historicalData().verified else { return [:] }
 
-        var staged = Dictionary(uniqueKeysWithValues: owners.map { ($0.userId, Set(host.stringArray(forKey: $0.stagedKey) ?? [])) })
+        var staged: [String: Set<String>] = [:]
+        for payment in pending.values.joined() where staged[payment.userId] == nil {
+            staged[payment.userId] = Set(host.stringArray(forKey: payment.stagedKey) ?? [])
+        }
         var added: [String: Set<String>] = [:]
         for transaction in history {
             guard let id = transaction.id, let candidates = pending[id] else { continue }
@@ -596,7 +625,8 @@ struct LegacyPurchaseReportMigration {
                 let userId = payment.userId
                 // A concurrent restore, listener or launch sweep can decide the
                 // next entry while this loop is staging the previous one.
-                guard !access.snapshot().excludes(id, userId: userId) else { continue }
+                let state = access.snapshot()
+                if reportOnly ? state.blocksReport(id, userId: userId) : state.excludes(id, userId: userId) { continue }
 
                 // Replay or the unfinished sweep may have delivered the purchase
                 // while history was suspended. A live failure may have queued it.

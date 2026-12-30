@@ -134,7 +134,8 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                     guard let uid = stored.purchaseUserId, readyUsers.contains(uid) else { continue }
                     // Staging and user creation can outlive a restore or a
                     // terminal rejection. Never post that stale assignment.
-                    if let id = stored.transactionId, let state = self.transactionAccess?.snapshot(), state.excludes(id, userId: uid) {
+                    if let id = stored.transactionId, let state = self.transactionAccess?.snapshot(),
+                       stored.legacyReportOnly ? state.blocksReport(id, userId: uid) : state.excludes(id, userId: uid) {
                         if state.denials.contains(id) { self.requestsStorage.remove(stored) }
                         continue
                     }
@@ -173,7 +174,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                 }
                 let isCurrentUser = self.userIdProvider == nil || stored.purchaseUserId == self.userIdProvider?.getUserId()
                 // History cannot acknowledge a payment or take its StoreKit claim.
-                let transactionId = isCurrentUser && stored.operation != .history && !stored.legacyReportOnly ? stored.transactionId : nil
+                let transactionId = isCurrentUser && stored.operation != .history ? stored.transactionId : nil
                 let claim = transactionId.flatMap { self.reportsGate.tryTakeForReplay($0, in: replaySession) }
                 if transactionId != nil && claim == nil && stored.operation != .restore {
                     continue
@@ -185,7 +186,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                         if let claim { gate.release(claim) }
                         continue
                     }
-                    if stored.retry != nil, let owner = state?.owners[id], owner != stored.purchaseUserId {
+                    if stored.retry != nil, !stored.legacyReportOnly, let owner = state?.owners[id], owner != stored.purchaseUserId {
                         if let claim { gate.release(claim) }
                         continue
                     }
@@ -298,8 +299,10 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                         }
                         self.requestsStorage.remove(stored)
                         if let claim {
-                            let userId = stored.purchaseUserId
-                            if accepted, let id = stored.transactionId, let owner = self.transactionAccess?.owner(of: id), owner != userId {
+                            // Coordinate the active UID with the unfinished sweep without
+                            // interpreting acknowledgement of an archive as ownership.
+                            let userId = stored.legacyReportOnly ? nil : stored.purchaseUserId
+                            if accepted, !stored.legacyReportOnly, let id = stored.transactionId, let owner = self.transactionAccess?.owner(of: id), owner != userId {
                                 // The HTTP request succeeded, but a different account owns
                                 // delivery. Resume any parked observation without marking
                                 // this transaction as reported for the current user.

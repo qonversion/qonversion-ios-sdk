@@ -39,6 +39,76 @@ final class LegacyPurchaseReplayTests: XCTestCase {
         }
     }
 
+    private func seedSharedArchive() throws -> StubNetworkProvider {
+        defaults.set("identified", forKey: LegacyDefaults.userIdKey)
+        defaults.set("buyer", forKey: "com.qonversion.keys.originalUserID")
+        defaults.set(try archive(["shared"], uid: "identified", mixed: true), forKey: "storedRequests")
+        defaults.set(try archive(["shared"]), forKey: archiveKey)
+        let network = StubNetworkProvider()
+        network.stub("POST", "/v4/users", body: #"{"id":"identified","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+        network.stub("POST", path, body: #"{"user_id":"buyer"}"#)
+        network.stub("POST", "/v4/users/identified/purchases", body: #"{"user_id":"identified"}"#)
+        network.stub("GET", "/v4/users/identified/entitlements", body: #"{"object":"list","data":[]}"#)
+        return network
+    }
+
+    func testDualArchiveRemembersBothUIDsWhenHistoryArrivesAfterAccountChange() async throws {
+        let network = try seedSharedArchive()
+        let store = MockStoreKit2Wrapper()
+        await launch(store: store, network: network).replayStoredRequests()?.value
+        defaults.set("third", forKey: UserServiceStorageKeys.userIdKey.rawValue)
+        store.fetchAllResult = [verifiedPurchase("shared")]
+        let next = launch(store: store, network: network)
+        await next.replayStoredRequests()?.value
+        XCTAssertEqual(next.servicesAssembly.miscAssembly.internalConfig.userId, "third")
+        XCTAssertEqual(network.recordedRequests("POST", "/v4/users/identified/purchases").count, 1)
+        XCTAssertEqual(try receipts(network), ["verified-shared"])
+        XCTAssertNil(TransactionAccess(localStorage: next.servicesAssembly.miscAssembly.localStorage()).owner(of: "shared"))
+    }
+
+    func testDualArchiveAndUnfinishedSweepShareOneActiveReport() async throws {
+        let network = try seedSharedArchive()
+        let store = MockStoreKit2Wrapper()
+        store.fetchAllResult = [verifiedPurchase("shared")]
+        store.fetchUnfinishedResult = store.fetchAllResult
+        let assembly = launch(store: store, network: network)
+        await assembly.replayStoredRequests()?.value
+        await assembly.purchasesManager().processUnfinishedTransactions()
+        XCTAssertEqual(network.recordedRequests("POST", "/v4/users/identified/purchases").count, 1)
+        XCTAssertEqual(try receipts(network), ["verified-shared"])
+    }
+
+    func testDualArchiveWhenUnfinishedSweepBeatsHistory() async throws {
+        try await checkEarlySweep(status: 200)
+    }
+
+    func testDualArchiveAfterRetryableLiveFailure() async throws {
+        try await checkEarlySweep(status: 503)
+    }
+
+    func testDualArchiveAfterRestoreRequiredForActiveUID() async throws {
+        try await checkEarlySweep(status: 422)
+    }
+
+    private func checkEarlySweep(status: Int) async throws {
+        let network = try seedSharedArchive()
+        let body = status == 422
+            ? #"{"error":{"code":"restore_required","type":"logical","message":"Explicit restore required"}}"#
+            : #"{"user_id":"identified"}"#
+        network.stub("POST", "/v4/users/identified/purchases", status: status, body: body)
+        let store = ParkedHistory()
+        store.allowFinish = true
+        let assembly = launch(store: store, network: network)
+        let replay = assembly.replayStoredRequests()
+        defer { store.history.open() }
+        try await store.history.requireArrivals()
+        await assembly.purchasesManager().processUnfinishedTransactions()
+        store.history.open()
+        try await requireReplayCompletion(replay)
+        XCTAssertEqual(network.recordedRequests("POST", "/v4/users/identified/purchases").count, 1)
+        XCTAssertEqual(try receipts(network), ["verified-shared"])
+    }
+
     func testDualArchiveReportsOriginalMixedAndActiveKeyedPaymentsOnce() async throws {
         try await checkDualArchiveReplay(mixedOwner: "buyer", keyedOwner: "identified", retry: false)
     }
@@ -428,6 +498,7 @@ private func verifiedPurchase(_ id: String) -> Qonversion.Transaction {
 }
 
 private final class ParkedHistory: StoreKitWrapperInterface, @unchecked Sendable {
+    var allowFinish = false
     let history = CacheTestGate()
 
     func fetchAll() async -> StoreTransactionBatch {
@@ -442,7 +513,7 @@ private final class ParkedHistory: StoreKitWrapperInterface, @unchecked Sendable
     func purchase(product: StoreKit.Product, options: Qonversion.PurchaseOptions) async throws -> Qonversion.Transaction {
         throw MockError.noStub
     }
-    func finish(_ transaction: Qonversion.Transaction) async { XCTFail("HTTP replay must not finish purchases") }
+    func finish(_ transaction: Qonversion.Transaction) async { if !allowFinish { XCTFail("HTTP replay must not finish purchases") } }
     func transactionUpdates() -> AsyncStream<Qonversion.Transaction> { AsyncStream { $0.finish() } }
     func storefrontUpdates() -> AsyncStream<Void> { AsyncStream { $0.finish() } }
 

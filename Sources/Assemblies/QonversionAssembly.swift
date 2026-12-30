@@ -141,7 +141,7 @@ final class QonversionAssembly {
         // A logout during history also resets the in-memory reports gate.
         // Publish only validated archive candidates before the unfinished sweep
         // starts. Neither the sweep nor a live handoff has to wait for history.
-        let pending = migration.pendingPayments(queuedPayments: queue.fetchRequests())
+        let pending = migration.pendingPayments(queuedPayments: queue.fetchRequests(), access: access)
         let gate = miscAssembly.transactionReportsGate()
         gate.registerLegacyPayments(pending.compactMapValues { $0.count == 1 ? $0.first : nil })
         let replay = processor.processStoredRequests()
