@@ -1412,10 +1412,15 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         }
         // Marked heard only once it reaches a subscriber: an approval nobody
         // received must come back after the next launch.
-        deferredPurchasesMulticast.yield(.init(session: session, value: deferredPurchase)) { [weak self] in
+        let scope = launchModeProvider.launchMode == .analytics ? reportUserId : nil
+        let accepted = deferredPurchasesMulticast.yield(.init(session: session, value: deferredPurchase), scope: scope) { [weak self] in
             guard let transactionId else { return }
 
             self?.markHeardByHost(transactionId)
+        }
+        guard accepted else {
+            if let transactionId { unclaim([transactionId]) }
+            return
         }
         entitlementsMulticast.yield(.init(session: session, value: deferredPurchase.entitlements))
     }
@@ -1480,7 +1485,8 @@ extension PurchasesManager: UserChangedObserver {
         // to their owner. Never forward another account's Analytics event.
         // SDK-finished purchases cannot be redelivered by StoreKit, so
         // rebuild their pending events without the old entitlement snapshot.
-        let undelivered = deferredPurchasesMulticast.clearBacklog().map(\.value)
+        let scope = launchModeProvider.launchMode == .analytics ? userIdProvider.getUserId() : nil
+        let undelivered = deferredPurchasesMulticast.clearBacklog(keepingLiveFor: scope).map(\.value)
         // The owner transition also expires the old fresh window for clients
         // that resolve entitlements during teardown.
         entitlementsManager.invalidateFreshBackendCache()

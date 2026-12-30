@@ -340,12 +340,17 @@ Task {
         // win-back offer unless you explicitly pass a different offer.
         // Call purchase() now, or keep the intent and trigger it
         // when the app is ready (e.g. after onboarding)
-        let result = try await intent.purchase()
+        do {
+            let result = try await intent.purchase()
+            refreshUI(with: result.entitlements)
+        } catch {
+            // Handle cancellation or failure and keep listening.
+        }
     }
 }
 ```
 
-Keep one long-lived consumer per event stream. Both `deferredPurchases` and `promoPurchaseIntents` broadcast live events to all active subscribers. Within the same account, events with no subscriber wait in memory for the next one. In Analytics mode, switching accounts clears pending events for unfinished purchases. A new subscriber on a different account does not receive the previous account’s purchase. If a reader exits early, unread events that no other subscriber has received become available again.
+Keep one long-lived consumer per event stream. Both `deferredPurchases` and `promoPurchaseIntents` broadcast live events to all active subscribers. Within the same account, events with no subscriber wait in memory for the next one. In Analytics mode, switching to a different Qonversion user ID discards unread purchase events, even on an open stream. StoreKit can redeliver unfinished transactions when the original user returns. If a reader exits early, unread events that no other subscriber has received become available again.
 
 Deduplicate deliveries by transaction ID and persist fulfilled purchases. The in-memory buffer disappears when the process exits. StoreKit may redeliver unfinished transactions on a later launch.
 

@@ -442,6 +442,15 @@ struct LegacyPurchaseReportMigration {
     let apiKey: String
     let userId: String
 
+    var originalUserId: String? = nil
+
+    // A pre-identify payment still belongs to the install's original UID.
+    // Never discover additional accounts by enumerating the archive.
+    private var owners: [Self] {
+        guard let originalUserId, !originalUserId.isEmpty, originalUserId != userId else { return [self] }
+        return [self, Self(host: host, mirror: nil, apiKey: apiKey, userId: originalUserId)]
+    }
+
     private var sources: [UserDefaults] {
         [host, LegacyDefaults.matchingMirror(for: userId, suite: mirror)].compactMap { $0 }
     }
@@ -465,6 +474,7 @@ struct LegacyPurchaseReportMigration {
 
     func recordFailure(keyed: Data?, mixed: Data? = nil) {
         var pending = ["project": apiKey, "uid": userId]
+        pending["original"] = originalUserId ?? ""
         pending[Self.keyed] = keyed.map(digest)
         pending[Self.mixed] = mixed.map(digest)
         host.set(pending, forKey: Self.retryKey)
@@ -472,7 +482,8 @@ struct LegacyPurchaseReportMigration {
 
     func resumeArchives(from source: UserDefaults) {
         guard var pending = host.dictionary(forKey: Self.retryKey) as? [String: String],
-              pending["project"] == apiKey, pending["uid"] == userId else { return }
+              pending["project"] == apiKey, pending["uid"] == userId,
+              pending["original"] == nil || pending["original"] == (originalUserId ?? "") else { return }
         func verified(_ key: String) -> Data? {
             guard let expected = pending[key], let data = source.data(forKey: key),
                   digest(data) == expected else { return nil }
@@ -493,6 +504,10 @@ struct LegacyPurchaseReportMigration {
     // A finished consumable may only appear after the host enables history.
     // Retain only identifiers and attribution, never the requests or credentials.
     func preservePurchases(mixed: Data?, keyed: Data? = nil) -> Bool {
+        owners.allSatisfy { $0.preserveOwnerPurchases(mixed: mixed, keyed: keyed) }
+    }
+
+    private func preserveOwnerPurchases(mixed: Data?, keyed: Data?) -> Bool {
         let matches = purchases(mixed: mixed, keyed: keyed)
         guard !matches.isEmpty else { return true }
         let purchases = Set(mixedPurchases + matches)
@@ -502,7 +517,8 @@ struct LegacyPurchaseReportMigration {
     }
 
     var hasArchives: Bool {
-        host.data(forKey: mixedPurchasesKey) != nil || sources.contains { $0.data(forKey: Self.keyed) != nil || $0.data(forKey: Self.mixed) != nil }
+        owners.contains { host.data(forKey: $0.mixedPurchasesKey) != nil }
+            || sources.contains { $0.data(forKey: Self.keyed) != nil || $0.data(forKey: Self.mixed) != nil }
     }
 
     // Scoped independently of the current user's caches. A logout, a return
@@ -513,20 +529,41 @@ struct LegacyPurchaseReportMigration {
 
     @discardableResult
     func stage(store: StoreKitFacadeInterface, service: PurchasesServiceInterface, queue: RequestsStorageInterface,
-               access: TransactionAccess, gate: TransactionReportsGate, alreadyHandled: (String) -> Bool = { _ in false }) async -> Set<String> {
-        guard !apiKey.isEmpty, !userId.isEmpty else { return [] }
-        var staged = Set(host.stringArray(forKey: stagedKey) ?? [])
-        let candidates = Set(mixedPurchases + sources.flatMap { purchases(in: $0) }).filter { !staged.contains($0.transaction_id) }
-        guard !candidates.isEmpty, let history = try? await store.historicalData().verified else { return [] }
+               access: TransactionAccess, gate: TransactionReportsGate,
+               alreadyHandled: (String, String) -> Bool = { _, _ in false }) async -> [String: String] {
+        guard !apiKey.isEmpty, !userId.isEmpty else { return [:] }
+        // One StoreKit scan for both owners. Conflicting archived UIDs cannot
+        // establish ownership, even if the product and signed IDs match.
+        // The mirror belongs to the active account, even when it contains
+        // earlier purchases. Check the owning suite once, then each request.
+        let archives = sources
+        var pending: [String: (owner: Self, matches: [Purchase])] = [:]
+        var conflicts = Set<String>()
+        var staged: [String: Set<String>] = [:]
+        for owner in owners {
+            let uid = owner.userId
+            let transferred = Set(host.stringArray(forKey: owner.stagedKey) ?? [])
+            staged[uid] = transferred
+            let rows = owner.mixedPurchases + archives.flatMap { owner.purchases(in: $0) }
+            for (id, matches) in Dictionary(grouping: rows, by: \.transaction_id) {
+                if transferred.contains(id) || pending[id] != nil {
+                    conflicts.insert(id)
+                } else {
+                    pending[id] = (owner, matches)
+                }
+            }
+        }
+        for id in conflicts { pending[id] = nil }
+        guard !pending.isEmpty, let history = try? await store.historicalData().verified else { return [:] }
 
-        var added = Set<String>()
-        let byId = Dictionary(grouping: candidates, by: \.transaction_id)
+        var added: [String: String] = [:]
         for transaction in history {
-            guard let id = transaction.id, !staged.contains(id),
-                  let matches = byId[id], transaction.revocationDate == nil,
+            guard let id = transaction.id, let (owner, matches) = pending[id],
+                  staged[owner.userId]?.contains(id) == false, transaction.revocationDate == nil,
                   transaction.jws?.isEmpty == false,
                   matches.allSatisfy({ transaction.originalId == $0.original_transaction_id && transaction.productId == $0.product })
             else { continue }
+            let userId = owner.userId
             // A concurrent restore, listener or launch sweep can decide the
             // next entry while this loop is staging the previous one.
             guard !access.snapshot().excludes(id, userId: userId) else { continue }
@@ -538,7 +575,7 @@ struct LegacyPurchaseReportMigration {
                     $0.operation == .payment && $0.transactionId == id && $0.purchaseUserId == userId
                 }
             }
-            if !alreadyHandled(id) && !isQueued() {
+            if !alreadyHandled(userId, id) && !isQueued() {
                 var queued = false
                 let accepted = gate.acceptedDuringTransfer(id, userId: userId) {
                     service.enqueueForUserCreation(transaction, userId: userId, options: Purchase.options(from: matches),
@@ -546,10 +583,10 @@ struct LegacyPurchaseReportMigration {
                     queued = isQueued()
                 }
                 guard queued || accepted else { continue }
-                if queued { added.insert(id) }
+                if queued { added[id] = userId }
             }
-            staged.insert(id)
-            host.set(staged.sorted(), forKey: stagedKey)
+            staged[userId]?.insert(id)
+            host.set(staged[userId]?.sorted(), forKey: owner.stagedKey)
         }
         return added
     }

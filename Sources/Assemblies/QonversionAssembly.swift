@@ -127,7 +127,8 @@ final class QonversionAssembly {
         let processor = servicesAssembly.requestProcessor()
         let migration = LegacyPurchaseReportMigration(
             host: miscAssembly.userDefaults, mirror: servicesAssembly.legacyDefaults,
-            apiKey: miscAssembly.apiKey, userId: miscAssembly.internalConfig.userId
+            apiKey: miscAssembly.apiKey, userId: miscAssembly.internalConfig.userId,
+            originalUserId: miscAssembly.userDefaults.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue)
         )
         guard migration.hasArchives else { return processor.processStoredRequests() }
 
@@ -138,14 +139,7 @@ final class QonversionAssembly {
         // Only a queued payment represents the archived payment. History and
         // restore can have the same UID and transaction ID but different outcomes.
         // A logout during history also resets the in-memory reports gate.
-        let queued = Set(queue.fetchRequests().compactMap { request -> String? in
-            guard request.operation == .payment, request.purchaseUserId == migration.userId else { return nil }
-            if let id = request.transactionId { return id }
-            // Older Swift queues only carried this ID in the dedup key.
-            let prefix = "createPurchase-\(migration.userId)-"
-            guard let key = request.dedupKey, key.hasPrefix(prefix) else { return nil }
-            return String(key.dropFirst(prefix.count))
-        })
+        let queued = queue.fetchRequests().filter { $0.operation == .payment }
         let replay = processor.processStoredRequests()
 
         // A second full pass would immediately retry failed purchases and
@@ -153,12 +147,12 @@ final class QonversionAssembly {
         // all acknowledgement and retry writes on the original queue.
         struct MigratedReports: RequestsStorageInterface {
             let queue: RequestsStorageInterface
-            let userId: String
-            let ids: Set<String>
+            let owners: [String: String]
 
             func fetchRequests() -> [StoredRequest] {
                 queue.fetchRequests().filter {
-                    $0.operation == .payment && $0.purchaseUserId == userId && $0.transactionId.map(ids.contains) == true
+                    guard $0.operation == .payment, let id = $0.transactionId, let user = owners[id] else { return false }
+                    return $0.purchaseUserId == user
                 }
             }
 
@@ -178,13 +172,16 @@ final class QonversionAssembly {
 
         let provider = miscAssembly.internalConfig
         let gate = miscAssembly.transactionReportsGate()
-        let session = gate.currentSession
         return Task {
-            let added = await migration.stage(store: store, service: service, queue: queue, access: access, gate: gate) { id in
-                queued.contains(id) || (gate.wasReported(id) && gate.currentSession == session)
+            let added = await migration.stage(store: store, service: service, queue: queue, access: access, gate: gate) { uid, id in
+                // Logout can make the original owner active during the StoreKit
+                // read. Only count live acknowledgements from that UID's session.
+                let session = gate.currentSession
+                if provider.getUserId() == uid && gate.wasReported(id) && gate.currentSession == session { return true }
+                return queued.contains { $0.matchesPayment(uid: uid, id: id, key: "createPurchase-\(uid)-\(id)", trigger: nil) }
             }
             if !added.isEmpty, let base = processor as? RequestProcessor {
-                let reports = MigratedReports(queue: queue, userId: migration.userId, ids: added)
+                let reports = MigratedReports(queue: queue, owners: added)
                 let followUp = RequestProcessor(
                     baseURL: base.baseURL, networkProvider: base.networkProvider, headersBuilder: base.headersBuilder,
                     errorHandler: base.errorHandler, decoder: base.decoder, retriableRequestKinds: base.retriableRequestKinds,

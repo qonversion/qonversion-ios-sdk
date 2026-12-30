@@ -41,7 +41,7 @@ Every completion-handler API became `async`. Errors are thrown instead of passed
 | `syncHistoricalData()` | `syncHistoricalData()` — unchanged, still once per install |
 | `setDeferredPurchasesListener(listener)` | `for await purchase in Qonversion.shared.deferredPurchases { ... }` |
 | `setEntitlementsUpdateListener(listener)` *(deprecated)* | `entitlementsUpdates` — the entitlements-only projection of the same stream |
-| `setPromoPurchasesDelegate(delegate)` | `for await intent in Qonversion.shared.promoPurchaseIntents { try await intent.purchase() }` |
+| `setPromoPurchasesDelegate(delegate)` | [`Qonversion.shared.promoPurchaseIntents`](#listeners-became-streams) |
 | `handlePurchases([QONStoreKit2PurchaseModel], completion)` | `await handlePurchases([VerificationResult<Transaction>]) -> Bool` — pass StoreKit 2 results directly; the returned flag replaces the completion |
 | `setUserProperty:value:` / `setCustomUserProperty:value:` | `setUserProperty(key:value:)` / `setCustomUserProperty(key:value:)` — the key-first order and `.tenjinAnalyticsInstallationId` are preserved |
 | `userProperties(completion)` | `try await userProperties()` |
@@ -111,7 +111,12 @@ Task {
 // before: conforming to QONPromoPurchasesDelegate
 Task {
     for await intent in Qonversion.shared.promoPurchaseIntents {
-        let result = try await intent.purchase()   // now, or keep the intent for later
+        do {
+            let result = try await intent.purchase()
+            refreshUI(with: result.entitlements)
+        } catch {
+            // Handle cancellation or failure and keep listening.
+        }
     }
 }
 ```

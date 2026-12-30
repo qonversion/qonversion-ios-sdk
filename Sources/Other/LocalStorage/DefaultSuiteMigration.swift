@@ -31,7 +31,10 @@ final class DefaultSuiteMigration {
                        let uid = source.string(forKey: LegacyDefaults.userIdKey), !uid.isEmpty,
                        (destination.string(forKey: LegacyDefaults.userIdKey) ?? uid) == uid,
                        destination.string(forKey: UserServiceStorageKeys.userIdKey.rawValue) == uid {
-                        LegacyPurchaseReportMigration(host: destination, mirror: nil, apiKey: legacyProject, userId: uid)
+                        let original = source.string(forKey: "com.qonversion.keys.originalUserID")
+                        let adopted = destination.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue)
+                        LegacyPurchaseReportMigration(host: destination, mirror: nil, apiKey: legacyProject,
+                                                      userId: uid, originalUserId: original == adopted ? original : nil)
                             .resumeArchives(from: source)
                         // A failed merge may also leave a project-scoped queue
                         // behind after the legacy identity has been adopted.
@@ -90,7 +93,10 @@ final class DefaultSuiteMigration {
                 // its mixed archive. The generic key stays with the host.
                 if key == LegacyDefaults.userIdKey, let legacyProject,
                    let uid = sourceValue as? String, !uid.isEmpty, destination.string(forKey: key) == uid {
-                    let migration = LegacyPurchaseReportMigration(host: destination, mirror: nil, apiKey: legacyProject, userId: uid)
+                    let original = source.string(forKey: "com.qonversion.keys.originalUserID")
+                    let copiedOriginal = destination.string(forKey: "com.qonversion.keys.originalUserID")
+                    let migration = LegacyPurchaseReportMigration(host: destination, mirror: nil, apiKey: legacyProject,
+                                                                  userId: uid, originalUserId: original == copiedOriginal ? original : nil)
                     reports = migration
                     let mixed = source.data(forKey: LegacyPurchaseReportMigration.mixed)
                     guard migration.preservePurchases(mixed: mixed) else {

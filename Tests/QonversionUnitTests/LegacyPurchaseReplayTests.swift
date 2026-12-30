@@ -138,6 +138,36 @@ final class LegacyPurchaseReplayTests: XCTestCase {
         XCTAssertTrue(queue.fetchRequests().isEmpty)
     }
 
+    func testOriginalUsersQueuedAndLivePaymentsAreNotRepeatedAcrossLogoutDuringHistory() async throws {
+        defaults.set("identified", forKey: LegacyDefaults.userIdKey)
+        defaults.set("buyer", forKey: "com.qonversion.keys.originalUserID")
+        defaults.set(try archive(["shared", "new"]), forKey: archiveKey)
+        let store = ParkedHistory()
+        let network = StubNetworkProvider()
+        network.stub("POST", path, body: #"{"user_id":"buyer"}"#)
+        network.stub("POST", "/v4/users", body: #"{"id":"buyer","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+        let assembly = launch(store: store, network: network)
+        let misc = assembly.servicesAssembly.miscAssembly
+        assembly.servicesAssembly.purchasesService().enqueueForUserCreation(
+            verifiedPurchase("new"), userId: "buyer", options: nil, trigger: .initialization
+        )
+        let replay = assembly.replayStoredRequests()
+        defer { store.history.open() }
+        try await store.history.requireArrivals()
+        try await requireCacheCheckpoint { misc.requestsStorage().fetchRequests().isEmpty }
+        await assembly.userManager().logout()
+        XCTAssertEqual(misc.internalConfig.userId, "buyer")
+        let gate = misc.transactionReportsGate()
+        let claim = try XCTUnwrap(gate.tryTake("shared"))
+        _ = try await assembly.servicesAssembly.purchasesService().send(verifiedPurchase("shared"), userId: "buyer")
+        gate.markDelivered(claim)
+        store.history.open()
+        await replay?.value
+        await launch(store: store, network: network).replayStoredRequests()?.value
+        XCTAssertEqual(try receipts(network), ["verified-new", "verified-shared"])
+        XCTAssertTrue(misc.requestsStorage().fetchRequests().isEmpty)
+    }
+
     func testFirstUpgradeSweepDeliveredWhileHistoryIsParkedLeavesNoDuplicateForNextLaunch() async throws {
         defaults.set("buyer", forKey: LegacyDefaults.userIdKey)
         defaults.set(try archive(["shared"]), forKey: archiveKey)

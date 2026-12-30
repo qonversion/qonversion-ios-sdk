@@ -1227,6 +1227,40 @@ final class UserManagerTests: XCTestCase {
 
     // MARK: - User info
 
+    func testUserInfoFinishingAfterSameUidIdentifyPreservesLinkedUser() async throws {
+        try await checkDelayedUserInfoAfterIdentify(version: nil)
+    }
+
+    func testUserInfoFinishingAfterSameUidIdentifyKeepsTheStoreVersion() async throws {
+        try await checkDelayedUserInfoAfterIdentify(version: "1.0.3")
+    }
+
+    private func checkDelayedUserInfoAfterIdentify(version: String?) async throws {
+        appTransactionReader.originalAppVersionResult = version
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        let gate = TestGate()
+        service.userResult = try makeUser(id: anonUid)
+        service.onUser = { await gate.wait() }
+
+        async let pending = manager.userInfo()
+        try await requireCheckpoint(gate.entered)
+        let linked = try await manager.identify("external_1")
+        XCTAssertEqual(linked.id, anonUid)
+        XCTAssertEqual(linked.identityId, "external_1")
+        await gate.open()
+
+        let result = try await pending
+        let persisted = try storage.object(forKey: userStorageKey, dataType: Qonversion.User.self)
+        let repeated = try await manager.identify("external_1")
+        XCTAssertEqual(result.identityId, "external_1")
+        XCTAssertEqual(result.originalAppVersion, version)
+        XCTAssertEqual(persisted?.identityId, "external_1")
+        XCTAssertEqual(persisted?.originalAppVersion, version)
+        XCTAssertEqual(repeated.identityId, "external_1")
+        XCTAssertEqual(service.userCallsCount, 1)
+    }
+
     func testUserInfoFetchesUserAfterGate() async throws {
         service.createUserResult = try makeUser(id: anonUid)
         service.userResult = try makeUser(id: anonUid)

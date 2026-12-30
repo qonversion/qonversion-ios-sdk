@@ -574,8 +574,14 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
             let suite = UUID().uuidString
             let defaults = try XCTUnwrap(DropOnce(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
-            let raw = try archive([request("paid", product: "coins"), request("other", product: "coins", uid: "other")])
-            let dedicated = try archive(["owned": request("owned", product: "life")])
+            let raw = try archive([
+                request("paid", product: "coins"), request("other", product: "coins", uid: "other"),
+                request("before", product: "coins", uid: "anonymous")
+            ])
+            let dedicated = try archive([
+                "owned": request("owned", product: "life"),
+                "first": request("first", product: "coins", uid: "anonymous")
+            ])
             source.set("buyer", forKey: LegacyDefaults.userIdKey)
             source.set("anonymous", forKey: "com.qonversion.keys.originalUserID")
             source.set("external-B", forKey: "com.qonversion.keys.identityUserID")
@@ -613,6 +619,16 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
             XCTAssertNil(defaults.object(forKey: failed))
             let retry = "qonversion.keys.legacyArchiveRetry"
             source.set(dedicated, forKey: keyed)
+            source.set("other", forKey: "com.qonversion.keys.originalUserID")
+            move()
+            XCTAssertNotNil(defaults.dictionary(forKey: retry)?[keyed])
+            source.set("anonymous", forKey: "com.qonversion.keys.originalUserID")
+            if failed == keyed {
+                // Older retry markers predate the optional original owner.
+                var previous = try XCTUnwrap(defaults.dictionary(forKey: retry))
+                previous.removeValue(forKey: "original")
+                defaults.set(previous, forKey: retry)
+            }
             defaults.droppedKey = "qonversion.keys.legacyMixedPurchases.7.project.buyer"
             move()
             XCTAssertNil(defaults.droppedKey)
@@ -627,14 +643,43 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
             XCTAssertNil(defaults.object(forKey: "com.qonversion.keys.entitlements"))
             XCTAssertNil(defaults.object(forKey: mixed))
             XCTAssertEqual(source.data(forKey: mixed), raw)
-            store.historicalDataResult = ["paid", "owned", "other", "changed"].map {
+            store.historicalDataResult = ["paid", "owned", "other", "changed", "before", "first"].map {
                 .init(id: $0, originalId: $0, productId: $0 == "owned" || $0 == "changed" ? "life" : "coins", jws: "verified-" + $0)
             }
-            let migration = LegacyPurchaseReportMigration(host: defaults, mirror: nil, apiKey: "project", userId: "buyer")
+            let migration = LegacyPurchaseReportMigration(host: defaults, mirror: nil, apiKey: "project",
+                                                          userId: "buyer", originalUserId: "anonymous")
             let queue = misc.requestsStorage()
-            await migration.stage(store: store, service: services.purchasesService(), queue: queue,
-                                  access: TransactionAccess(localStorage: misc.localStorage()), gate: misc.transactionReportsGate())
-            XCTAssertEqual(queue.fetchRequests().compactMap(\.transactionId).sorted(), ["owned", "paid"])
+            let added = await migration.stage(store: store, service: services.purchasesService(), queue: queue,
+                                              access: TransactionAccess(localStorage: misc.localStorage()), gate: misc.transactionReportsGate())
+            XCTAssertEqual(added, ["paid": "buyer", "owned": "buyer", "before": "anonymous", "first": "anonymous"])
+        }
+    }
+
+    func testOnlyOriginalUsersMixedArchiveSurvivesStandardMigrationWithoutAMirror() async throws {
+        let source = TestDefaults.makeIsolated()
+        source.set("buyer", forKey: LegacyDefaults.userIdKey)
+        source.set("original", forKey: "com.qonversion.keys.originalUserID")
+        let raw = try archive([request("before", product: "coins", uid: "original")])
+        source.set(raw, forKey: mixed)
+        let keys = SDKStorageKeys.defaultSuiteMigrationKeys(currentApiKey: "project", standardDefaults: source)
+        DefaultSuiteMigration(source: source, destination: host).move(keys: keys, legacyProject: "project")
+        XCTAssertEqual(source.data(forKey: mixed), raw)
+        XCTAssertNil(host.data(forKey: mixed))
+        let wrapper = MockStoreKit2Wrapper()
+        let network = StubNetworkProvider()
+        network.stub("POST", "/v4/users", body: #"{"id":"original","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+        network.stub("POST", "/v4/users/original/purchases", body: #"{"user_id":"original"}"#)
+        for start in 0...2 {
+            if start == 1 {
+                wrapper.fetchAllResult = [.init(id: "before", originalId: "before", productId: "coins", jws: "verified")]
+            }
+            let assembly = QonversionAssembly(apiKey: "project", userDefaults: host)
+            assembly.servicesAssembly.storeKitWrapperOverride = wrapper
+            assembly.servicesAssembly.networkProviderOverride = network
+            try await requireReplayCompletion(assembly.replayStoredRequests())
+            XCTAssertEqual(network.recordedRequests("POST", "/v4/users/original/purchases").count, start == 0 ? 0 : 1)
+            XCTAssertTrue(network.recordedRequests("POST", "/v4/users/buyer/purchases").isEmpty)
+            XCTAssertEqual(assembly.servicesAssembly.miscAssembly.internalConfig.userId, "buyer")
         }
     }
 
@@ -768,7 +813,7 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
             XCTAssertEqual(accepted.wait(timeout: .now() + 5), .success)
         }
         let staging = Task.detached {
-            await migration.stage(store: self.store, service: interleaved, queue: queue, access: access, gate: gate) { gate.wasReported($0) }
+            await migration.stage(store: self.store, service: interleaved, queue: queue, access: access, gate: gate) { _, id in gate.wasReported(id) }
         }
         try await requireCheckpoint(enqueued)
         _ = try await live.send(transaction, userId: "buyer")
@@ -804,12 +849,52 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
         XCTAssertEqual(retry.fetchRequests().compactMap(\.transactionId), ["1"])
     }
 
+    func testOriginalPaymentUsesTheActiveAccountsMirrorAndRejectsSharedTransactionIDs() async throws {
+        mirror.set("buyer", forKey: LegacyDefaults.userIdKey)
+        mirror.set(try archive([
+            request("owned", product: "coins", uid: "original"),
+            request("ambiguous", product: "coins", uid: "original")
+        ]), forKey: mixed)
+        host.set(try archive(["ambiguous": request("ambiguous", product: "coins")]), forKey: keyed)
+        store.historicalDataResult = ["owned", "ambiguous"].map {
+            .init(id: $0, originalId: $0, productId: "coins", jws: "verified-" + $0)
+        }
+        let migration = LegacyPurchaseReportMigration(host: host, mirror: mirror, apiKey: "project",
+                                                      userId: "buyer", originalUserId: "original")
+        let misc = MiscAssembly(apiKey: "project", userDefaults: host, internalConfig: InternalConfig(userId: "buyer"))
+        let services = ServicesAssembly(apiKey: "project", miscAssembly: misc)
+        misc.servicesAssembly = services
+        let queue = misc.requestsStorage()
+        let added = await migration.stage(store: store, service: services.purchasesService(), queue: queue,
+                                          access: TransactionAccess(localStorage: misc.localStorage()), gate: misc.transactionReportsGate())
+        XCTAssertEqual(added, ["owned": "original"])
+        XCTAssertEqual(queue.fetchRequests().compactMap(\.purchaseUserId), ["original"])
+    }
+
+    func testLaunchReplaysEachLegacyPaymentForItsArchivedOwnerAfterAUserCreationOutage() async throws {
+        try await checkReplayAfterOutage(switched: true)
+    }
+
     func testLaunchReplaysBothQueuesAsV4AfterAUserCreationOutage() async throws {
+        try await checkReplayAfterOutage(switched: false)
+    }
+
+    private func checkReplayAfterOutage(switched: Bool) async throws {
+        let owner = switched ? "original" : "buyer"
+        if switched { host.set(owner, forKey: "com.qonversion.keys.originalUserID") }
         host.set("buyer", forKey: LegacyDefaults.userIdKey)
-        host.set(try archive(["1": request("1", product: "test.lifetime")]), forKey: keyed)
-        host.set(try archive([request("0", product: "test.consumable")]), forKey: mixed)
+        host.set(try archive(["1": request("1", product: "test.lifetime", uid: owner)]), forKey: keyed)
+        host.set(try archive([
+            request("0", product: "test.consumable", uid: owner),
+            request("2", product: "test.lifetime"),
+            request("3", product: "test.lifetime", uid: "foreign"),
+            request("4", product: "test.lifetime", uid: "original", key: "foreign", bearer: "foreign")
+        ]), forKey: mixed)
         let wrapper = MockStoreKit2Wrapper()
         wrapper.fetchAllResult = [
+            .init(id: "2", originalId: "2", productId: "test.lifetime", jws: "verified-2"),
+            .init(id: "3", originalId: "3", productId: "test.lifetime", jws: "verified-3"),
+            .init(id: "4", originalId: "4", productId: "test.lifetime", jws: "verified-4"),
             .init(id: "1", originalId: "1", productId: "test.lifetime", jws: "verified-1"),
             .init(id: "0", originalId: "0", productId: "test.consumable", jws: "verified-0")
         ]
@@ -819,6 +904,7 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
             network.stub("POST", "/v4/users", status: offline ? 503 : 200,
                          body: #"{"id":"buyer","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
             network.stub("POST", "/v4/users/buyer/purchases", body: #"{"user_id":"buyer"}"#)
+            network.stub("POST", "/v4/users/original/purchases", body: #"{"user_id":"original"}"#)
             network.stub("POST", "/v4/devices")
             let assembly = QonversionAssembly(apiKey: "project", userDefaults: host)
             assembly.servicesAssembly.storeKitWrapperOverride = wrapper
@@ -828,17 +914,26 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
             queue.append(auxiliary)
             try await requireReplayCompletion(assembly.replayStoredRequests())
             XCTAssertFalse(queue.fetchRequests().contains(auxiliary))
-            XCTAssertEqual(queue.fetchRequests().compactMap(\.transactionId).sorted(), offline ? ["0", "1"] : [])
+            XCTAssertEqual(queue.fetchRequests().compactMap(\.transactionId).sorted(), offline ? ["0", "1", "2"] : [])
             XCTAssertTrue(network.recordedRequests("POST", "/v1/user/purchase").isEmpty)
             return network
         }
 
         let outage = try await launch(offline: true)
-        XCTAssertEqual(outage.recordedRequests("POST", "/v4/users").count, 1)
+        XCTAssertEqual(outage.recordedRequests("POST", "/v4/users").count, switched ? 2 : 1)
         XCTAssertEqual(outage.recordedRequests("POST", "/v4/devices").count, 1)
         XCTAssertTrue(outage.recordedRequests("POST", "/v4/users/*/purchases").isEmpty)
         let recovered = try await launch(offline: false)
-        XCTAssertEqual(recovered.recordedRequests("POST", "/v4/users/buyer/purchases").count, 2)
+        func ids(_ uid: String) throws -> [String] {
+            try recovered.recordedRequests("POST", "/v4/users/\(uid)/purchases").map {
+                let body = try JSONSerialization.jsonObject(with: XCTUnwrap($0.httpBody)) as? [String: Any]
+                let data = body?["store_data"] as? [String: Any]
+                return try XCTUnwrap(data?["transaction_id"] as? String)
+            }.sorted()
+        }
+        XCTAssertEqual(try ids("buyer"), switched ? ["2"] : ["0", "1", "2"])
+        XCTAssertEqual(try ids("original"), switched ? ["0", "1"] : [])
+        XCTAssertEqual(host.string(forKey: UserServiceStorageKeys.userIdKey.rawValue), "buyer")
         let again = try await launch(offline: false)
         XCTAssertTrue(again.recordedRequests("POST", "/v4/users/*/purchases").isEmpty)
     }

@@ -2422,6 +2422,8 @@ final class PurchasesManagerTests: XCTestCase {
     }
 
     func testCancellationDuringAccountRefreshDoesNotAcknowledgeThePurchase() async throws {
+        // Use an SDK-finished purchase to exercise the cross-UID refresh.
+        manager = makeManager(launchMode: .subscriptionManagement)
         let subscription = manager.deferredPurchases()
         facade.unfinishedTransactionsResult = [makeTransaction(id: "unread")]
         await manager.processUnfinishedTransactions()
@@ -2505,6 +2507,56 @@ final class PurchasesManagerTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 200_000_000)
         let received: [[String: Qonversion.Entitlement]] = await collector.received
         XCTAssertTrue(received.isEmpty, "the previous user's snapshot must not reach the new user's subscriber")
+    }
+
+    func testAnalyticsExistingStreamAcrossAccounts() async throws {
+        manager = makeManager(launchMode: .analytics)
+        let first = userManager.user
+        let stream = manager.deferredPurchases()
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "owned-by-first")]
+        await manager.processUnfinishedTransactions()
+        XCTAssertEqual(manager.deferredPurchasesMulticast.backlogCount, 0)
+        XCTAssertEqual(service.sentTransactions.count, 1)
+
+        config.userId = "second"
+        userManager.user = try JSONDecoder.qonversionTest.decode(
+            Qonversion.User.self,
+            from: Data(#"{"id":"second","created_at":"2023-11-14T22:13:20Z","environment":"prod"}"#.utf8))
+        manager.userDidChange()
+        await manager.processUnfinishedTransactions()
+        XCTAssertEqual(manager.deferredPurchasesMulticast.backlogCount, 0)
+        XCTAssertEqual(service.sentTransactions.count, 1)
+        XCTAssertTrue(facade.finishedTransactions.isEmpty)
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "owned-by-second")]
+        await manager.processUnfinishedTransactions()
+        let collector = StreamCollector(stream)
+        await waitUntil { await !collector.received.isEmpty }
+        let records = await collector.received
+        XCTAssertEqual(records.map { $0.transaction.id }, ["owned-by-second"])
+
+        config.userId = uid
+        userManager.user = first
+        manager.userDidChange()
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "owned-by-first")]
+        await manager.processUnfinishedTransactions()
+        await waitUntil { await collector.received.count >= 2 }
+        let delivered = await collector.received
+        XCTAssertEqual(delivered.map { $0.transaction.id }, ["owned-by-second", "owned-by-first"])
+        XCTAssertTrue(facade.finishedTransactions.isEmpty)
+    }
+
+    func testAnalyticsLiveStreamRefreshesUnreadPurchaseForSameUID() async {
+        let stream = manager.deferredPurchases()
+        facade.unfinishedTransactionsResult = [makeTransaction(id: "same-uid")]
+        await manager.processUnfinishedTransactions()
+        manager.userDidChange()
+        entitlementsManager.entitlementsResult = ["fresh": entitlement(id: "fresh")]
+
+        let collector = StreamCollector(stream)
+        await waitUntil { await !collector.received.isEmpty }
+        let delivered = await collector.received
+        XCTAssertEqual(delivered.map { $0.transaction.id }, ["same-uid"])
+        XCTAssertEqual(delivered.first?.entitlements.keys.sorted(), ["fresh"])
     }
 
     func testAnalyticsDoesNotReplayAnUnheardPurchaseToAnotherAccount() async throws {

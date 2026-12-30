@@ -290,7 +290,12 @@ public final class Qonversion: @unchecked Sendable {
     /// repeated to a stream created later:
     ///
     ///     for await intent in Qonversion.shared.promoPurchaseIntents {
-    ///         try await intent.purchase()
+    ///         do {
+    ///             let result = try await intent.purchase()
+    ///             refreshUI(with: result.entitlements)
+    ///         } catch {
+    ///             // Handle cancellation or failure and keep listening.
+    ///         }
     ///     }
     public var promoPurchaseIntents: AsyncStream<PromoPurchaseIntent> {
         guard let managers: Managers = currentManagers() else {
@@ -322,10 +327,10 @@ public final class Qonversion: @unchecked Sendable {
     /// * a purchase nobody received before the app was terminated comes back
     ///   on a later launch, as long as its transaction is still unfinished.
     ///
-    /// In Analytics mode, switching accounts clears undelivered events for
-    /// unfinished transactions. A new subscriber on a different account
-    /// does not receive the previous account's purchase. Your app remains
-    /// responsible for finishing the transaction.
+    /// In Analytics mode, switching to a different Qonversion user ID
+    /// discards unread purchase events even on an open stream. StoreKit can
+    /// redeliver unfinished transactions when the original user returns.
+    /// Your app remains responsible for finishing the transaction.
     ///
     /// For transactions already finished by the SDK, queued events are
     /// rebuilt with current entitlements. If the account changes while

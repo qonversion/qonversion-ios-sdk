@@ -279,11 +279,20 @@ actor UserManager: UserManagerInterface {
             // The request carries the uid read at build time, so its answer is
             // only about the user it was captured for.
             let generation: Int = sessionGeneration
+            let revision = identityRevision
             let currentUid: String = internalConfig.userId
             let fetched: Qonversion.User = try await userService.user()
             try ensureSameSession(generation: generation, uid: currentUid)
-            let user: Qonversion.User = await stamped(fetched)
+            var user: Qonversion.User = await stamped(fetched)
             try ensureSameSession(generation: generation, uid: currentUid)
+            // Identify can link an external ID without changing the UID while
+            // either the user request or the StoreKit read is suspended.
+            // Keep only the device-local version from the older request.
+            if revision != identityRevision {
+                let current = try currentUserOrFail()
+                guard let version = user.originalAppVersion else { return current }
+                user = current.with(originalAppVersion: version)
+            }
             persist(user)
             cachedUser = user
 

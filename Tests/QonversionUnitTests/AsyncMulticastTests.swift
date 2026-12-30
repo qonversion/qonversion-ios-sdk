@@ -471,6 +471,35 @@ final class AsyncMulticastTests: XCTestCase {
 
     // MARK: - the delivery hook
 
+    func testScopeChangeSkipsBufferedCopiesAndReturnsOnlyUnheardReservations() async throws {
+        let events = AsyncMulticast<Int>(backlog: .deliveredOnce)
+        let deliveries = MulticastDeliveryCounter()
+        let projection = TestGate()
+        let slow = events.stream(bufferingPolicy: .unbounded) { value -> Int? in
+            if value == 1 { await projection.wait() }
+            return value
+        }
+        var fast = events.stream().makeAsyncIterator()
+        events.yield(1, scope: "A") { deliveries.record() }
+        events.yield(2, scope: "A") { deliveries.record() }
+        let first = await fast.next()
+        XCTAssertEqual(first, 1)
+        let reader = Task {
+            var iterator = slow.makeAsyncIterator()
+            return await iterator.next()
+        }
+        try await requireCheckpoint(projection.entered)
+        XCTAssertEqual(events.clearBacklog(keepingLiveFor: "B"), [2])
+        XCTAssertFalse(events.yield(3, scope: "A"))
+        XCTAssertTrue(events.yield(4, scope: "B") { deliveries.record() })
+        await projection.open()
+        let fromSlow = await reader.value
+        let fromFast = await fast.next()
+        XCTAssertEqual(fromSlow, 4)
+        XCTAssertEqual(fromFast, 4)
+        XCTAssertEqual(deliveries.count, 2)
+    }
+
     func testConcurrentReadersAcknowledgeALiveValueOnce() async {
         let deliveries = MulticastDeliveryCounter()
         let multicast = AsyncMulticast<Int>(backlog: .deliveredOnce)
