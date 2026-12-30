@@ -472,7 +472,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             }
             // The buyer is known even if the purchase sheet outlives logout.
             // A re-delivered transaction must keep its prior attribution.
-            transactionAccess.bindIfUnknown(id, to: userId, directPurchase: true)
+            transactionAccess.bindIfUnknown(id, to: userId, directPurchase: true, purchaseDate: transaction.purchaseDate)
             claim = reportsGate.tryTake(id, in: buyerSession)
             // A changed session cannot claim on behalf of the original buyer.
             // Only a competing report in the same session owns the lifecycle.

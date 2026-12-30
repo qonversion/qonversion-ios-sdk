@@ -901,10 +901,10 @@ struct TransactionAccess {
     /// Queued reports reserve a UID for redelivery. A queued restore alone
     /// cannot authorize a purchase after an account switch. The payment
     /// sheet initiated by this user is a separate source of attribution.
-    func bindIfUnknown(_ transactionId: String, to userId: String, directPurchase: Bool = false) {
+    func bindIfUnknown(_ transactionId: String, to userId: String, directPurchase: Bool = false, purchaseDate: Date? = nil) {
         update { state in
             guard state.owners[transactionId] == nil else { return }
-            state.remember(transactionId)
+            state.remember(transactionId, purchaseDate: purchaseDate)
             state.owners[transactionId] = userId
             if !directPurchase { state.queued.insert(transactionId) }
         }

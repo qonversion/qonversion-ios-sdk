@@ -427,7 +427,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
 
     private func bindPurchase(_ stored: StoredRequest) {
         if let id = stored.ownershipTransactionId, let userId = stored.purchaseUserId {
-            transactionAccess?.bindIfUnknown(id, to: userId)
+            transactionAccess?.bindIfUnknown(id, to: userId, purchaseDate: stored.reportedPurchase?.date)
         }
     }
 

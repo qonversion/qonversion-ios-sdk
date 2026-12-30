@@ -1938,6 +1938,31 @@ extension RequestProcessorTests {
         try await checkRenewalReplay(.purchase)
     }
 
+    func testBindingOlderQueuedReportAtCapacityKeepsNewerRenewal() async throws {
+        for trigger in [RequestTrigger.purchase, .syncHistoricalData, .restore] {
+            let storage = MockLocalStorage()
+            let access = TransactionAccess(localStorage: storage)
+            var state = TransactionAccess.State()
+            state.recent = ["paid"] + (1...999).map { String($0) }
+            state.subscriptionDates = ["paid": 20]
+            state.confirm("paid", userId: "u", ownerId: "u", restoredOriginalId: nil, paymentOriginalId: "O")
+            try storage.set(state, forKey: TransactionAccess.storageKey)
+            let processor = makeProcessor(retriableRequestKinds: [.createPurchase], transactionAccess: access)
+            networkProvider.responseData = Data(#"{"user_id":"u"}"#.utf8)
+            let request = Request.createPurchase(userId: "u", body: ["platform": "app_store",
+                "purchased_at": "1970-01-01T00:00:10Z",
+                "store_data": ["transaction_id": "older", "original_transaction_id": "other", "receipt": "proof"] as RequestBodyDict])
+            requestsStorage.append(StoredRequest(url: baseURL + "v4/users/u/purchases", method: "POST",
+                body: request.convertToURLRequest(baseURL)?.httpBody, dedupKey: "createPurchase-u-older",
+                trigger: trigger.rawValue, transactionId: "older"))
+            await processor.processStoredRequests()?.value
+            XCTAssertTrue(requestsStorage.fetchRequests().isEmpty)
+            let next = Qonversion.Transaction(id: "next", originalId: "O", storeProductType: .autoRenewable)
+            XCTAssertTrue(access.snapshot().allows(next, userId: "u"), trigger.rawValue)
+            XCTAssertFalse(access.snapshot().allows(next, userId: "other"))
+        }
+    }
+
     func testDatedPaymentReplayAdvancesRenewalEvidenceInPurchaseOrder() async throws {
         let access = TransactionAccess(localStorage: MockLocalStorage())
         let processor = makeProcessor(retriableRequestKinds: [.createPurchase], transactionAccess: access)
