@@ -51,17 +51,18 @@ enum QonversionDefaults {
         return defaults
     }
 
-    static func moveStandardValues(to destination: UserDefaults, apiKey: String, internalConfig: InternalConfig) {
-        let keys = SDKStorageKeys.defaultSuiteMigrationKeys(currentApiKey: apiKey)
-        DefaultSuiteMigration(source: .standard, destination: destination).move(keys: keys, legacyProject: apiKey, internalConfig: internalConfig)
+    static func moveStandardValues(from source: UserDefaults, to destination: UserDefaults, apiKey: String, internalConfig: InternalConfig) {
+        let keys = SDKStorageKeys.defaultSuiteMigrationKeys(currentApiKey: apiKey, standardDefaults: source)
+        DefaultSuiteMigration(source: source, destination: destination).move(keys: keys, legacyProject: apiKey, internalConfig: internalConfig)
     }
 
     static func synchronizeStandardValues(
+        from source: UserDefaults = .standard,
         to destination: UserDefaults,
         keys: [String]
     ) {
         DefaultSuiteMigration(
-            source: .standard,
+            source: source,
             destination: destination
         ).synchronize(keys: keys)
     }

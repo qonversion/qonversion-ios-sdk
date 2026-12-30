@@ -121,7 +121,7 @@ final class DefaultSuiteMigrationTests: XCTestCase {
         let migration = DefaultSuiteMigration(source: source, destination: target)
         target.droppedWriteKey = LegacyDefaults.userIdKey
         migration.move(keys: keys, legacyProject: "project", internalConfig: InternalConfig(userId: ""))
-        XCTAssertNotNil(target.dictionary(forKey: "qonversion.keys.legacyArchiveRetry"))
+        XCTAssertEqual(source.data(forKey: LegacyPurchaseReportMigration.keyed), archive)
         target.droppedWriteKey = nil
         target.set("project", forKey: SDKStorageKeys.apiKey)
         target.set("buyer", forKey: UserServiceStorageKeys.userIdKey.rawValue)

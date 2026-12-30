@@ -174,7 +174,7 @@ actor UserManager: UserManagerInterface {
     }
 
     private var linkedExternalId: String? {
-        if let pending = internalConfig.pendingLegacyAccount, !localStorage.bool(forKey: LegacyDefaults.migrationCompleteKey) {
+        if activeLogoutHandoffs == 0, let pending = internalConfig.pendingLegacyAccount, !localStorage.bool(forKey: LegacyDefaults.migrationCompleteKey) {
             return pending.external
         }
         return localStorage.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue)

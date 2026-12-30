@@ -45,21 +45,29 @@ final class QonversionAssembly {
     // bounded queue — one instance SDK-wide.
     private var crashReportsStorageInstance: CrashReportsStorage?
     
-    required init(apiKey: String, userDefaults: UserDefaults?, launchMode: Qonversion.LaunchMode = .analytics, baseURL: String? = nil, entitlementsCacheLifetime: Qonversion.EntitlementsCacheLifetime = .month, logLevel: Qonversion.LogLevel = .verbose) {
+    convenience init(apiKey: String, userDefaults: UserDefaults?, launchMode: Qonversion.LaunchMode = .analytics, baseURL: String? = nil, entitlementsCacheLifetime: Qonversion.EntitlementsCacheLifetime = .month, logLevel: Qonversion.LogLevel = .verbose) {
         let sources = QonversionDefaults.migrationSources(
             hasCustomDefaults: userDefaults != nil, bundleIdentifier: Bundle.main.bundleIdentifier
         )
         let userDefaults: UserDefaults = QonversionDefaults.resolve(userDefaults)
+        self.init(apiKey: apiKey, userDefaults: userDefaults, standard: sources.standard ? .standard : nil,
+                  mirror: sources.mirror, launchMode: launchMode, baseURL: baseURL,
+                  entitlementsCacheLifetime: entitlementsCacheLifetime, logLevel: logLevel)
+    }
+
+    init(apiKey: String, userDefaults: UserDefaults, standard: UserDefaults?, mirror: UserDefaults?,
+         launchMode: Qonversion.LaunchMode = .analytics, baseURL: String? = nil,
+         entitlementsCacheLifetime: Qonversion.EntitlementsCacheLifetime = .month, logLevel: Qonversion.LogLevel = .verbose) {
         let internalConfig = InternalConfig(userId: "", launchMode: launchMode, entitlementsCacheLifetime: entitlementsCacheLifetime, logLevel: logLevel)
-        if sources.standard {
-            QonversionDefaults.moveStandardValues(to: userDefaults, apiKey: apiKey, internalConfig: internalConfig)
+        if let standard {
+            QonversionDefaults.moveStandardValues(from: standard, to: userDefaults, apiKey: apiKey, internalConfig: internalConfig)
             QonversionDefaults.synchronizeStandardValues(
-                to: userDefaults,
+                from: standard, to: userDefaults,
                 keys: QonversionDefaults.sourceOverrideKeys
             )
         }
         self.miscAssembly = MiscAssembly(apiKey: apiKey, userDefaults: userDefaults, internalConfig: internalConfig)
-        self.servicesAssembly = ServicesAssembly(apiKey: apiKey, miscAssembly: miscAssembly, baseURL: baseURL, legacyDefaults: sources.mirror)
+        self.servicesAssembly = ServicesAssembly(apiKey: apiKey, miscAssembly: miscAssembly, baseURL: baseURL, legacyDefaults: mirror)
         self.miscAssembly.servicesAssembly = self.servicesAssembly
 
         // Strictly before the uid seeding and the legacy migrations below: a
@@ -76,26 +84,23 @@ final class QonversionAssembly {
             crashReportsStorage().clear()
         }
 
-        // The preferred account is still in the source suite. Do not
-        // consume an unrelated mirror or close adoption before retrying.
-        if let pending = internalConfig.pendingLegacyAccount {
-            if pending.original != pending.uid {
-                TransactionAccess(localStorage: miscAssembly.localStorage()).userDidChange()
-            }
-            _ = servicesAssembly.userService()
-            return
+        // A refused UID copy leaves the preferred 6.x archives in the source.
+        // Match its mirror against that UID before starting the StoreKit sweep.
+        let pending = internalConfig.pendingLegacyAccount
+        if let pending, pending.original != pending.uid {
+            TransactionAccess(localStorage: miscAssembly.localStorage()).userDidChange()
         }
 
         // Version 6 mirrored each value into the host's configured defaults.
         // Matching copies can fill gaps in the preferred account's cache.
-        let hostDefaults: UserDefaults = miscAssembly.userDefaults
+        let hostDefaults = pending == nil ? userDefaults : (standard ?? userDefaults)
 
         // A 6.x Analytics host may have finished a transaction before sending
         // its report. Keep archived purchase requests until reconciled.
         let legacyEntitlementsMigration = LegacyEntitlementsMigration(
             localStorage: miscAssembly.localStorage(),
             logger: miscAssembly.loggerWrapper(),
-            legacyDefaults: sources.mirror,
+            legacyDefaults: mirror,
             hostDefaults: hostDefaults
         )
         legacyEntitlementsMigration.run(apiKey: apiKey)
@@ -106,7 +111,7 @@ final class QonversionAssembly {
         let legacyPurchaseStateMigration = LegacyPurchaseStateMigration(
             localStorage: miscAssembly.localStorage(),
             logger: miscAssembly.loggerWrapper(),
-            legacyDefaults: sources.mirror,
+            legacyDefaults: mirror,
             hostDefaults: hostDefaults
         )
         legacyPurchaseStateMigration.run(apiKey: apiKey)
@@ -139,6 +144,7 @@ final class QonversionAssembly {
             host: miscAssembly.userDefaults, mirror: servicesAssembly.legacyDefaults,
             apiKey: miscAssembly.apiKey, userId: miscAssembly.internalConfig.userId,
             originalUserId: miscAssembly.userDefaults.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue)
+                ?? miscAssembly.internalConfig.pendingLegacyAccount?.original
         )
         guard migration.hasArchives else { return processor.processStoredRequests() }
 

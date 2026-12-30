@@ -106,9 +106,11 @@ final class DefaultSuiteMigration {
                             let keyed = source.data(forKey: LegacyPurchaseReportMigration.keyed)
                             let mixed = source.data(forKey: LegacyPurchaseReportMigration.mixed)
                             if keyed != nil || mixed != nil {
-                                LegacyPurchaseReportMigration(host: destination, mirror: nil, apiKey: legacyProject,
-                                                              userId: uid, originalUserId: original.isEmpty ? nil : original)
-                                    .recordFailure(keyed: keyed, mixed: mixed)
+                                let migration = LegacyPurchaseReportMigration(host: destination, mirror: nil, apiKey: legacyProject,
+                                                                              userId: uid, originalUserId: original.isEmpty ? nil : original)
+                                if !migration.preservePurchases(mixed: mixed, keyed: keyed) {
+                                    migration.recordFailure(keyed: keyed, mixed: mixed)
+                                }
                             }
                             internalConfig?.pendingLegacyAccount = (uid, original.isEmpty ? uid : original, external)
                         }

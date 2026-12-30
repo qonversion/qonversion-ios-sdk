@@ -59,7 +59,7 @@ final class StoreKitFacadeTests: XCTestCase {
         // Prices, availability and offers are per-storefront: keeping the
         // previous storefront's products would show the wrong prices.
         facade.startObservingTransactionUpdates()
-        await waitUntil { self.wrapper.transactionUpdatesCallsCount >= 1 }
+        await waitUntil { self.wrapper.hasStorefrontSubscriber }
         _ = try? await facade.products(for: ["com.app.pro"])
 
         wrapper.emitStorefrontChange()
@@ -73,7 +73,7 @@ final class StoreKitFacadeTests: XCTestCase {
         // the user switches to the JP store, the change empties the cache — and
         // the load then finishes and writes the US products back in.
         facade.startObservingTransactionUpdates()
-        await waitUntil { self.wrapper.transactionUpdatesCallsCount >= 1 }
+        await waitUntil { self.wrapper.hasStorefrontSubscriber }
         let generationAtLoadStart: Int = facade.productsCacheGeneration
 
         wrapper.emitStorefrontChange()

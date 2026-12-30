@@ -150,6 +150,48 @@ final class LegacyPurchaseReplayTests: XCTestCase {
         XCTAssertEqual(try receipts(network), ["verified-shared"])
     }
 
+    func testPendingIdentityKeepsMirrorContextAndBothOwnersBeforeTheSweep() async throws {
+        final class RefusingDestination: UserDefaults, @unchecked Sendable {
+            override func set(_ value: Any?, forKey key: String) {
+                if key != LegacyDefaults.userIdKey { super.set(value, forKey: key) }
+            }
+        }
+        let name = "pending-legacy-" + UUID().uuidString
+        let destination = try XCTUnwrap(RefusingDestination(suiteName: name))
+        defer { destination.removePersistentDomain(forName: name) }
+        let source = TestDefaults.makeIsolated()
+        let network = try seedSharedArchive()
+        source.set("identified", forKey: LegacyDefaults.userIdKey)
+        source.set("buyer", forKey: "com.qonversion.keys.originalUserID")
+        let options = LegacyArchivedPurchaseOptions(quantity: 1, contextKeys: ["screen"], screenUid: "pending")
+        let archiver = NSKeyedArchiver(requiringSecureCoding: false)
+        archiver.setClassName("QONPurchaseOptions", for: LegacyArchivedPurchaseOptions.self)
+        archiver.encode(["coins": options], forKey: NSKeyedArchiveRootObjectKey)
+        archiver.finishEncoding()
+        for suite in [source, defaults] {
+            suite.set(archiver.encodedData, forKey: "com.qonversion.keys.purchases.options")
+        }
+        let assembly = QonversionAssembly(apiKey: "project", userDefaults: destination, standard: source, mirror: defaults)
+        let store = ParkedHistory()
+        store.allowFinish = true
+        assembly.servicesAssembly.storeKitWrapperOverride = store
+        assembly.servicesAssembly.networkProviderOverride = network
+        assembly.registerUserChangeObservers()
+        let replay = assembly.replayStoredRequests()
+        defer { store.history.open() }
+        try await store.history.requireArrivals()
+        await assembly.purchasesManager().processUnfinishedTransactions()
+        store.history.open()
+        try await requireReplayCompletion(replay)
+        let reports = network.recordedRequests("POST", "/v4/users/identified/purchases")
+        XCTAssertEqual(reports.count, 1)
+        XCTAssertEqual(try receipts(network), ["verified-shared"])
+        let body = try XCTUnwrap(reports.first?.httpBody)
+        XCTAssertTrue(String(decoding: body, as: UTF8.self).contains("pending"))
+        XCTAssertNil(source.data(forKey: "com.qonversion.keys.purchases.options"))
+        XCTAssertNil(defaults.data(forKey: "com.qonversion.keys.purchases.options"))
+    }
+
     func testDualArchiveWhenUnfinishedSweepBeatsHistory() async throws {
         try await checkEarlySweep(status: 200)
     }

@@ -657,6 +657,12 @@ final class MockStoreKit2Wrapper: StoreKitWrapperInterface {
         continuation?.yield(transaction)
     }
 
+    var hasStorefrontSubscriber: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _storefrontContinuation != nil
+    }
+
     func emitStorefrontChange() {
         stateLock.lock()
         let continuation = _storefrontContinuation
