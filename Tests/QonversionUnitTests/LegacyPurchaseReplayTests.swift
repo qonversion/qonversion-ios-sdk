@@ -7,19 +7,20 @@ final class LegacyPurchaseReplayTests: XCTestCase {
     private let archiveKey = "com.qonversion.keys.requests.stored.purchases"
     private let path = "/v4/users/buyer/purchases"
 
-    private func archive(_ ids: [String]) throws -> Data {
+    private func archive(_ ids: [String], uid: String = "buyer", mixed: Bool = false) throws -> Data {
         var requests: [String: NSURLRequest] = [:]
         for id in ids {
             var request = URLRequest(url: try XCTUnwrap(URL(string: "https://old.invalid/v1/user/purchase")))
             request.httpMethod = "POST"
             request.setValue("Bearer project", forHTTPHeaderField: "Authorization")
             request.httpBody = try JSONSerialization.data(withJSONObject: [
-                "access_token": "project", "debug_mode": false, "q_uid": "buyer", "client_uid": "buyer",
+                "access_token": "project", "debug_mode": false, "q_uid": uid, "client_uid": uid,
                 "purchase": ["transaction_id": id, "original_transaction_id": id, "product": "coins"]
             ])
             requests[id] = request as NSURLRequest
         }
-        let inner = try NSKeyedArchiver.archivedData(withRootObject: requests, requiringSecureCoding: false)
+        let payload: Any = mixed ? Array(requests.values) as Any : requests
+        let inner = try NSKeyedArchiver.archivedData(withRootObject: payload, requiringSecureCoding: false)
         return try NSKeyedArchiver.archivedData(withRootObject: inner, requiringSecureCoding: false)
     }
 
@@ -35,6 +36,69 @@ final class LegacyPurchaseReplayTests: XCTestCase {
         try network.recordedRequests("POST", path).map { request in
             let body = try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any]
             return try XCTUnwrap((body?["store_data"] as? [String: Any])?["receipt"] as? String)
+        }
+    }
+
+    func testDualArchiveReportsOriginalMixedAndActiveKeyedPaymentsOnce() async throws {
+        try await checkDualArchiveReplay(mixedOwner: "buyer", keyedOwner: "identified", retry: false)
+    }
+
+    func testDualArchiveRetriesOnlyFailedOriginalKeyedPaymentAfterActiveMixedSuccess() async throws {
+        try await checkDualArchiveReplay(mixedOwner: "identified", keyedOwner: "buyer", retry: true)
+    }
+
+    private func checkDualArchiveReplay(mixedOwner: String, keyedOwner: String, retry: Bool) async throws {
+        defaults.set("identified", forKey: LegacyDefaults.userIdKey)
+        defaults.set("buyer", forKey: "com.qonversion.keys.originalUserID")
+        defaults.set(try archive(["shared"], uid: mixedOwner, mixed: true), forKey: "storedRequests")
+        defaults.set(try archive(["shared"], uid: keyedOwner), forKey: archiveKey)
+        let store = MockStoreKit2Wrapper()
+        store.fetchAllResult = [verifiedPurchase("shared")]
+        let active = "/v4/users/identified/purchases"
+        let network = StubNetworkProvider()
+        network.stub("POST", active, body: #"{"user_id":"identified"}"#)
+        network.stub("POST", path, status: retry ? 503 : 200, body: #"{"user_id":"buyer"}"#)
+
+        func replay() async throws -> MiscAssembly {
+            let assembly = launch(store: store, network: network)
+            try await requireReplayCompletion(assembly.replayStoredRequests())
+            let misc = assembly.servicesAssembly.miscAssembly
+            XCTAssertEqual(misc.internalConfig.userId, "identified")
+            XCTAssertNil(TransactionAccess(localStorage: misc.localStorage()).owner(of: "shared"))
+            return misc
+        }
+
+        if retry {
+            network.stub("POST", "/v4/users", status: 503)
+            let pending = try await replay()
+            XCTAssertEqual(pending.requestsStorage().fetchRequests().compactMap(\.purchaseUserId).sorted(), ["buyer", "identified"])
+            XCTAssertTrue(network.recordedRequests("POST", "/v4/users/*/purchases").isEmpty)
+            XCTAssertNil(TransactionAccess(localStorage: pending.localStorage()).owner(of: "shared"))
+            XCTAssertNil(pending.transactionReportsGate().legacyOwner(of: verifiedPurchase("shared")))
+        }
+
+        network.stub("POST", "/v4/users", body: #"{"id":"identified","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+        let first = try await replay()
+        XCTAssertEqual(network.recordedRequests("POST", active).count, 1)
+        XCTAssertEqual(try receipts(network), ["verified-shared"])
+        XCTAssertEqual(first.requestsStorage().fetchRequests().compactMap(\.purchaseUserId), retry ? ["buyer"] : [])
+        if retry {
+            network.stub("POST", path, body: #"{"user_id":"buyer"}"#)
+            let recovered = try await replay()
+            XCTAssertTrue(recovered.requestsStorage().fetchRequests().isEmpty)
+            XCTAssertEqual(try receipts(network), ["verified-shared", "verified-shared"])
+        }
+        let relaunched = try await replay()
+        XCTAssertTrue(relaunched.requestsStorage().fetchRequests().isEmpty)
+        XCTAssertEqual(network.recordedRequests("POST", active).count, 1)
+        let reports = network.recordedRequests("POST", "/v4/users/*/purchases")
+        XCTAssertEqual(reports.count, retry ? 3 : 2)
+        for report in reports {
+            XCTAssertEqual(report.value(forHTTPHeaderField: "Trigger"), RequestTrigger.handleStoreKit2Transactions.rawValue)
+            let body = try JSONSerialization.jsonObject(with: XCTUnwrap(report.httpBody)) as? [String: Any]
+            let data = body?["store_data"] as? [String: Any]
+            XCTAssertEqual(data?["transaction_id"] as? String, "shared")
+            XCTAssertEqual(data?["receipt"] as? String, "verified-shared")
         }
     }
 

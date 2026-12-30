@@ -89,9 +89,9 @@ final class PurchasesService: PurchasesServiceInterface {
         }
     }
 
-    func enqueueForUserCreation(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger) {
+    func enqueueForUserCreation(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger, legacyReportOnly: Bool) {
         let request = purchaseRequest(transaction, userId: userId, options: options)
-        requestProcessor.enqueueForUserCreation(request, trigger: trigger)
+        requestProcessor.enqueueForUserCreation(request, trigger: trigger, legacyReportOnly: legacyReportOnly)
     }
 
     func enqueueRestore(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?) -> Bool {

@@ -173,7 +173,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                 }
                 let isCurrentUser = self.userIdProvider == nil || stored.purchaseUserId == self.userIdProvider?.getUserId()
                 // History cannot acknowledge a payment or take its StoreKit claim.
-                let transactionId = isCurrentUser && stored.operation != .history ? stored.transactionId : nil
+                let transactionId = isCurrentUser && stored.operation != .history && !stored.legacyReportOnly ? stored.transactionId : nil
                 let claim = transactionId.flatMap { self.reportsGate.tryTakeForReplay($0, in: replaySession) }
                 if transactionId != nil && claim == nil && stored.operation != .restore {
                     continue
@@ -246,7 +246,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                     let rejected = responseError?.isUnacceptablePurchase == true || blocked
                     if Self.isRetriableStatusCode(statusCode) || (stored.isPurchaseReport && !accepted && !rejected) {
                         let retry = stored.isPurchaseReport ? self.purchaseRetry(urlResponse, attempt: stored.attempt + 1) : nil
-                        if statusCode == 429, stored.operation == .payment,
+                        if statusCode == 429, stored.operation == .payment, !stored.legacyReportOnly,
                            let id = stored.transactionId, let userId = stored.purchaseUserId {
                             self.transactionAccess?.throttle(id, userId: userId, since: revision)
                         }
@@ -367,9 +367,9 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
     static let attemptHeader: String = "Attempt"
     static let triggerHeader: String = "Trigger"
 
-    func enqueueForUserCreation(_ request: Request, trigger: RequestTrigger) {
+    func enqueueForUserCreation(_ request: Request, trigger: RequestTrigger, legacyReportOnly: Bool) {
         guard request.replayTransactionId != nil, let urlRequest = request.convertToURLRequest(baseURL) else { return }
-        queueForReplay(request, as: urlRequest, trigger: trigger, attempt: 0, ifGenerationIs: requestsStorage.cleanGeneration, requiresUserCreation: true)
+        queueForReplay(request, as: urlRequest, trigger: trigger, attempt: 0, ifGenerationIs: requestsStorage.cleanGeneration, requiresUserCreation: true, legacyReportOnly: legacyReportOnly)
     }
 
     func enqueueRestore(_ request: Request) -> Bool {
@@ -423,7 +423,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
     /// `attempt` is how many sends the request already cost, so the replay
     /// continues the Attempt sequence; `generation` pins the entry to the user
     /// it was made for, so a user switch landing in between is not undone.
-    private func queueForReplay(_ request: Request, as urlRequest: URLRequest, trigger: RequestTrigger?, attempt: Int, ifGenerationIs generation: Int, requiresUserCreation: Bool = false, retry: StoredRequest.Retry? = nil) {
+    private func queueForReplay(_ request: Request, as urlRequest: URLRequest, trigger: RequestTrigger?, attempt: Int, ifGenerationIs generation: Int, requiresUserCreation: Bool = false, legacyReportOnly: Bool = false, retry: StoredRequest.Retry? = nil) {
         let stored = StoredRequest(
             url: urlRequest.url?.absoluteString ?? "",
             method: urlRequest.httpMethod ?? "POST",
@@ -432,7 +432,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
             trigger: trigger?.rawValue,
             attempt: attempt,
             transactionId: request.replayTransactionId,
-            requiresUserCreation: requiresUserCreation, retry: retry
+            requiresUserCreation: requiresUserCreation, legacyReportOnly: legacyReportOnly, retry: retry
         )
 
         bindPurchase(stored)
@@ -452,7 +452,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
             trigger: stored.trigger,
             attempt: stored.attempt + 1,
             transactionId: stored.transactionId,
-            requiresUserCreation: stored.requiresUserCreation, retry: retry
+            requiresUserCreation: stored.requiresUserCreation, legacyReportOnly: stored.legacyReportOnly, retry: retry
         )
         // One atomic step: a check followed by a separate remove and append
         // leaves two windows for a clean() to be undone.

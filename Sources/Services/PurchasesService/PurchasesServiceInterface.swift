@@ -15,7 +15,7 @@ protocol PurchasesServiceInterface {
     func send(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger) async throws -> String?
 
     /// Stores the complete report if the first user creation failed.
-    func enqueueForUserCreation(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger)
+    func enqueueForUserCreation(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger, legacyReportOnly: Bool)
 
     /// Returns false if the report needs a normal delivery attempt.
     func enqueueRestore(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?) -> Bool
@@ -45,5 +45,11 @@ extension PurchasesServiceInterface {
     @discardableResult
     func send(_ transaction: Qonversion.Transaction, userId: String) async throws -> String? {
         try await send(transaction, userId: userId, options: nil, trigger: .purchase)
+    }
+}
+
+extension PurchasesServiceInterface {
+    func enqueueForUserCreation(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger) {
+        enqueueForUserCreation(transaction, userId: userId, options: options, trigger: trigger, legacyReportOnly: false)
     }
 }

@@ -139,15 +139,11 @@ final class QonversionAssembly {
         // Only a queued payment represents the archived payment. History and
         // restore can have the same UID and transaction ID but different outcomes.
         // A logout during history also resets the in-memory reports gate.
-        let queued = Set(queue.fetchRequests().compactMap { request -> String? in
-            guard request.operation == .payment, request.purchaseUserId != nil else { return nil }
-            return request.archivedTransactionId
-        })
         // Publish only validated archive candidates before the unfinished sweep
         // starts. Neither the sweep nor a live handoff has to wait for history.
-        let pending = migration.pendingPayments(queuedPayments: queued)
+        let pending = migration.pendingPayments(queuedPayments: queue.fetchRequests())
         let gate = miscAssembly.transactionReportsGate()
-        gate.registerLegacyPayments(pending)
+        gate.registerLegacyPayments(pending.compactMapValues { $0.count == 1 ? $0.first : nil })
         let replay = processor.processStoredRequests()
 
         // A second full pass would immediately retry failed purchases and
@@ -155,12 +151,12 @@ final class QonversionAssembly {
         // all acknowledgement and retry writes on the original queue.
         struct MigratedReports: RequestsStorageInterface {
             let queue: RequestsStorageInterface
-            let owners: [String: String]
+            let owners: [String: Set<String>]
 
             func fetchRequests() -> [StoredRequest] {
                 queue.fetchRequests().filter {
-                    guard $0.operation == .payment, let id = $0.transactionId, let user = owners[id] else { return false }
-                    return $0.purchaseUserId == user
+                    guard $0.operation == .payment, let id = $0.transactionId, let user = $0.purchaseUserId else { return false }
+                    return owners[id]?.contains(user) == true
                 }
             }
 

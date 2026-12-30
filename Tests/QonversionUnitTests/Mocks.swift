@@ -153,7 +153,7 @@ final class MockRequestProcessor: RequestProcessorInterface {
         return true
     }
 
-    func enqueueForUserCreation(_ request: Request, trigger: RequestTrigger) {
+    func enqueueForUserCreation(_ request: Request, trigger: RequestTrigger, legacyReportOnly: Bool) {
         pendingPurchases.append(request)
     }
 
@@ -1069,7 +1069,7 @@ final class MockPurchasesService: PurchasesServiceInterface {
         return true
     }
 
-    func enqueueForUserCreation(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger) {
+    func enqueueForUserCreation(_ transaction: Qonversion.Transaction, userId: String, options: Qonversion.PurchaseOptions?, trigger: RequestTrigger, legacyReportOnly: Bool) {
         serviceStateLock.withLock {
             _pendingPurchases.append((transaction, userId, trigger))
         }

@@ -651,7 +651,7 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
             let queue = misc.requestsStorage()
             let added = await migration.stage(store: store, service: services.purchasesService(), queue: queue,
                                               access: TransactionAccess(localStorage: misc.localStorage()), gate: misc.transactionReportsGate())
-            XCTAssertEqual(added, ["paid": "buyer", "owned": "buyer", "before": "anonymous", "first": "anonymous"])
+            XCTAssertEqual(added, ["paid": ["buyer"], "owned": ["buyer"], "before": ["anonymous"], "first": ["anonymous"]])
         }
     }
 
@@ -849,7 +849,7 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
         XCTAssertEqual(retry.fetchRequests().compactMap(\.transactionId), ["1"])
     }
 
-    func testOriginalPaymentUsesTheActiveAccountsMirrorAndRejectsSharedTransactionIDs() async throws {
+    func testOriginalPaymentUsesTheActiveAccountsMirrorAndPreservesBothUIDsForSharedTransactions() async throws {
         mirror.set("buyer", forKey: LegacyDefaults.userIdKey)
         mirror.set(try archive([
             request("owned", product: "coins", uid: "original"),
@@ -867,8 +867,8 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
         let queue = misc.requestsStorage()
         let added = await migration.stage(store: store, service: services.purchasesService(), queue: queue,
                                           access: TransactionAccess(localStorage: misc.localStorage()), gate: misc.transactionReportsGate())
-        XCTAssertEqual(added, ["owned": "original"])
-        XCTAssertEqual(queue.fetchRequests().compactMap(\.purchaseUserId), ["original"])
+        XCTAssertEqual(added, ["owned": ["original"], "ambiguous": ["original", "buyer"]])
+        XCTAssertEqual(queue.fetchRequests().filter(\.legacyReportOnly).compactMap(\.purchaseUserId).sorted(), ["buyer", "original"])
     }
 
     func testLaunchReplaysEachLegacyPaymentForItsArchivedOwnerAfterAUserCreationOutage() async throws {

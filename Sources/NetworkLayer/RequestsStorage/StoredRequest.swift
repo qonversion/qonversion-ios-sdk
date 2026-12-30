@@ -75,7 +75,8 @@ struct StoredRequest: Codable, Equatable {
 
     /// Only a payment may recover its ownership from the older queue key.
     var ownershipTransactionId: String? {
-        operation == .payment ? archivedTransactionId : transactionId
+        guard !legacyReportOnly else { return nil }
+        return operation == .payment ? archivedTransactionId : transactionId
     }
 
     func matchesPayment(uid: String, id: String, key: String?, trigger: RequestTrigger?) -> Bool {
@@ -102,7 +103,10 @@ struct StoredRequest: Codable, Equatable {
     /// This prerequisite must survive eviction of a separate createUser retry.
     let requiresUserCreation: Bool
 
-    init(url: String, method: String, body: Data?, dedupKey: String?, trigger: String? = nil, attempt: Int = 1, transactionId: String? = nil, requiresUserCreation: Bool = false, retry: Retry? = nil) {
+    /// A shared 6.18 archive entry can be reported but cannot establish a local owner.
+    let legacyReportOnly: Bool
+
+    init(url: String, method: String, body: Data?, dedupKey: String?, trigger: String? = nil, attempt: Int = 1, transactionId: String? = nil, requiresUserCreation: Bool = false, legacyReportOnly: Bool = false, retry: Retry? = nil) {
         self.url = url
         self.method = method
         self.body = body
@@ -111,6 +115,7 @@ struct StoredRequest: Codable, Equatable {
         self.attempt = attempt
         self.transactionId = transactionId
         self.requiresUserCreation = requiresUserCreation
+        self.legacyReportOnly = legacyReportOnly
         self.retry = retry
     }
 
@@ -125,6 +130,7 @@ struct StoredRequest: Codable, Equatable {
         attempt = try container.decodeIfPresent(Int.self, forKey: .attempt) ?? 1
         transactionId = try container.decodeIfPresent(String.self, forKey: .transactionId)
         retry = try container.decodeIfPresent(Retry.self, forKey: .retry)
+        legacyReportOnly = try container.decodeIfPresent(Bool.self, forKey: .legacyReportOnly) ?? false
         requiresUserCreation = try container.decodeIfPresent(Bool.self, forKey: .requiresUserCreation) ?? false
     }
 
@@ -138,5 +144,6 @@ struct StoredRequest: Codable, Equatable {
         case transactionId
         case retry
         case requiresUserCreation
+        case legacyReportOnly
     }
 }
