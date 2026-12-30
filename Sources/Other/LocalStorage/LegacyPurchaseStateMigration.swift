@@ -530,7 +530,7 @@ struct LegacyPurchaseReportMigration {
     @discardableResult
     func stage(store: StoreKitFacadeInterface, service: PurchasesServiceInterface, queue: RequestsStorageInterface,
                access: TransactionAccess, gate: TransactionReportsGate,
-               alreadyHandled: (String, String) -> Bool = { _, _ in false }) async -> [String: String] {
+               queuedPayments: Set<String> = [], alreadyHandled: (String, String) -> Bool = { _, _ in false }) async -> [String: String] {
         guard !apiKey.isEmpty, !userId.isEmpty else { return [:] }
         // One StoreKit scan for both owners. Conflicting archived UIDs cannot
         // establish ownership, even if the product and signed IDs match.
@@ -543,10 +543,15 @@ struct LegacyPurchaseReportMigration {
         for owner in owners {
             let uid = owner.userId
             let transferred = Set(host.stringArray(forKey: owner.stagedKey) ?? [])
-            staged[uid] = transferred
             let rows = owner.mixedPurchases + archives.flatMap { owner.purchases(in: $0) }
-            for (id, matches) in Dictionary(grouping: rows, by: \.transaction_id) {
-                if transferred.contains(id) || pending[id] != nil {
+            let byID = Dictionary(grouping: rows, by: \.transaction_id)
+            // The Swift queue already owns delivery. Persist this before waiting
+            // for history, which may omit a finished purchase on the first launch.
+            let handled = transferred.union(queuedPayments.intersection(byID.keys))
+            staged[uid] = handled
+            if handled != transferred { host.set(handled.sorted(), forKey: owner.stagedKey) }
+            for (id, matches) in byID {
+                if handled.contains(id) || pending[id] != nil {
                     conflicts.insert(id)
                 } else {
                     pending[id] = (owner, matches)

@@ -139,7 +139,10 @@ final class QonversionAssembly {
         // Only a queued payment represents the archived payment. History and
         // restore can have the same UID and transaction ID but different outcomes.
         // A logout during history also resets the in-memory reports gate.
-        let queued = queue.fetchRequests().filter { $0.operation == .payment }
+        let queued = Set(queue.fetchRequests().compactMap { request -> String? in
+            guard request.operation == .payment else { return nil }
+            return DefaultSuiteMigration.ReportIdentity(request)?.transaction
+        })
         let replay = processor.processStoredRequests()
 
         // A second full pass would immediately retry failed purchases and
@@ -173,12 +176,11 @@ final class QonversionAssembly {
         let provider = miscAssembly.internalConfig
         let gate = miscAssembly.transactionReportsGate()
         return Task {
-            let added = await migration.stage(store: store, service: service, queue: queue, access: access, gate: gate) { uid, id in
+            let added = await migration.stage(store: store, service: service, queue: queue, access: access, gate: gate, queuedPayments: queued) { uid, id in
                 // Logout can make the original owner active during the StoreKit
                 // read. Only count live acknowledgements from that UID's session.
                 let session = gate.currentSession
-                if provider.getUserId() == uid && gate.wasReported(id) && gate.currentSession == session { return true }
-                return queued.contains { $0.matchesPayment(uid: uid, id: id, key: "createPurchase-\(uid)-\(id)", trigger: nil) }
+                return provider.getUserId() == uid && gate.wasReported(id) && gate.currentSession == session
             }
             if !added.isEmpty, let base = processor as? RequestProcessor {
                 let reports = MigratedReports(queue: queue, owners: added)

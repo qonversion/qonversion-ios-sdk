@@ -138,6 +138,31 @@ final class LegacyPurchaseReplayTests: XCTestCase {
         XCTAssertTrue(queue.fetchRequests().isEmpty)
     }
 
+    func testOlderQueuedPaymentCannotReplayForOriginalUserEvenWhenHistoryArrivesLater() async throws {
+        defaults.set("identified", forKey: LegacyDefaults.userIdKey)
+        defaults.set("buyer", forKey: "com.qonversion.keys.originalUserID")
+        defaults.set(try archive(["shared", "delayed", "other"]), forKey: archiveKey)
+        let store = MockStoreKit2Wrapper()
+        store.fetchAllResult = [verifiedPurchase("shared"), verifiedPurchase("other")]
+        let network = StubNetworkProvider()
+        let activePath = "/v4/users/identified/purchases"
+        network.stub("POST", activePath, body: #"{"user_id":"identified"}"#)
+        network.stub("POST", path, body: #"{"user_id":"buyer"}"#)
+        network.stub("POST", "/v4/users", body: #"{"id":"buyer","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+        let first = launch(store: store, network: network)
+        let queue = first.servicesAssembly.miscAssembly.requestsStorage()
+        for id in ["shared", "delayed", "prefix-other"] {
+            let body = try JSONSerialization.data(withJSONObject: ["store_data": ["transaction_id": id, "receipt": "queued"]])
+            queue.append(StoredRequest(url: "https://api.invalid" + activePath, method: "POST",
+                                       body: body, dedupKey: "createPurchase-identified-" + id))
+        }
+        await first.replayStoredRequests()?.value
+        store.fetchAllResult = ["shared", "delayed", "other"].map(verifiedPurchase)
+        await launch(store: store, network: network).replayStoredRequests()?.value
+        XCTAssertEqual(network.recordedRequests("POST", activePath).count, 3)
+        XCTAssertEqual(try receipts(network), ["verified-other"])
+    }
+
     func testOriginalUsersQueuedAndLivePaymentsAreNotRepeatedAcrossLogoutDuringHistory() async throws {
         defaults.set("identified", forKey: LegacyDefaults.userIdKey)
         defaults.set("buyer", forKey: "com.qonversion.keys.originalUserID")

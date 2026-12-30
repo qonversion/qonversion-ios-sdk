@@ -205,7 +205,7 @@ final class DefaultSuiteMigration {
         return destination.data(forKey: key) == result
     }
 
-    private struct ReportIdentity: Hashable {
+    struct ReportIdentity: Hashable {
         let user: String
         let transaction: String
         // Match live queue deduplication: a restore or history report cannot
