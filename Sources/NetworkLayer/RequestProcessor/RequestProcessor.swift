@@ -70,7 +70,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
         // including older queues and a restored project partition.
         let knownOwners = transactionAccess?.snapshot().owners ?? [:]
         for stored in requests {
-            if let id = stored.transactionId, knownOwners[id] == nil {
+            if let id = stored.ownershipTransactionId, knownOwners[id] == nil {
                 bindPurchase(stored)
             }
         }
@@ -196,8 +196,8 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                         continue
                     }
                 }
-                let revision = state?.revision(stored.transactionId) ?? 0
-                if stored.operation != .restore, let id = stored.transactionId, let uid = stored.purchaseUserId,
+                let revision = state?.revision(stored.ownershipTransactionId) ?? 0
+                if stored.operation != .restore, let id = stored.ownershipTransactionId, let uid = stored.purchaseUserId,
                    state?.blocksReport(id, userId: uid) == true {
                     self.requestsStorage.remove(stored)
                     if let claim { gate.release(claim) }
@@ -277,11 +277,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                         // A previous UID has no claim, or lost its claim while
                         // awaiting HTTP. Its durable outcome is independent of
                         // the current user's StoreKit callbacks.
-                        // An acknowledged older payment still needs a durable owner
-                        // before removing its only queued copy during migration.
-                        let paymentId = accepted && stored.operation == .payment
-                            ? stored.archivedTransactionId : stored.transactionId
-                        if let id = paymentId, let userId = stored.purchaseUserId {
+                        if let id = stored.ownershipTransactionId, let userId = stored.purchaseUserId {
                             if accepted && stored.operation == .history {
                                 try self.transactionAccess?.recordHistory(id, reportedBy: userId)
                             } else {
@@ -419,7 +415,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
     }
 
     private func bindPurchase(_ stored: StoredRequest) {
-        if let id = stored.transactionId, let userId = stored.purchaseUserId {
+        if let id = stored.ownershipTransactionId, let userId = stored.purchaseUserId {
             transactionAccess?.bindIfUnknown(id, to: userId)
         }
     }

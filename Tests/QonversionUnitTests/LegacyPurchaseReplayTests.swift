@@ -138,6 +138,46 @@ final class LegacyPurchaseReplayTests: XCTestCase {
         XCTAssertTrue(queue.fetchRequests().isEmpty)
     }
 
+    func testOlderQueuedPaymentProtectsOriginalOwnerBeforeAndAfterReplay() async throws {
+        for status in [200, 503, 422] {
+            let storage = TestDefaults.makeIsolated()
+            storage.set("identified", forKey: LegacyDefaults.userIdKey)
+            storage.set("buyer", forKey: "com.qonversion.keys.originalUserID")
+            storage.set(try archive(["shared"]), forKey: archiveKey)
+            let store = ParkedHistory()
+            let response = CacheTestGate()
+            defer { response.open(); store.history.open() }
+            let network = StubNetworkProvider()
+            let active = "/v4/users/identified/purchases"
+            network.stub("POST", "/v4/users", body: #"{"id":"identified","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+            let body = status == 422
+                ? #"{"error":{"code":"restore_required","type":"logical","message":"Explicit restore required"}}"#
+                : #"{"user_id":"buyer"}"#
+            network.stub("POST", path, status: status, body: body) { _ in await response.wait() }
+            network.stub("POST", active, body: #"{"user_id":"identified"}"#)
+            let assembly = QonversionAssembly(apiKey: "project", userDefaults: storage, launchMode: .analytics)
+            assembly.servicesAssembly.storeKitWrapperOverride = store
+            assembly.servicesAssembly.networkProviderOverride = network
+            let misc = assembly.servicesAssembly.miscAssembly
+            let queue = misc.requestsStorage()
+            queue.append(StoredRequest(url: "https://api.invalid" + path, method: "POST",
+                                       body: Data(#"{"store_data":{"transaction_id":"shared","receipt":"queued"}}"#.utf8),
+                                       dedupKey: "createPurchase-buyer-shared"))
+            let replay = assembly.replayStoredRequests()
+            try await response.requireArrivals()
+            await assembly.purchasesManager().processUnfinishedTransactions()
+            response.open()
+            try await requireReplayCompletion(replay)
+            await assembly.purchasesManager().processUnfinishedTransactions()
+            XCTAssertTrue(network.recordedRequests("POST", active).isEmpty, "status \(status)")
+            XCTAssertEqual(network.recordedRequests("POST", path).count, 1)
+            XCTAssertEqual(queue.fetchRequests().compactMap(\.purchaseUserId), status == 503 ? ["buyer"] : [])
+            let state = TransactionAccess(localStorage: misc.localStorage()).snapshot()
+            XCTAssertTrue(state.excludes("shared", userId: "identified"))
+            XCTAssertEqual(state.blocksReport("shared", userId: "buyer"), status == 422)
+        }
+    }
+
     func testOlderQueuedPaymentCannotReplayForOriginalUserEvenWhenHistoryArrivesLater() async throws {
         defaults.set("identified", forKey: LegacyDefaults.userIdKey)
         defaults.set("buyer", forKey: "com.qonversion.keys.originalUserID")

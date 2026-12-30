@@ -73,6 +73,11 @@ struct StoredRequest: Codable, Equatable {
         return String(dedupKey.dropFirst(prefix.count))
     }
 
+    /// Only a payment may recover its ownership from the older queue key.
+    var ownershipTransactionId: String? {
+        operation == .payment ? archivedTransactionId : transactionId
+    }
+
     func matchesPayment(uid: String, id: String, key: String?, trigger: RequestTrigger?) -> Bool {
         guard purchaseUserId == uid, operation == Operation(trigger: trigger?.rawValue) else { return false }
         if let transactionId { return transactionId == id }
