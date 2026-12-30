@@ -38,18 +38,14 @@ NSString *const kFallbacksFileName = @"qonversion_ios_fallbacks.json";
   NSData *fileData = [NSData dataWithContentsOfFile:pathToFile];
   
   if (!fileData) {
-    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    NSString *documentsPath = paths.firstObject;
-    
-    if (documentsPath) {
-      NSString *filePath = [documentsPath stringByAppendingPathComponent:kFallbacksFileName];
-      
-      if ([[NSFileManager defaultManager] fileExistsAtPath:filePath]) {
-        fileData = [NSData dataWithContentsOfFile:filePath];
-      } else {
-        return nil;
-      }
-    } else {
+    NSString *documentsPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (!documentsPath) {
+      return nil;
+    }
+
+    NSString *filePath = [documentsPath stringByAppendingPathComponent:kFallbacksFileName];
+    fileData = [NSData dataWithContentsOfFile:filePath];
+    if (!fileData) {
       return nil;
     }
   }
