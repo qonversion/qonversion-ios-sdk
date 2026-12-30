@@ -11,16 +11,16 @@ let package = Package(
     products: [
         .library(
             name: "Qonversion",
-            targets: ["Qonversion"]),
+            targets: ["Qonversion", "QonversionIDFA"]),
         .library(
-            name: "NoCodes",
-            targets: ["NoCodes"]),
+            name: "QonversionNoIdfa",
+            targets: ["Qonversion"]),
     ],
     targets: [
         .target(
             name: "Qonversion",
             path: "Sources",
-            exclude: ["NoCodes"],
+            exclude: ["QonversionIDFA"],
             resources: [
                 .copy("PrivacyInfo.xcprivacy")
             ],
@@ -28,15 +28,8 @@ let package = Package(
                 .enableUpcomingFeature("StrictConcurrency")
             ]),
         .target(
-            name: "NoCodes",
-            dependencies: ["Qonversion"],
-            path: "Sources/NoCodes",
-            resources: [
-                .copy("../PrivacyInfo.xcprivacy")
-            ],
-            swiftSettings: [
-                .enableUpcomingFeature("StrictConcurrency")
-            ]),
+            name: "QonversionIDFA",
+            path: "Sources/QonversionIDFA"),
         .testTarget(
             name: "QonversionUnitTests",
             dependencies: ["Qonversion"],
@@ -44,9 +37,12 @@ let package = Package(
             resources: [
                 .copy("Resources/Qonversion.storekit")
             ]),
+        // Talks to a REAL backend over a real socket; every test skips itself
+        // unless QON_CONTRACT_BASE_URL points at one, so an ordinary
+        // `swift test` stays offline.
         .testTarget(
-            name: "NoCodesTests",
-            dependencies: ["NoCodes"],
-            path: "Tests/NoCodesTests"),
+            name: "QonversionContractTests",
+            dependencies: ["Qonversion"],
+            path: "Tests/QonversionContractTests"),
     ]
 )

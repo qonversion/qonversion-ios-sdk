@@ -8,6 +8,32 @@
 import Foundation
 import StoreKit
 
+// A completed Task retains its result. Detach it on cancellation even if
+// the host keeps the wrapper stream alive without ever reading its source.
+private final class PendingSubscription<Element: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<AsyncStream<Element>, Never>?
+
+    init(_ task: Task<AsyncStream<Element>, Never>) {
+        self.task = task
+    }
+
+    var source: AsyncStream<Element>? {
+        get async {
+            let current = lock.withLock { task }
+            return await current?.value
+        }
+    }
+
+    func cancel() {
+        let current = lock.withLock {
+            defer { task = nil }
+            return task
+        }
+        current?.cancel()
+    }
+}
+
 /// A stream that stays open until its source exists, then forwards it whole.
 ///
 /// A host that starts iterating before ``Qonversion/Qonversion/initialize(with:)``
@@ -16,17 +42,22 @@ import StoreKit
 /// lost with no way for the host to notice. Internal so the behavior is
 /// asserted without initializing the process-wide singleton.
 func awaitingStream<Element: Sendable>(_ source: @escaping @Sendable () async -> AsyncStream<Element>) -> AsyncStream<Element> {
-    return AsyncStream { continuation in
-        let task: Task<Void, Never> = Task {
-            for await element in await source() {
-                continuation.yield(element)
-            }
-            continuation.finish()
-        }
-        continuation.onTermination = { _ in
-            task.cancel()
-        }
-    }
+    // Subscribe as soon as initialization finishes, but never prefetch an
+    // account-scoped value into a second buffer outside the manager.
+    // A caller can cancel before initialization. Awaiting just Task.value
+    // would leave that caller suspended until initialization eventually ran.
+    let (ready, signal) = AsyncStream<Void>.makeStream()
+    let subscription = PendingSubscription(Task {
+        defer { signal.finish() }
+        return await source()
+    })
+    return AsyncStream(unfolding: {
+        var readiness = ready.makeAsyncIterator()
+        _ = await readiness.next()
+        guard !Task.isCancelled, let stream = await subscription.source else { return nil }
+        var iterator = stream.makeAsyncIterator()
+        return await iterator.next()
+    }, onCancel: { subscription.cancel() })
 }
 
 /// An entry point to use Qonversion SDK.
@@ -43,6 +74,11 @@ public final class Qonversion: @unchecked Sendable {
     
     /// An entry point to use Qonversion SDK. Call to initialize Qonversion SDK with required and extra configs.
     /// The function is the best way to set additional configs you need to use Qonversion SDK.
+    ///
+    /// The first call wins. A repeated one is ignored in full — the SDK keeps
+    /// running with the `projectKey`, `environment`, `launchMode`, `userDefaults`, `proxyURL` and
+    /// `entitlementsCacheLifetime` of the first call, and returns that same
+    /// instance. Switching to another project requires restarting the process.
     /// - Parameter configuration: a config that contains key SDK settings.
     /// - Returns: Initialized instance of the ``Qonversion`` SDK.
     @discardableResult
@@ -54,8 +90,13 @@ public final class Qonversion: @unchecked Sendable {
         shared.stateLock.lock()
         guard shared.managers == nil else {
             let logger: LoggerWrapper? = shared.logger
+            let active: ActiveConfiguration? = shared.activeConfiguration
             shared.stateLock.unlock()
-            logger?.warning("Qonversion.initialize called more than once — the repeated call is ignored.")
+            if let active, active.apiKey != configuration.apiKey || active.launchMode != configuration.launchMode {
+                logger?.error("Qonversion.initialize ignored: the active project or launch mode differs. Restart the process to change configurations.")
+            } else {
+                logger?.warning("Qonversion.initialize called more than once — the repeated call is ignored.")
+            }
             return shared
         }
 
@@ -76,6 +117,7 @@ public final class Qonversion: @unchecked Sendable {
             remoteConfigManager: assembly.remoteConfigManager()
         )
         shared.logger = assembly.servicesAssembly.miscAssemblyLogger()
+        shared.activeConfiguration = ActiveConfiguration(apiKey: configuration.apiKey, launchMode: configuration.launchMode)
         shared.managers = managers
         // Streams handed out before this point are waiting for the graph; they
         // start delivering from here on. Resumed outside the lock.
@@ -135,6 +177,8 @@ public final class Qonversion: @unchecked Sendable {
     
     /// Links the current Qonversion user to your unique user id and shares purchase data.
     /// If the given id is already linked to another Qonversion user, the SDK switches to that user.
+    /// You can switch accounts directly. If the current profile already belongs to
+    /// another account, a new external ID gets a separate profile.
     /// - Parameter userId: your unique user id.
     /// - Returns: the current ``Qonversion/Qonversion/User``.
     @discardableResult
@@ -144,9 +188,9 @@ public final class Qonversion: @unchecked Sendable {
         return try await managers.userManager.identify(userId)
     }
 
-    /// Unlinks the current user from your unique user id and resets to a
-    /// fresh anonymous user. Await the call before the next identify — the
-    /// reset is guaranteed to be finished when it returns.
+    /// Clears the local identity and returns to the original anonymous user ID.
+    /// The ID can stay the same if identify linked a new account to that user.
+    /// A later userInfo() can return the server-side link. If signing out, await this call before the next identify.
     public func logout() async {
         guard let managers: Managers = currentManagers() else {
             currentLogger().warning("Qonversion.logout called before Qonversion.initialize — there is no user to reset yet.")
@@ -198,8 +242,10 @@ public final class Qonversion: @unchecked Sendable {
     /// track them (Analytics mode). Pass the verification results you receive
     /// from `Product.PurchaseResult` or `Transaction.updates`. The SDK never
     /// finishes these transactions — your app owns their lifecycle.
-    /// - Returns: true when every purchase was reported to Qonversion;
-    ///   failed reports are retried automatically by the offline queue.
+    /// - Returns: false for pending or unconfirmed reports, including
+    ///   `restore_required`, `invalid_transaction` and legacy `purchase_fraud`.
+    ///   Avoid immediate retry loops. A legacy validation rejection can return
+    ///   true. Check entitlements separately before granting access.
     @discardableResult
     public func handlePurchases(_ verificationResults: [VerificationResult<StoreKit.Transaction>]) async -> Bool {
         guard let managers: Managers = currentManagers() else {
@@ -213,12 +259,30 @@ public final class Qonversion: @unchecked Sendable {
     /// Requests a signed promotional offer for the product's subscription
     /// discount. Pass the result to ``purchase(_:options:)`` via
     /// ``PurchaseOptions/promoOffer``.
-    public func getPromotionalOffer(for product: Qonversion.Product, discountId: String) async throws -> Qonversion.PromotionalOffer {
+    ///
+    /// Eligibility is decided by Qonversion from the purchase history it
+    /// already holds, and "not eligible" is a normal answer, not a failure:
+    /// it arrives as a ``QonversionError`` of type
+    /// ``QonversionErrorType/promoOfferNotEligible`` and means the paywall
+    /// should show the full price. Every other failure is
+    /// ``QonversionErrorType/promoOfferSigningFailed``.
+    ///
+    /// The call neither uploads the App Store purchase history nor changes the
+    /// current Qonversion user. If a subscriber's earlier purchases are not
+    /// known to Qonversion yet, call ``syncHistoricalData()`` or
+    /// ``restore()``. Both keep the current SDK user ID.
+    ///
+    /// - Parameter appAccountToken: The token the purchase will be made with.
+    /// The App Store checks the signed offer against the purchase's
+    /// `appAccountToken`, so pass here the very value that goes into
+    /// ``PurchaseOptions/appAccountToken``, or the store refuses the offer.
+    public func getPromotionalOffer(for product: Qonversion.Product, discountId: String, appAccountToken: UUID? = nil) async throws -> Qonversion.PromotionalOffer {
         let managers: Managers = try requireManagers()
 
-        return try await managers.purchasesManager.promotionalOffer(for: product, discountId: discountId)
+        return try await managers.purchasesManager.promotionalOffer(for: product, discountId: discountId, appAccountToken: appAccountToken)
     }
 
+    /// On iOS, promoted purchase intents require iOS 16.4 or later.
     /// A stream of purchases promoted in the App Store. Call purchase() on a
     /// received intent to proceed — right away or whenever the app is ready;
     /// dropping the intent defers the purchase. An intent arriving before the
@@ -226,7 +290,12 @@ public final class Qonversion: @unchecked Sendable {
     /// repeated to a stream created later:
     ///
     ///     for await intent in Qonversion.shared.promoPurchaseIntents {
-    ///         try await intent.purchase()
+    ///         do {
+    ///             let result = try await intent.purchase()
+    ///             refreshUI(with: result.entitlements)
+    ///         } catch {
+    ///             // Handle cancellation or failure and keep listening.
+    ///         }
     ///     }
     public var promoPurchaseIntents: AsyncStream<PromoPurchaseIntent> {
         guard let managers: Managers = currentManagers() else {
@@ -239,23 +308,33 @@ public final class Qonversion: @unchecked Sendable {
     }
 
     /// A stream of purchases that completed outside of ``purchase(_:options:)``:
-    /// Ask to Buy and SCA approvals, renewals, refunds and purchases made on
-    /// other devices. Delivered in both launch modes; when the backend was
+    /// Ask to Buy and SCA approvals, renewals and purchases made on other devices.
+    /// Observe entitlement changes after revocation via ``entitlementsUpdates``.
+    /// Delivered in both launch modes. When the backend was
     /// unreachable the entitlements are calculated locally and
     /// ``Qonversion/Qonversion/DeferredPurchase/entitlementsSource`` says so.
     /// Like StoreKit's `Transaction.updates`, every access returns an
-    /// independent stream. Each purchase is delivered exactly once, so it is
-    /// safe to grant content straight from the loop:
+    /// independent stream. Deduplicate delivery by transaction ID across
+    /// listeners and launches before granting consumable content.
     ///
     /// * a purchase produced while one or more streams are being iterated
     ///   reaches all of them at that moment;
-    /// * a purchase produced while nobody is listening waits — with no
-    ///   deadline — for the next stream and is handed to that one alone;
+    /// * within the same account, a purchase produced while nobody is
+    ///   listening waits for the next stream and is handed to that one alone;
     /// * a purchase that has already reached a stream is never repeated to a
     ///   stream created later, so a screen that re-appears and subscribes
     ///   again does not grant the content twice;
     /// * a purchase nobody received before the app was terminated comes back
     ///   on a later launch, as long as its transaction is still unfinished.
+    ///
+    /// In Analytics mode, switching to a different Qonversion user ID
+    /// discards unread purchase events even on an open stream. StoreKit can
+    /// redeliver unfinished transactions when the original user returns.
+    /// Your app remains responsible for finishing the transaction.
+    ///
+    /// For transactions already finished by the SDK, queued events are
+    /// rebuilt with current entitlements. If the account changes while
+    /// processing an event, check entitlements again before applying it.
     ///
     /// A stream you create and drop without iterating counts as having
     /// received what was waiting, so build the stream where you consume it —
@@ -278,8 +357,12 @@ public final class Qonversion: @unchecked Sendable {
     /// that only refresh their access state. It also carries the changes no
     /// purchase describes — a refund or a family-sharing revocation — so it is
     /// the one stream to follow to keep access in sync. Each value is the
-    /// complete access state, not a delta, and stays readable by a stream
-    /// created later:
+    /// complete access state. A new subscription on the same account receives
+    /// the latest snapshot if it is less than five minutes old. Use
+    /// ``checkEntitlements()`` to request the current state at any time.
+    /// Queued snapshots from previous accounts are skipped.
+    /// After switching accounts, check entitlements again before
+    /// applying a snapshot your loop already received.
     ///
     ///     for await entitlements in Qonversion.shared.entitlementsUpdates { ... }
     public var entitlementsUpdates: AsyncStream<[String: Qonversion.Entitlement]> {
@@ -349,13 +432,8 @@ public final class Qonversion: @unchecked Sendable {
     /// integrates the SDK, so the existing subscribers' data reaches the
     /// analytics.
     ///
-    /// The reported transactions may belong to another Qonversion user — the
-    /// App Store account that bought them was known to Qonversion under a
-    /// different id. When the backend resolves them to that owner, the SDK
-    /// switches to it: the current Qonversion user id changes, and the link to
-    /// the identifier passed to ``identify(_:)`` is dropped, since the user the
-    /// SDK now works with is not the one that identifier was attached to. Call
-    /// ``identify(_:)`` again afterwards to restore it.
+    /// Sync keeps the current Qonversion user ID and identity. Purchases
+    /// that require an explicit transfer must go through ``restore()``.
     public func syncHistoricalData() {
         guard let managers: Managers = currentManagers() else {
             currentLogger().warning("Qonversion.syncHistoricalData called before Qonversion.initialize — nothing was synced. Call it after initializing the SDK.")
@@ -370,18 +448,24 @@ public final class Qonversion: @unchecked Sendable {
     /// Restores the user's purchases and returns the entitlements.
     /// When the backend is unreachable, entitlements are calculated locally.
     ///
-    /// The restored transactions may belong to another Qonversion user — the
-    /// App Store account they were bought with was known to Qonversion under a
-    /// different id. When the backend resolves them to that owner, the SDK
-    /// switches to it: the current Qonversion user id changes, and the link to
-    /// the identifier passed to ``identify(_:)`` is dropped, since the user the
-    /// SDK now works with is not the one that identifier was attached to. Call
-    /// ``identify(_:)`` again afterwards to restore it.
+    /// Restore keeps the current Qonversion user ID and identity. The
+    /// project's settings govern sharing or transferring access. For
+    /// individual failures use ``restoreWithResult()``.
     @discardableResult
     public func restore() async throws -> [String: Qonversion.Entitlement] {
         let managers: Managers = try requireManagers()
 
         return try await managers.purchasesManager.restore()
+    }
+
+    /// Restores purchases and reports individual failures alongside available access.
+    /// Uses the same account and offline behavior as ``restore()``. A failed report
+    /// does not stop subsequent reports. An empty failure list covers attempted reports
+    /// only. A store read failure can return existing rights, and an account change
+    /// can discard prior failures. A failure of the overall operation can throw.
+    public func restoreWithResult() async throws -> Qonversion.RestoreResult {
+        let managers: Managers = try requireManagers()
+        return try await managers.purchasesManager.restoreWithResult()
     }
 
     /// Returns the user's entitlements keyed by entitlement id.
@@ -431,7 +515,7 @@ public final class Qonversion: @unchecked Sendable {
         managers.userPropertiesManager.collectAppleSearchAdsAttribution()
     }
     
-    /// Collects advertising ID
+    /// Updates the device and the `_q_advertising_id` user property when the IDFA is available.
     /// On iOS 14.5+, after requesting the app tracking permission using ATT, you need to notify Qonversion if tracking is allowed and IDFA is available.
     public func collectAdvertisingId() {
         guard let managers: Managers = currentManagers() else {
@@ -439,7 +523,7 @@ public final class Qonversion: @unchecked Sendable {
             return
         }
 
-        managers.deviceManager.collectAdvertisingId()
+        managers.deviceManager.collectAdvertisingId(userPropertiesManager: managers.userPropertiesManager)
     }
     
     /// Sets Qonversion defined user properties, like email or appsFlyer user ID.
@@ -448,6 +532,8 @@ public final class Qonversion: @unchecked Sendable {
     /// - Parameters:
     ///   - key: Defined enum key
     ///   - value: Property value
+    /// - SeeAlso: ``invalidateRemoteConfigsCache()`` if your remote config targeting
+    ///   depends on this property and you need the updated evaluation immediately.
     public func setUserProperty(key: UserPropertyKey, value: String) {
         guard let managers: Managers = currentManagers() else {
             currentLogger().warning("Qonversion.setUserProperty called before Qonversion.initialize — the property was dropped. Call it after initializing the SDK.")
@@ -461,6 +547,8 @@ public final class Qonversion: @unchecked Sendable {
     /// - Parameters:
     ///   - key: Custom property key
     ///   - value: Property value
+    /// - SeeAlso: ``invalidateRemoteConfigsCache()`` if your remote config targeting
+    ///   depends on this property and you need the updated evaluation immediately.
     public func setCustomUserProperty(key: String, value: String) {
         guard let managers: Managers = currentManagers() else {
             currentLogger().warning("Qonversion.setCustomUserProperty called before Qonversion.initialize — the property was dropped. Call it after initializing the SDK.")
@@ -531,6 +619,40 @@ public final class Qonversion: @unchecked Sendable {
         return try await managers.remoteConfigManager.loadRemoteConfigList(contextKeys: contextKeys, includeEmptyContextKey: includeEmptyContextKey)
     }
 
+    /// Invalidates the in-memory cache of remote configs so the next
+    /// ``remoteConfig(contextKey:)`` or ``remoteConfigList(contextKeys:includeEmptyContextKey:)``
+    /// call fetches a fresh targeting evaluation from the server instead of
+    /// returning the cached copy.
+    ///
+    /// This method performs no network request itself — it only marks the
+    /// cached values as stale. A ``remoteConfig(contextKey:)`` load that is
+    /// already in flight when this method is called is re-issued once, so its
+    /// callers receive a fresh evaluation rather than the superseded one (if the
+    /// re-issued request fails, the superseded evaluation is delivered instead);
+    /// an in-flight remote config list load completes with the evaluation it
+    /// started with, and any subsequent call fetches fresh values.
+    ///
+    /// Call it when the targeting inputs changed and you need the change
+    /// reflected immediately, for example:
+    /// - after setting a batch of user properties via ``setUserProperty(key:value:)`` /
+    ///   ``setCustomUserProperty(key:value:)`` that your remote config targeting depends on —
+    ///   pending properties are sent before the fresh evaluation is requested;
+    /// - on returning to the foreground in long-living sessions, if the
+    ///   targeting could have changed server-side.
+    ///
+    /// You do NOT need to call it after ``identify(_:)`` or ``logout()`` — the
+    /// SDK invalidates the cache on identity changes automatically. You also do
+    /// not need it to recover from a locally bundled fallback config —
+    /// fallbacks are never cached, so the next call retries the network.
+    public func invalidateRemoteConfigsCache() {
+        guard let managers: Managers = currentManagers() else {
+            currentLogger().warning("Qonversion.invalidateRemoteConfigsCache called before Qonversion.initialize — there is no cache to invalidate yet.")
+            return
+        }
+
+        managers.remoteConfigManager.invalidateRemoteConfigsCache()
+    }
+
     /// This function should be used for the test purposes only. Do not forget to delete the usage of this function before the release.
     /// Use this function to attach the user to the remote configuration.
     /// - Parameters:
@@ -596,8 +718,16 @@ public final class Qonversion: @unchecked Sendable {
         let remoteConfigManager: RemoteConfigManagerInterface
     }
 
+    /// What the graph was built with, kept so a repeated initialize() can tell
+    /// a harmless duplicate call from one that meant to switch projects.
+    private struct ActiveConfiguration {
+        let apiKey: String
+        let launchMode: Qonversion.LaunchMode
+    }
+
     private let stateLock = NSLock()
     private var managers: Managers?
+    private var activeConfiguration: ActiveConfiguration?
     private var logger: LoggerWrapper?
 
     /// Streams created before initialize(), waiting for the graph to exist.
@@ -625,7 +755,9 @@ public final class Qonversion: @unchecked Sendable {
         return awaitingStream { [weak self] in
             guard let self else { return AsyncStream { $0.finish() } }
 
-            return source(await self.awaitManagers())
+            let managers = await self.awaitManagers()
+            guard !Task.isCancelled else { return AsyncStream { $0.finish() } }
+            return source(managers)
         }
     }
 
@@ -655,4 +787,47 @@ public final class Qonversion: @unchecked Sendable {
     }
 
     private init() { }
+}
+
+// MARK: - Migration from SDK 6.x
+
+extension Qonversion {
+    // The defaulted Void argument lets the legacy call coexist with the shared property.
+    @available(*, unavailable, renamed: "getter:Qonversion.shared()")
+    public static func shared(_: Void = ()) -> Qonversion { shared }
+
+    @available(*, unavailable, renamed: "initialize(with:)")
+    @discardableResult
+    public static func initWithConfig(_ configuration: Configuration) -> Qonversion {
+        initialize(with: configuration)
+    }
+
+    @available(*, unavailable, message: "Remove this conformance and iterate Qonversion.shared.deferredPurchases with for await.")
+    public protocol DeferredPurchasesListener: NSObjectProtocol {}
+
+    @available(*, unavailable, message: "Remove this conformance and iterate Qonversion.shared.entitlementsUpdates with for await.")
+    public protocol EntitlementsUpdateListener: NSObjectProtocol {}
+
+    @available(*, unavailable, message: "Remove this conformance and iterate Qonversion.shared.promoPurchaseIntents with for await.")
+    public protocol PromoPurchasesDelegate: NSObjectProtocol {}
+
+    @available(*, unavailable, message: "Iterate Qonversion.shared.deferredPurchases with for await.")
+    public func setDeferredPurchasesListener(_ listener: DeferredPurchasesListener) {}
+
+    @available(*, unavailable, message: "Iterate Qonversion.shared.entitlementsUpdates with for await.")
+    public func setEntitlementsUpdateListener(_ listener: EntitlementsUpdateListener) {}
+
+    @available(*, unavailable, message: "Iterate Qonversion.shared.promoPurchaseIntents with for await.")
+    public func setPromoPurchasesDelegate(_ delegate: PromoPurchasesDelegate) {}
+}
+
+extension Qonversion.Configuration {
+    @available(*, unavailable, message: "After initialization, iterate Qonversion.shared.deferredPurchases with for await.")
+    public func setDeferredPurchasesListener(_ listener: Qonversion.DeferredPurchasesListener) {}
+
+    @available(*, unavailable, message: "After initialization, iterate Qonversion.shared.entitlementsUpdates with for await.")
+    public func setEntitlementsUpdateListener(_ listener: Qonversion.EntitlementsUpdateListener) {}
+
+    @available(*, unavailable, message: "After initialization, iterate Qonversion.shared.promoPurchaseIntents with for await.")
+    public func setPromoPurchasesDelegate(_ delegate: Qonversion.PromoPurchasesDelegate) {}
 }

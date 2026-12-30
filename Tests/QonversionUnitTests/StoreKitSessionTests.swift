@@ -26,6 +26,12 @@
 //  policy and a window (an accessory app without one makes
 //  StoreKit.Product.purchase() fail with StoreKitError.unknown).
 //
+//  CI does exactly that: the Xcode target QonversionStoreKitTests runs this
+//  file inside the StoreKitTestHost app on an iOS simulator, compiled with
+//  QONVERSION_REQUIRE_STOREKIT so a skip is impossible there, and
+//  .github/scripts/run_storekit_tests.sh additionally fails the lane unless
+//  every test declared here passed. See that script for the command.
+//
 
 #if canImport(StoreKitTest)
 
@@ -38,15 +44,17 @@ import StoreKitTest
 
 private enum StoreIds {
     static let monthly: String = "test.monthly"
+    static let paidIntro: String = "test.monthly.paid-intro"
     static let yearly: String = "test.yearly"
     static let consumable: String = "test.consumable"
     static let lifetime: String = "test.lifetime"
 
-    static let all: Set<String> = [monthly, yearly, consumable, lifetime]
+    static let all: Set<String> = [monthly, paidIntro, yearly, consumable, lifetime]
 }
 
 private enum QonversionIds {
     static let monthly: String = "monthly"
+    static let paidIntro: String = "monthly-paid-intro"
     static let yearly: String = "yearly"
     static let consumable: String = "consumable"
     static let lifetime: String = "lifetime"
@@ -117,6 +125,7 @@ private final class StoreWorld {
         let productsBody: String = """
         {"object": "list", "data": [
             {"id": "\(QonversionIds.monthly)", "apple_product_id": "\(StoreIds.monthly)"},
+            {"id": "\(QonversionIds.paidIntro)", "apple_product_id": "\(StoreIds.paidIntro)"},
             {"id": "\(QonversionIds.yearly)", "apple_product_id": "\(StoreIds.yearly)"},
             {"id": "\(QonversionIds.consumable)", "apple_product_id": "\(StoreIds.consumable)"},
             {"id": "\(QonversionIds.lifetime)", "apple_product_id": "\(StoreIds.lifetime)"}
@@ -132,7 +141,7 @@ private final class StoreWorld {
         """
         network.stub("GET", "/v4/entitlements", body: definitionsBody)
 
-        network.stub("POST", "/v4/users/*/purchases", body: #"{"object": "purchase"}"#)
+        network.stub("POST", "/v4/users/*/purchases", body: #"{"object":"purchase","user_id":"\#(uid)"}"#)
         network.stub("GET", "/v4/users/*/entitlements", body: #"{"object": "list", "data": [{"id": "premium", "is_active": true}]}"#)
     }
 
@@ -214,13 +223,18 @@ final class StoreKitSessionTests: XCTestCase {
 
         let products: [Qonversion.Product] = try await world.productsManager.products()
 
-        XCTAssertEqual(products.count, 4)
+        XCTAssertEqual(products.count, 5)
         XCTAssertEqual(world.network.recordedRequests("GET", "/v4/products").count, 1)
 
         let monthly: Qonversion.Product = try XCTUnwrap(products.first { $0.qonversionId == QonversionIds.monthly })
         XCTAssertTrue(monthly.isStoreProductLinked, "the real StoreKit product must be attached to the backend product")
         XCTAssertEqual(monthly.storeProduct?.id, StoreIds.monthly)
         XCTAssertEqual(monthly.type, .autoRenewable)
+        XCTAssertEqual(monthly.category, .subscription)
+        XCTAssertTrue(monthly.hasTrialOffer)
+        XCTAssertFalse(monthly.hasIntroOffer)
+        XCTAssertEqual(monthly.trialPeriod?.unit, .week)
+        XCTAssertEqual(monthly.trialPeriod?.value, 1)
         let expectedMonthlyPrice: Decimal = Decimal(string: "9.99") ?? 0
         XCTAssertEqual(monthly.price, expectedMonthlyPrice)
         let monthlyDisplayPrice: String = try XCTUnwrap(monthly.displayPrice)
@@ -231,6 +245,8 @@ final class StoreKitSessionTests: XCTestCase {
         XCTAssertEqual(monthlySubscription.subscriptionPeriod.value, 1)
         let intro: Qonversion.Product.SubscriptionOffer = try XCTUnwrap(monthlySubscription.introductoryOffer, "the configured free trial must survive the enrichment")
         XCTAssertEqual(intro.type, .introductory)
+        XCTAssertEqual(intro.price, 0)
+        XCTAssertEqual(intro.periodCount, 1)
         XCTAssertEqual(intro.paymentMode, .freeTrial)
         XCTAssertEqual(intro.period.unit, .week)
         XCTAssertEqual(intro.period.value, 1)
@@ -239,28 +255,86 @@ final class StoreKitSessionTests: XCTestCase {
         let yearlySubscription: Qonversion.Product.SubscriptionInfo = try XCTUnwrap(yearly.subscription)
         XCTAssertEqual(yearlySubscription.subscriptionPeriod.unit, .year)
         XCTAssertNil(yearlySubscription.introductoryOffer)
+        XCTAssertEqual(yearly.category, .subscription)
+        XCTAssertFalse(yearly.hasTrialOffer)
+        XCTAssertFalse(yearly.hasIntroOffer)
+        XCTAssertNil(yearly.trialPeriod)
         XCTAssertEqual(yearlySubscription.subscriptionGroupId, monthlySubscription.subscriptionGroupId)
 
         let consumable: Qonversion.Product = try XCTUnwrap(products.first { $0.qonversionId == QonversionIds.consumable })
         XCTAssertEqual(consumable.type, .consumable)
+        XCTAssertEqual(consumable.category, .inApp)
+        XCTAssertFalse(consumable.hasTrialOffer)
+        XCTAssertFalse(consumable.hasIntroOffer)
+        XCTAssertNil(consumable.trialPeriod)
         XCTAssertNil(consumable.subscription)
 
         let lifetime: Qonversion.Product = try XCTUnwrap(products.first { $0.qonversionId == QonversionIds.lifetime })
         XCTAssertEqual(lifetime.type, .nonConsumable)
+        XCTAssertEqual(lifetime.category, .inApp)
         XCTAssertNil(lifetime.subscription)
     }
 
     // MARK: - b. purchase end to end
 
+    func testPayAsYouGoPurchaseReportsThePriceOfOneDiscountedPeriod() async throws {
+        try requireStoreKit()
+        world.purchasesManager.startObservingTransactions()
+        let product = try await loadProduct(QonversionIds.paidIntro)
+        let intro = try XCTUnwrap(product.subscription?.introductoryOffer)
+        let discountedPrice = try XCTUnwrap(Decimal(string: "2.99"))
+        XCTAssertEqual(product.price, Decimal(string: "19.99"))
+        XCTAssertEqual(intro.type, .introductory)
+        XCTAssertEqual(intro.price, discountedPrice)
+        XCTAssertEqual(intro.paymentMode, .payAsYouGo)
+        XCTAssertEqual(product.category, .subscription)
+        XCTAssertTrue(product.hasIntroOffer)
+        XCTAssertFalse(product.hasTrialOffer)
+        XCTAssertNil(product.trialPeriod)
+        XCTAssertEqual(intro.period.unit, .month)
+        XCTAssertEqual(intro.period.value, 1)
+        XCTAssertEqual(intro.periodCount, 3)
+
+        let purchase = try await world.purchasesManager.purchase(product, options: nil)
+        XCTAssertEqual(purchase.transaction.price, discountedPrice)
+        let id = try XCTUnwrap(purchase.transaction.id)
+        let requests = world.network.recordedRequests("POST", "/v4/users/*/purchases")
+        let report = try XCTUnwrap(Self.report(for: id, in: requests))
+        let data = try XCTUnwrap(report.httpBody)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(body["price"] as? String, "2.99")
+        XCTAssertEqual(body["currency"] as? String, "USD")
+        let storeData = try XCTUnwrap(body["store_data"] as? [String: Any])
+        let jws = try XCTUnwrap(storeData["receipt"] as? String)
+        XCTAssertEqual(jws, purchase.transaction.jws)
+        XCTAssertEqual(Self.jwsPayload(jws)?["transactionId"] as? String, id)
+    }
+
     func testPurchaseReportsTheSignedJwsAndFinishesTheTransaction() async throws {
         try requireStoreKit()
+        // Start the StoreKit updates listener just as Qonversion.initialize does.
+        world.purchasesManager.startObservingTransactions()
+        let facade: StoreKitFacade = world.storeKitFacade
+        world.network.stub("POST", "/v4/users/*/purchases", body: #"{"object":"purchase","user_id":"\#(world.uid)"}"#) { request in
+            guard let id = Self.reportedTransactionId(in: request) else {
+                return XCTFail("The purchase report must contain its store transaction ID.")
+            }
+            // Until this callback returns the backend has not acknowledged the report.
+            await self.waitUntilAsync("the reported transaction is unfinished before the backend acknowledges it") {
+                let pending = await facade.unfinishedTransactions()
+                return pending.contains { $0.id == id }
+            }
+        }
 
         let monthly: Qonversion.Product = try await loadProduct(QonversionIds.monthly)
 
-        let result: Qonversion.PurchaseResult = try await world.purchasesManager.purchase(monthly, options: nil)
+        let token = UUID()
+        let options = Qonversion.PurchaseOptions(appAccountToken: token)
+        let result: Qonversion.PurchaseResult = try await world.purchasesManager.purchase(monthly, options: options)
         let transaction: Qonversion.Transaction = result.transaction
 
         XCTAssertEqual(transaction.productId, StoreIds.monthly)
+        XCTAssertEqual(transaction.appAccountToken, token)
         let transactionId: String = try XCTUnwrap(transaction.id)
         let jws: String = try XCTUnwrap(transaction.jws, "a verified StoreKit 2 purchase must carry its signed representation")
 
@@ -269,21 +343,26 @@ final class StoreKitSessionTests: XCTestCase {
         XCTAssertEqual(payload["transactionId"] as? String, transactionId, "the signed payload must describe the purchased transaction")
         XCTAssertEqual(payload["productId"] as? String, StoreIds.monthly)
 
+        let signedToken = try XCTUnwrap(payload["appAccountToken"] as? String)
+        XCTAssertEqual(UUID(uuidString: signedToken), token)
+
         let report: URLRequest = try XCTUnwrap(world.network.recordedRequests("POST", "/v4/users/*/purchases").first)
         XCTAssertEqual(report.value(forHTTPHeaderField: "Trigger"), "Purchase")
         let body: [String: Any] = try XCTUnwrap(report.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
         let storeData: [String: Any] = try XCTUnwrap(body["store_data"] as? [String: Any])
+        XCTAssertEqual(transaction.price, 0, "the free trial must be applied to this transaction")
+        XCTAssertEqual(body["price"] as? String, "0")
+        XCTAssertEqual(body["currency"] as? String, "USD")
         XCTAssertEqual(storeData["receipt"] as? String, jws, "the signed transaction must travel in the receipt slot")
         XCTAssertEqual(storeData["transaction_id"] as? String, transactionId)
         XCTAssertEqual(storeData["product_id"] as? String, StoreIds.monthly)
 
-        // In subscription-management mode purchase() finishes strictly after
-        // the backend answered 200, so by the time it returns the transaction
-        // is already gone from the unfinished set — no polling, an absence that
-        // appears late would be indistinguishable from an absence that was
-        // never there.
-        let unfinished: [Qonversion.Transaction] = await world.storeKitFacade.unfinishedTransactions()
-        XCTAssertFalse(unfinished.contains { $0.id == transactionId }, "a reported purchase must be finished with the store")
+        // StoreKit can publish the updated unfinished set after finish() returns.
+        await waitUntilAsync("the acknowledged transaction disappears from StoreKit's unfinished set") {
+            let pending = await facade.unfinishedTransactions()
+            return !pending.contains { $0.id == transactionId }
+        }
+        facade.stopObservingTransactionUpdates()
 
         // Negative control on the launch mode: Analytics hands the transaction
         // lifecycle to the host app, so a REPORTED purchase must still be left
@@ -324,6 +403,60 @@ final class StoreKitSessionTests: XCTestCase {
 
         let stillUnfinished: [Qonversion.Transaction] = await offlineWorld.storeKitFacade.unfinishedTransactions()
         XCTAssertTrue(stillUnfinished.contains { $0.id == offlineId }, "an unreported purchase must stay unfinished")
+    }
+
+    func testLegacyFraudAndWrongUIDKeepPaymentUntilMatchingConfirmation() async throws {
+        try requireStoreKit()
+        let path = "/v4/users/*/purchases"
+        let product = try await loadProduct(QonversionIds.consumable)
+        world.network.stub("POST", path, status: 422,
+            body: #"{"error":{"code":"purchase_fraud","type":"logical","message":"Not available yet"}}"#)
+        do {
+            _ = try await world.purchasesManager.purchase(product, options: nil)
+            XCTFail("Unconfirmed purchase")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.apiCode, "purchase_fraud")
+        }
+        let id = try XCTUnwrap(world.network.recordedRequests("POST", path).first.flatMap(Self.reportedTransactionId))
+        let queue = world.assembly.servicesAssembly.miscAssembly.requestsStorage()
+        let processor = world.assembly.servicesAssembly.requestProcessor()
+        for invalid in ["{}", #"{"user_id":"other"}"#] {
+            world.network.stub("POST", path, body: invalid)
+            await processor.processStoredRequests()?.value
+            let pending = await world.storeKitFacade.unfinishedTransactions()
+            XCTAssertTrue(pending.contains { $0.id == id })
+            XCTAssertEqual(queue.fetchRequests().compactMap(\.transactionId), [id])
+        }
+        world.stubBackend()
+        await processor.processStoredRequests()?.value
+        await world.purchasesManager.processUnfinishedTransactions()
+        XCTAssertTrue(queue.fetchRequests().isEmpty)
+        let remaining = await world.storeKitFacade.unfinishedTransactions()
+        XCTAssertFalse(remaining.contains { $0.id == id })
+        XCTAssertEqual(world.network.recordedRequests("POST", path).count, 4)
+    }
+
+    func testRestoreRequiredKeepsStoreKitPaymentUnfinishedAcrossRestart() async throws {
+        try requireStoreKit()
+        let path = "/v4/users/*/purchases"
+        world.network.stub("POST", path, status: 422,
+            body: #"{"error":{"code":"restore_required","type":"logical","message":"Explicit restore required"}}"#)
+        let product = try await loadProduct(QonversionIds.monthly)
+        do {
+            _ = try await world.purchasesManager.purchase(product, options: nil)
+            XCTFail("The backend did not confirm delivery")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.apiCode, "restore_required")
+        }
+        let reports = world.network.recordedRequests("POST", path)
+        XCTAssertEqual(reports.count, 1)
+        let id = try XCTUnwrap(reports.first.flatMap(Self.reportedTransactionId))
+        let restarted = StoreWorld(userDefaults: world.userDefaults)
+        restarted.stubBackend()
+        await restarted.purchasesManager.processUnfinishedTransactions()
+        let pending = await restarted.storeKitFacade.unfinishedTransactions()
+        XCTAssertTrue(pending.contains { $0.id == id })
+        XCTAssertTrue(restarted.network.recordedRequests("POST", path).isEmpty)
     }
 
     // MARK: - c. the signed expiration wins over the local approximation
@@ -395,6 +528,9 @@ final class StoreKitSessionTests: XCTestCase {
 
         let after: [String: Qonversion.IntroEligibilityStatus] = try await world.productsManager.checkTrialIntroEligibility(productIds: [QonversionIds.monthly])
         XCTAssertEqual(after[QonversionIds.monthly], .ineligible, "the consumed trial makes the user ineligible")
+        let consumed = try await loadProduct(QonversionIds.monthly)
+        XCTAssertTrue(consumed.hasTrialOffer)
+        XCTAssertEqual(consumed.trialPeriod?.unit, .week)
     }
 
     // MARK: - e. restore
@@ -463,9 +599,12 @@ final class StoreKitSessionTests: XCTestCase {
         // backend unreachable the SDK must still report the purchase locally.
         let transportError: URLError = URLError(.notConnectedToInternet)
         world.network.stub("GET", "/v4/users/*/entitlements", transportError: transportError)
-        let entitlements: [String: Qonversion.Entitlement] = try await world.entitlementsManager.entitlements()
-
-        let premium: Qonversion.Entitlement = try XCTUnwrap(entitlements[QonversionIds.premium], "the real store entitlement must survive the backend outage")
+        // The purchase cached a successful empty response. Exercise the first
+        // check after its five-minute freshness window, without sleeping.
+        world.entitlementsManager.invalidateFreshBackendCache()
+        let resolution = try await world.entitlementsManager.resolvedEntitlements()
+        XCTAssertEqual(resolution.source, .localCalculation)
+        let premium: Qonversion.Entitlement = try XCTUnwrap(resolution.entitlements[QonversionIds.premium], "the real store entitlement must survive the backend outage")
         XCTAssertTrue(premium.active)
         XCTAssertEqual(premium.productId, QonversionIds.monthly)
     }
@@ -479,15 +618,11 @@ final class StoreKitSessionTests: XCTestCase {
             throw XCTSkip("SKTestSession.buyProduct(identifier:options:) requires iOS 17 / macOS 14 / tvOS 17 / watchOS 10")
         }
 
-        // Warm the catalog so the local calculation has products to work with.
-        _ = try await world.productsManager.products()
-
-        // No settling wait before the trigger: Transaction.updates replays
-        // unfinished transactions to late subscribers, so a listener that
-        // attaches after the purchase still receives it. Attachment timing is
-        // therefore not observable here — only the effect is, and that is
-        // polled with a deadline below.
+        // Subscribe before warming the catalog so even an immediate purchase
+        // is observed via Transaction.updates, without a second sweep.
         world.purchasesManager.startObservingTransactions()
+        let deferred = world.purchasesManager.deferredPurchases()
+        _ = try await world.productsManager.products()
 
         let network: StubNetworkProvider = world.network
         let outOfBand: StoreKit.Transaction = try await session.buyProduct(identifier: StoreIds.yearly)
@@ -509,8 +644,14 @@ final class StoreKitSessionTests: XCTestCase {
         XCTAssertEqual(payload["transactionId"] as? String, outOfBandId)
         XCTAssertEqual(payload["productId"] as? String, StoreIds.yearly)
 
-        // Subscription management finishes an observed transaction after the
-        // backend confirms it.
+        // A recorded POST means the send began. In subscription management
+        // the confirmed purchase reaches the stream only after finish() returns.
+        // Give that operation the same deadline as Ask to Buy, then check
+        // StoreKit independently for the exact transaction.
+        let delivery = await firstEvent(from: deferred, timeoutSeconds: 40)
+        let delivered = try XCTUnwrap(delivery, "The confirmed out-of-band purchase must reach the host.")
+        XCTAssertEqual(delivered.transaction.id, outOfBandId)
+        XCTAssertEqual(delivered.entitlementsSource, .backend)
         let facade: StoreKitFacade = world.storeKitFacade
         await waitUntilAsync("the confirmed transaction is finished with the store") {
             let pending: [Qonversion.Transaction] = await facade.unfinishedTransactions()
@@ -518,7 +659,96 @@ final class StoreKitSessionTests: XCTestCase {
         }
         let unfinished: [Qonversion.Transaction] = await facade.unfinishedTransactions()
         XCTAssertFalse(unfinished.contains { $0.id == outOfBandId })
+        let completedReports = network.recordedRequests("POST", "/v4/users/*/purchases")
+        XCTAssertEqual(completedReports.compactMap(Self.reportedTransactionId), [outOfBandId])
+        XCTAssertEqual(completedReports.count, 1)
     }
+
+    func testAskToBuyGrantsAccessOnlyAfterApproval() async throws {
+        try requireStoreKit()
+        world.stubEmptyRemoteEntitlements()
+        world.purchasesManager.startObservingTransactions()
+        let deferred = world.purchasesManager.deferredPurchases()
+        let lifetime = try await loadProduct(QonversionIds.lifetime)
+        session.askToBuyEnabled = true
+        defer { session.askToBuyEnabled = false }
+
+        do {
+            _ = try await world.purchasesManager.purchase(lifetime, options: nil)
+            XCTFail("Ask to Buy must remain pending until the parent approves it.")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .purchasePending)
+        }
+
+        let pending = try XCTUnwrap(session.allTransactions().first {
+            $0.productIdentifier == StoreIds.lifetime && $0.pendingAskToBuyConfirmation
+        })
+        let beforeApproval = try await world.entitlementsManager.entitlements()
+        XCTAssertNil(beforeApproval[QonversionIds.forever])
+        let storeBeforeApproval = await world.storeKitFacade.currentEntitlements()
+        XCTAssertFalse(storeBeforeApproval.contains { $0.productId == StoreIds.lifetime })
+        XCTAssertTrue(world.network.recordedRequests("POST", "/v4/users/*/purchases").isEmpty)
+
+        // The backend grants access only when it receives the approved purchase report.
+        let network = world.network
+        network.stub("POST", "/v4/users/*/purchases", body: #"{"object":"purchase","user_id":"\#(world.uid)"}"#) { _ in
+            network.stub("GET", "/v4/users/*/entitlements", body: #"{"object":"list","data":[{"id":"forever","is_active":true}]}"#)
+        }
+        try session.approveAskToBuyTransaction(identifier: pending.identifier)
+        let reported = await waitUntil("the approved purchase is reported", timeout: 10) {
+            !network.recordedRequests("POST", "/v4/users/*/purchases").isEmpty
+        }
+        guard reported else { return }
+        // The SDK publishes after StoreKit finishes the approved transaction.
+        // On a cold simulator the finish alone can take over 20 seconds.
+        let event = await firstEvent(from: deferred, timeoutSeconds: 40)
+        let approved = try XCTUnwrap(event, "The approval must reach the deferred purchase stream.")
+        XCTAssertEqual(approved.transaction.productId, StoreIds.lifetime)
+        XCTAssertEqual(approved.entitlements[QonversionIds.forever]?.active, true)
+        let id = try XCTUnwrap(approved.transaction.id)
+        let signed = try XCTUnwrap(approved.transaction.jws.flatMap(Self.jwsPayload))
+        XCTAssertEqual(signed["transactionId"] as? String, id)
+        let afterApproval = try await world.entitlementsManager.entitlements()
+        XCTAssertEqual(afterApproval[QonversionIds.forever]?.active, true)
+        let reports = network.recordedRequests("POST", "/v4/users/*/purchases")
+        XCTAssertEqual(reports.compactMap(Self.reportedTransactionId), [id])
+        XCTAssertEqual(reports.count, 1)
+    }
+
+    func testRefundWithdrawsTheLocalGrantWhileBackendIsUnreachable() async throws {
+        try requireStoreKit()
+        world.stubEmptyRemoteEntitlements()
+        world.purchasesManager.startObservingTransactions()
+        try await world.warmCatalog()
+        // The separate subscription must survive the lifetime product's refund.
+        let monthly = try await loadProduct(QonversionIds.monthly)
+        _ = try await world.purchasesManager.purchase(monthly, options: nil)
+
+        world.network.stub("GET", "/v4/users/*/entitlements", transportError: URLError(.notConnectedToInternet))
+        let lifetime = try await loadProduct(QonversionIds.lifetime)
+        let purchase = try await world.purchasesManager.purchase(lifetime, options: nil)
+        XCTAssertEqual(purchase.entitlementsSource, .localCalculation)
+        XCTAssertEqual(purchase.entitlements[QonversionIds.forever]?.active, true)
+        XCTAssertEqual(purchase.entitlements[QonversionIds.premium]?.active, true)
+        let id = try XCTUnwrap(purchase.transaction.id)
+        let storeId = try XCTUnwrap(UInt(id))
+
+        let updates = world.purchasesManager.entitlementsUpdates()
+        try session.refundTransaction(identifier: storeId)
+        let event = await firstEvent(from: updates, timeoutSeconds: 40)
+        let refreshed = try XCTUnwrap(event, "The refund must publish recalculated entitlements.")
+        XCTAssertNil(refreshed[QonversionIds.forever])
+        XCTAssertEqual(refreshed[QonversionIds.premium]?.active, true)
+        let revoked = await world.storeKitFacade.revokedTransactions()
+        XCTAssertTrue(revoked.contains { $0.id == id && $0.revocationDate != nil })
+        let offline = try await world.entitlementsManager.resolvedEntitlements()
+        XCTAssertEqual(offline.source, .localCalculation)
+        XCTAssertNil(offline.entitlements[QonversionIds.forever])
+        XCTAssertEqual(offline.entitlements[QonversionIds.premium]?.active, true)
+        let reports = world.network.recordedRequests("POST", "/v4/users/*/purchases")
+        XCTAssertEqual(reports.compactMap(Self.reportedTransactionId).filter { $0 == id }.count, 1)
+    }
+
 }
 
 // MARK: - Environment probe
@@ -530,10 +760,17 @@ private extension StoreKitSessionTests {
     /// Whether this run must exercise real StoreKit — an unusable store then
     /// fails instead of skipping.
     static var storeKitIsRequired: Bool {
+        #if QONVERSION_REQUIRE_STOREKIT
+        // The app-hosted QonversionStoreKitTests target compiles this condition
+        // in: that lane exists to run this layer, so no environment can turn a
+        // missing store back into a skip there.
+        return true
+        #else
         let raw: String? = ProcessInfo.processInfo.environment[requireStoreKitVariable]
         guard let value: String = raw?.trimmingCharacters(in: .whitespaces), !value.isEmpty else { return false }
 
         return value != "0" && value.lowercased() != "false" && value.lowercased() != "no"
+        #endif
     }
 
     /// The bundled configuration. A host-app test target carries the file in
@@ -558,6 +795,15 @@ private extension StoreKitSessionTests {
         guard let url: URL = configurationURL() else {
             return .broken("the Qonversion.storekit resource is missing from the test bundle.")
         }
+
+        #if SWIFT_PACKAGE && os(macOS)
+        // The standalone xctest process has no application identity for the
+        // StoreKit service. Some Xcode versions abort inside NSXPCConnection
+        // instead of throwing an error when it attempts to create a session.
+        if Bundle.main.bundleURL.pathExtension != "app" {
+            return .unavailable("the macOS test process has no application host.")
+        }
+        #endif
 
         let session: SKTestSession
         do {
@@ -634,11 +880,13 @@ private extension StoreKitSessionTests {
     /// The purchase report of the given store transaction id, if the stub
     /// recorded one.
     static func report(for transactionId: String, in requests: [URLRequest]) -> URLRequest? {
-        return requests.first { request in
-            let body: [String: Any]? = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-            let storeData: [String: Any]? = body?["store_data"] as? [String: Any]
-            return storeData?["transaction_id"] as? String == transactionId
-        }
+        return requests.first { reportedTransactionId(in: $0) == transactionId }
+    }
+
+    static func reportedTransactionId(in request: URLRequest) -> String? {
+        let body = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let storeData = body?["store_data"] as? [String: Any]
+        return storeData?["transaction_id"] as? String
     }
 
     /// The decoded payload segment of a signed transaction — the identity of
@@ -659,6 +907,23 @@ private extension StoreKitSessionTests {
         let decoded: Any? = try? JSONSerialization.jsonObject(with: data)
 
         return decoded as? [String: Any]
+    }
+
+    /// Wait for delivery, with a deadline so a missing StoreKit update fails the test.
+    func firstEvent<Element: Sendable>(from stream: AsyncStream<Element>, timeoutSeconds: UInt64) async -> Element? {
+        await withTaskGroup(of: Element?.self) { group in
+            group.addTask {
+                var iterator = stream.makeAsyncIterator()
+                return await iterator.next()
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
+                return nil
+            }
+            let event = await group.next()
+            group.cancelAll()
+            return event ?? nil
+        }
     }
 
     /// Polls until the condition holds; a timeout is reported as a failure at

@@ -8,6 +8,12 @@
 import Foundation
 import StoreKit
 
+/// Verification status belongs only to the StoreKit query that produced this batch.
+struct StoreTransactionBatch: Sendable {
+    let verified: [Qonversion.Transaction]
+    let hadUnverifiedTransactions: Bool
+}
+
 protocol StoreKitWrapperInterface: AnyObject, Sendable {
 
     // watchOS, tvOS and visionOS have no App Store promoted purchases at all:
@@ -28,7 +34,7 @@ protocol StoreKitWrapperInterface: AnyObject, Sendable {
     /// Syncs with the App Store and returns the restored transactions.
     func restore() async throws -> [Qonversion.Transaction]
 
-    func fetchAll() async -> [Qonversion.Transaction]
+    func fetchAll() async -> StoreTransactionBatch
 
     func fetchUnfinished() async -> [Qonversion.Transaction]
 

@@ -26,13 +26,13 @@ final class EntitlementsCacheLifetimeTests: XCTestCase {
     }
 
     func testConfigurationDefaultsToMonth() {
-        let configuration = Qonversion.Configuration(apiKey: "key", launchMode: .analytics)
+        let configuration = Qonversion.Configuration(projectKey: "key", launchMode: .analytics)
 
         XCTAssertEqual(configuration.entitlementsCacheLifetime, .month)
     }
 
     func testConfigurationStoresCustomLifetime() {
-        let configuration = Qonversion.Configuration(apiKey: "key", launchMode: .analytics, entitlementsCacheLifetime: .year)
+        let configuration = Qonversion.Configuration(projectKey: "key", launchMode: .analytics, entitlementsCacheLifetime: .year)
 
         XCTAssertEqual(configuration.entitlementsCacheLifetime, .year)
     }

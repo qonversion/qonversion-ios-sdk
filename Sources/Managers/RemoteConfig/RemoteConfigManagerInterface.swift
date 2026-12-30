@@ -22,4 +22,6 @@ protocol RemoteConfigManagerInterface {
     func attachUserToExperiment(id: String, groupId: String) async throws
 
     func detachUserFromExperiment(id: String) async throws
+
+    func invalidateRemoteConfigsCache()
 }

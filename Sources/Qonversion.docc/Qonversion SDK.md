@@ -10,7 +10,7 @@ Initialize the SDK as early as possible on app launch. Pick the launch mode by w
 import Qonversion
 
 let configuration = Qonversion.Configuration(
-    apiKey: "YOUR_PROJECT_KEY",          // Qonversion Dashboard → Settings
+    projectKey: "YOUR_PROJECT_KEY",          // Qonversion Dashboard → Settings
     launchMode: .subscriptionManagement
 )
 Qonversion.initialize(with: configuration)

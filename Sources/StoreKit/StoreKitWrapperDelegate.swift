@@ -16,6 +16,6 @@ import StoreKit
 protocol StoreKitWrapperDelegate: AnyObject {
 
     @available(iOS 16.4, macOS 14.4, *)
-    func promoPurchaseIntent(product: Product)
+    func promoPurchaseIntent(_ intent: StoreKit.PurchaseIntent)
 }
 #endif

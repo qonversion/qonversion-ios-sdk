@@ -377,6 +377,17 @@ final class EntitlementsCalculatorTests: XCTestCase {
         XCTAssertEqual(merged["premium"]?.expirationDate, now.addingTimeInterval(1000))
     }
 
+    func testAnEquallyLongLocalLifetimeGrantKeepsTheCachedBillingHistory() {
+        let cached = Qonversion.Entitlement(id: "premium", active: true, source: .paddle,
+                                            renewsCount: 3, lastActivatedOfferCode: "launch")
+        let calculated = Qonversion.Entitlement(id: "premium", active: true, source: .appStore)
+        let merged = EntitlementsCalculator.merge(["premium": calculated], into: ["premium": cached])
+
+        XCTAssertEqual(merged["premium"]?.source, .paddle)
+        XCTAssertEqual(merged["premium"]?.renewsCount, 3)
+        XCTAssertEqual(merged["premium"]?.lastActivatedOfferCode, "launch")
+    }
+
     func testMergeLifetimeCalculatedWins() {
         let merged = EntitlementsCalculator.merge(
             ["premium": entitlement(id: "premium", active: true, expiresIn: nil)],

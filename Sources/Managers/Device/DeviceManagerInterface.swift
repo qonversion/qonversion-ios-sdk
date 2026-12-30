@@ -11,5 +11,5 @@ protocol DeviceManagerInterface {
     
     func collectDeviceInfo() async
     
-    func collectAdvertisingId()
+    func collectAdvertisingId(userPropertiesManager: UserPropertiesManagerInterface)
 }

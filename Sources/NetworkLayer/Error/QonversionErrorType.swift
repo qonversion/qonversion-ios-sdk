@@ -36,9 +36,16 @@ public enum QonversionErrorType: Sendable {
     case identityCreationFailed
     case purchaseReportingFailed
     case promoOfferSigningFailed
+    /// A normal state, not a failure: the user has no App Store subscription
+    /// history the requested promotional offer applies to. Show the full price.
+    case promoOfferNotEligible
+    /// The App Store refused the promotional offer the purchase was made with:
+    /// its signature, identifier or price did not hold, or the account is not
+    /// eligible for it. The same purchase without the offer may still succeed.
+    case promoOfferRejected
     case promoPurchaseIntentAlreadyHandled
     case restoreFailed
-    case purchaseCancelled
+    case purchaseCanceled
     case purchaseInProgress
     case purchasePending
     case purchaseFailed
@@ -58,7 +65,7 @@ public enum QonversionErrorType: Sendable {
     /// The product is not available in the current storefront. Produced from
     /// StoreKit failures only — the backend has no code for it.
     case storeProductNotAvailable
-    /// The backend rejected the purchase as fraudulent (`purchase_fraud`).
+    /// The legacy backend could not verify the purchase (`purchase_fraud`).
     case fraudPurchase
     /// The backend could not turn the purchase into a subscription record:
     /// the App Store payload did not parse or contradicts a known purchase.
@@ -80,7 +87,7 @@ public enum QonversionErrorType: Sendable {
     /// switched users (a logout or an identify resolving to another user)
     /// while it was in flight — its answer would have described a user that is
     /// no longer current. Ask again; the call is safe to repeat.
-    case cancelled
+    case canceled
     /// No response arrived: the device is offline, the connection dropped, the
     /// host could not be resolved or the request timed out. Distinct from
     /// ``invalidResponse``, where the backend did answer.
@@ -109,10 +116,16 @@ public enum QonversionErrorType: Sendable {
         case .identityCreationFailed:
             return "Failed to link user identity"
         case .purchaseReportingFailed:
-            return "The purchase succeeded in the store but could not be reported to Qonversion; it will be retried"
+            return "The store purchase succeeded, but Qonversion did not confirm the report."
+        case .promoOfferSigningFailed:
+            return "Failed to sign the promotional offer"
+        case .promoOfferNotEligible:
+            return "The user is not eligible for this promotional offer"
+        case .promoOfferRejected:
+            return "The App Store rejected the promotional offer applied to the purchase"
         case .restoreFailed:
             return "Failed to restore purchases"
-        case .purchaseCancelled:
+        case .purchaseCanceled:
             return "The user canceled the purchase"
         case .purchaseInProgress:
             return "A purchase of this product is already in progress"
@@ -135,15 +148,15 @@ public enum QonversionErrorType: Sendable {
         case .storeProductNotAvailable:
             return "The product is not available in the current storefront"
         case .fraudPurchase:
-            return "The purchase was rejected as fraudulent"
+            return "The purchase could not be verified yet"
         case .receiptValidationError:
             return "Failed to validate the purchase with the App Store"
         case .projectConfigError:
             return "The Qonversion project is misconfigured. Check the project settings in the Dashboard."
         case .remoteConfigurationNotAvailable:
             return "Remote configuration is not available for the current user or for the provided context key"
-        case .cancelled:
-            return "The request was cancelled because the SDK switched users"
+        case .canceled:
+            return "The request was canceled because the SDK switched users"
         case .networkConnectionFailed:
             return "The request could not reach Qonversion: the network connection failed"
         case .deviceCreationFailed:
@@ -223,7 +236,7 @@ extension QonversionErrorType {
         // Throttling: the gateway's slug (429).
         case "too_many_requests":
             self = .rateLimitExceeded
-        // purchaseman rejected the purchase as fraudulent (422).
+        // Legacy verification failure, potentially temporary (422).
         case "purchase_fraud":
             self = .fraudPurchase
         // The project has no usable App Store credentials. The first two come
@@ -233,6 +246,10 @@ extension QonversionErrorType {
         // operation.
         case "store_not_configured", "store_creds_failed", "token_not_found", "secrets_not_found":
             self = .projectConfigError
+        // The offer-signature service refuses to sign for a user whose App
+        // Store subscription history the offer does not apply to (422).
+        case "not_eligible":
+            self = .promoOfferNotEligible
         // The purchase-validation family (422): the App Store payload did not
         // parse into a subscription, carried an unexpected purchase type, or
         // contradicts a purchase the backend already knows.

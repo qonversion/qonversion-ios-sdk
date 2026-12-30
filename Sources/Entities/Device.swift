@@ -14,6 +14,14 @@ import Foundation
 /// SDK the record it just created.
 struct Device: Equatable, Codable {
 
+    // Local comparison metadata only. Older snapshots have no version and
+    // will be refreshed once. Wrappers can override the native Source-Version.
+    struct Versions: Codable, Equatable {
+        let sdk: String
+        let source: String
+    }
+    var versions: Versions?
+
     let osName: String
     let osVersion: String
     let model: String?
@@ -26,6 +34,7 @@ struct Device: Equatable, Codable {
     let installDate: TimeInterval
 
     enum CodingKeys: String, CodingKey {
+        case versions
         case osName = "os_name"
         case osVersion = "os_version"
         case model
@@ -62,6 +71,7 @@ struct Device: Equatable, Codable {
     init(from decoder: Decoder) throws {
         let container: KeyedDecodingContainer<CodingKeys> = try decoder.container(keyedBy: CodingKeys.self)
 
+        versions = try container.decodeIfPresent(Versions.self, forKey: .versions)
         self.osName = try container.decodeIfPresent(String.self, forKey: .osName) ?? ""
         self.osVersion = try container.decodeIfPresent(String.self, forKey: .osVersion) ?? ""
         self.model = try container.decodeIfPresent(String.self, forKey: .model)
@@ -76,6 +86,7 @@ struct Device: Equatable, Codable {
     func encode(to encoder: Encoder) throws {
         var container: KeyedEncodingContainer<CodingKeys> = encoder.container(keyedBy: CodingKeys.self)
 
+        try container.encodeIfPresent(versions, forKey: .versions)
         try container.encode(osName, forKey: .osName)
         try container.encode(osVersion, forKey: .osVersion)
         try container.encodeIfPresent(model, forKey: .model)

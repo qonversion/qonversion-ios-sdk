@@ -32,6 +32,12 @@ protocol UserChangedObserver: AnyObject {
 
     func userDidChange()
 
+    /// The uid did not change, but the identity linked to it did (an identify
+    /// that resolved to the current user). Nothing user-scoped is wiped; caches
+    /// whose content depends on the identity refresh themselves. Synchronous
+    /// and called before the identify settles. MUST NOT block.
+    func userIdentityDidChange()
+
     /// Lower runs first. See ``UserChangeTeardownPriority``.
     var userChangeTeardownPriority: Int { get }
 }
@@ -39,6 +45,8 @@ protocol UserChangedObserver: AnyObject {
 extension UserChangedObserver {
 
     func userWillChange() async {}
+
+    func userIdentityDidChange() {}
 
     var userChangeTeardownPriority: Int { UserChangeTeardownPriority.cache }
 }
@@ -49,6 +57,7 @@ protocol UserChangesNotifierInterface: Sendable {
     func add(observer: UserChangedObserver)
     func notifyUserWillChange() async
     func notifyUserChanged()
+    func notifyUserIdentityChanged()
 }
 
 // @unchecked: the observer list is lock-guarded.
@@ -96,5 +105,11 @@ final class UserChangesNotifier: UserChangesNotifierInterface, @unchecked Sendab
         let observers: [UserChangedObserver] = registeredObservers
 
         observers.forEach { $0.userDidChange() }
+    }
+
+    func notifyUserIdentityChanged() {
+        let observers: [UserChangedObserver] = registeredObservers
+
+        observers.forEach { $0.userIdentityDidChange() }
     }
 }

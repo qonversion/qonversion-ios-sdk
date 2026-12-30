@@ -5,6 +5,8 @@
 //  Created by Suren Sarkisyan on 08.02.2024.
 //
 
+import Foundation
+
 enum StorageConstants: String {
     case prefix = "storage.qonversion.io."
     case unprocessedRequests
@@ -29,6 +31,10 @@ enum SDKStorageKeys {
         "qonversion.keys.originalUserId",
         "qonversion.keys.purchaseAssociations",
         "qonversion.keys.surfacedTransactions",
+        "qonversion.keys.rejectedTransactions",
+        TransactionAccess.storageKey,
+        TransactionAccess.restrictionsKey,
+        TransactionAccess.localGrantsKey,
         "qonversion.keys.historicalDataSynced",
         "qonversion.keys.crashReports",
         InternalConstants.storagePrefix.rawValue + "device"
@@ -43,5 +49,45 @@ enum SDKStorageKeys {
 
     static func requests(forApiKey apiKey: String) -> String {
         return InternalConstants.storagePrefix.rawValue + "requests." + apiKey
+    }
+
+    static func defaultSuiteMigrationKeys(
+        currentApiKey: String,
+        standardDefaults: UserDefaults = .standard
+    ) -> [String] {
+        var keys = unscoped + [
+            apiKey,
+            products(forApiKey: currentApiKey),
+            requests(forApiKey: currentApiKey),
+            VendorIdResolver.storageKey
+        ]
+
+        // A 6.x app may have used .standard as its custom store. Only move
+        // namespaced values tied to that account, never generic host keys.
+        if let uid = standardDefaults.string(forKey: LegacyDefaults.userIdKey), !uid.isEmpty,
+           standardDefaults.object(forKey: UserServiceStorageKeys.userIdKey.rawValue) == nil,
+           !standardDefaults.bool(forKey: LegacyDefaults.migrationCompleteKey),
+           (standardDefaults.string(forKey: apiKey) ?? currentApiKey) == currentApiKey {
+            keys += [
+                LegacyDefaults.userIdKey,
+                "com.qonversion.keys.originalUserID",
+                "com.qonversion.keys.identityUserID",
+                "com.qonversion.keys.entitlements",
+                "com.qonversion.keys.permissions.timestamp",
+                "com.qonversion.keys.products.permissions.relation",
+                "com.qonversion.keys.entitlements.transfered",
+                "com.qonversion.keys.purchases.options",
+                "com.qonversion.keys.requests.stored.purchases"
+            ]
+        }
+
+        if let previousApiKey = standardDefaults.string(forKey: apiKey),
+           !previousApiKey.isEmpty,
+           previousApiKey != currentApiKey {
+            keys.append(products(forApiKey: previousApiKey))
+            keys.append(requests(forApiKey: previousApiKey))
+        }
+
+        return keys
     }
 }

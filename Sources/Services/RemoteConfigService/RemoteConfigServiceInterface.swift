@@ -15,6 +15,9 @@ protocol RemoteConfigServiceInterface {
 
     func loadRemoteConfigList(contextKeys: [String], includeEmptyContextKey: Bool) async throws -> Qonversion.RemoteConfigList
 
+    /// Use the user returned by the gate for the entire assignment.
+    func forAssignments(userId: String) -> RemoteConfigServiceInterface
+
     func attachUserToRemoteConfig(id: String) async throws
 
     func detachUserFromRemoteConfig(id: String) async throws
@@ -22,4 +25,9 @@ protocol RemoteConfigServiceInterface {
     func attachUserToExperiment(id: String, groupId: String) async throws
 
     func detachUserFromExperiment(id: String) async throws
+}
+
+extension RemoteConfigServiceInterface {
+    // Services without a mutable user context are already bound.
+    func forAssignments(userId: String) -> RemoteConfigServiceInterface { self }
 }

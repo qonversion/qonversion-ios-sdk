@@ -16,6 +16,9 @@ extension Qonversion {
         
         /// The unique Qonversion product identifier.
         public let qonversionId: String
+
+        @available(*, unavailable, renamed: "qonversionId")
+        public var qonversionID: String { qonversionId }
         
         /// The AppStore product identifier.
         public let storeId: String
@@ -56,8 +59,32 @@ extension Qonversion {
         /// The type of the product.
         public var type: Qonversion.Product.ProductType? { Qonversion.Product.ProductType.from(type: storeProduct?.type) }
 
+        /// Groups StoreKit types independently of pricing and introductory offers.
+        public var category: ProductCategory { ProductCategory(type: type) }
+
+        /// Whether StoreKit lists a free introductory trial for this product.
+        /// Check `checkTrialIntroEligibility(_:)` before offering it to the current user.
+        public var hasTrialOffer: Bool { subscription?.introductoryOffer?.paymentMode == .freeTrial }
+
+        /// Whether StoreKit lists a paid introductory price (up front or per period).
+        /// Free trials and promotional offers are excluded. Eligibility is user-specific.
+        public var hasIntroOffer: Bool {
+            switch subscription?.introductoryOffer?.paymentMode {
+            case .payAsYouGo, .payUpFront: return true
+            case .freeTrial, .unknown, nil: return false
+            }
+        }
+
+        /// The configured free trial duration, or `nil` when no trial is loaded.
+        public var trialPeriod: SubscriptionPeriod? {
+            hasTrialOffer ? subscription?.introductoryOffer?.period : nil
+        }
+
         // The original StoreKit 2 product.
         public var storeProduct: StoreKit.Product? { _storeProduct as? StoreKit.Product }
+
+        @available(*, unavailable, message: "Use storeProduct and migrate SKProduct members to StoreKit.Product, or read displayName, displayPrice and price directly.")
+        public var skProduct: SKProduct? { nil }
         
         /// The format style to use when formatting subscription periods for the subscription.
         ///
@@ -357,6 +384,24 @@ extension Qonversion {
 
         }
         
+        /// A product's category across stores.
+        public enum ProductCategory: Sendable {
+            /// An auto-renewable or non-renewing subscription.
+            case subscription
+            /// A consumable or non-consumable purchase.
+            case inApp
+            /// StoreKit has not supplied a recognized product type.
+            case unknown
+
+            init(type: ProductType?) {
+                switch type {
+                case .autoRenewable, .nonRenewable: self = .subscription
+                case .consumable, .nonConsumable: self = .inApp
+                case nil: self = .unknown
+                }
+            }
+        }
+
         /// The types of in-app purchases.
         public enum ProductType: Sendable {
             

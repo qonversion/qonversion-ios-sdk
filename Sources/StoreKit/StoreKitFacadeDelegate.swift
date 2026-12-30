@@ -13,7 +13,7 @@ protocol StoreKitFacadeDelegate: AnyObject {
     // Promoted purchases do not exist on watchOS, tvOS or visionOS.
     #if !os(watchOS) && !os(tvOS) && !os(visionOS)
     @available(iOS 16.4, macOS 14.4, *)
-    func promoPurchaseIntent(product: Product)
+    func promoPurchaseIntent(_ intent: StoreKit.PurchaseIntent)
     #endif
 
     /// A verified out-of-band transaction update (renewal, refund, Ask to Buy

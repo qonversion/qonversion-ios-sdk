@@ -15,6 +15,7 @@ final class ServicesAssembly {
     
     private let apiKey: String
     let miscAssembly: MiscAssembly
+    let legacyDefaults: UserDefaults?
     private let baseURL: String
 
     /// The host's proxy, or nil when the SDK talks to Qonversion directly.
@@ -33,7 +34,9 @@ final class ServicesAssembly {
     var networkProviderOverride: NetworkProviderInterface?
     var storeKitWrapperOverride: StoreKitWrapperInterface?
     
-    init(apiKey: String, miscAssembly: MiscAssembly, baseURL: String? = nil) {
+    init(apiKey: String, miscAssembly: MiscAssembly, baseURL: String? = nil,
+         legacyDefaults: UserDefaults? = UserDefaults(suiteName: LegacyDefaults.suiteName)) {
+        self.legacyDefaults = legacyDefaults
         self.apiKey = apiKey
         self.miscAssembly = miscAssembly
         self.baseURL = baseURL ?? StringConstants.baseURL.rawValue
@@ -43,7 +46,8 @@ final class ServicesAssembly {
     func userService() -> UserServiceInterface {
         let requestProcessor: RequestProcessorInterface = requestProcessor()
         let localStorage: LocalStorageInterface = miscAssembly.localStorage()
-        let userService = UserService(requestProcessor: requestProcessor, localStorage: localStorage, internalConfig: miscAssembly.internalConfig)
+        let userService = UserService(requestProcessor: requestProcessor, localStorage: localStorage,
+                                      internalConfig: miscAssembly.internalConfig, legacyDefaults: legacyDefaults)
         
         return userService
     }
@@ -152,7 +156,7 @@ final class ServicesAssembly {
         // Shared SDK-wide, unlike the processor itself.
         let criticalErrorLatch: CriticalErrorLatch = miscAssembly.criticalErrorLatch()
 
-        let processor = RequestProcessor(baseURL: baseURL, networkProvider: networkProvider, headersBuilder: headersBuilder, errorHandler: errorHandler, decoder: decoder, retriableRequestKinds: retriableRequestKinds, requestsStorage: requestsStorage, rateLimiter: rateLimiter, delayCalculator: miscAssembly.delayCalculator(), reportsGate: reportsGate, criticalErrorLatch: criticalErrorLatch)
+        let processor = RequestProcessor(baseURL: baseURL, networkProvider: networkProvider, headersBuilder: headersBuilder, errorHandler: errorHandler, decoder: decoder, retriableRequestKinds: retriableRequestKinds, requestsStorage: requestsStorage, rateLimiter: rateLimiter, delayCalculator: miscAssembly.delayCalculator(), reportsGate: reportsGate, criticalErrorLatch: criticalErrorLatch, userIdProvider: miscAssembly.userIdProvider(), transactionAccess: TransactionAccess(localStorage: miscAssembly.localStorage()))
         
         return processor
     }
@@ -189,7 +193,7 @@ final class ServicesAssembly {
             return deviceInfoCollectorInstance
         }
         
-        let deviceInfoCollector = DeviceInfoCollector()
+        let deviceInfoCollector = DeviceInfoCollector(userDefaults: miscAssembly.userDefaults)
         deviceInfoCollectorInstance = deviceInfoCollector
         
         return deviceInfoCollector
@@ -202,7 +206,13 @@ final class ServicesAssembly {
         return networkProvider
     }
     
+    private static let sdkSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForResource = RequestProcessor.transportBudget
+        return URLSession(configuration: config)
+    }()
+
     func urlSession() -> URLSession {
-        return URLSession.shared
+        return Self.sdkSession
     }
 }

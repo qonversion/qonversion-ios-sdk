@@ -15,20 +15,8 @@ import Foundation
 /// usually sit below the app frame that called in.
 enum CrashReportFilter {
 
-    /// The frames' own image names when the SDK is its own binary. NoCodes is
-    /// a separate module and a separate framework product, and it holds every
-    /// piece of UIKit code in the SDK — the likeliest source of an NSException
-    /// anywhere in it.
-    static var sdkImageNames: [String] {
-        return ["Qonversion", "NoCodes"]
-    }
-
-    /// Mangled and ObjC-era prefixes only: the demangled `Qonversion.` and
-    /// `NoCodes.` forms are deliberately absent, since they also appear in host
-    /// frames that merely mention an SDK type in their signature.
-    static var sdkSymbolMarkers: [String] {
-        return ["$s10Qonversion", "$s7NoCodes", "-[QON", "-[QN"]
-    }
+    /// Swift mangling and Objective-C prefixes identify SDK symbols in a statically linked app.
+    private static let sdkSymbolMarkers = ["$s10Qonversion", "-[QON", "-[QN"]
 
     /// nil when the exception is not the SDK's; otherwise how the SDK was linked.
     static func linkage(ofCallStackSymbols symbols: [String], appExecutableName: String) -> CrashReport.Linkage? {
@@ -37,7 +25,7 @@ enum CrashReportFilter {
         for symbol in symbols {
             guard let imageName: String = imageName(ofFrame: symbol) else { continue }
 
-            if sdkImageNames.contains(imageName) {
+            if imageName == "Qonversion" {
                 return .framework
             }
             if imageName == appExecutableName, containsSdkSymbol(symbol) {

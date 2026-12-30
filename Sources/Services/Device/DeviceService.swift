@@ -30,6 +30,15 @@ final class DeviceService: DeviceServiceInterface {
         self.encoder = encoder
     }
     
+    func boundToCurrentUser() -> DeviceServiceInterface {
+        struct Owner: UserIdProvider {
+            let id: String
+            func getUserId() -> String { id }
+        }
+        let owner = Owner(id: userIdProvider.getUserId())
+        return DeviceService(requestProcessor: requestProcessor, localStorage: localStorage, userIdProvider: owner, encoder: encoder)
+    }
+
     func save(device: Device) throws {
         try localStorage.set(device, forKey: deviceKey())
     }
@@ -63,7 +72,10 @@ extension DeviceService {
     }
     
     private func serialize(device: Device) -> RequestBodyDict? {
-        guard let data: Data = try? encoder.encode(device) else { return nil }
+        // Versions travel in headers, never in the v4 device body.
+        var payload = device
+        payload.versions = nil
+        guard let data: Data = try? encoder.encode(payload) else { return nil }
 
         let body: RequestBodyDict? = try? JSONSerialization.jsonObject(with: data, options: []) as? RequestBodyDict
         

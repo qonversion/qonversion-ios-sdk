@@ -9,7 +9,7 @@ import Foundation
 
 protocol DeviceInfoCollectorInterface: Sendable {
     
-    func deviceInfo() -> Device
+    func deviceInfo() async -> Device
     
     func advertisingId() -> String?
 

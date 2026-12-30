@@ -67,14 +67,6 @@ final class UserManagerTests: XCTestCase {
         return try decoder.decode(Qonversion.User.self, from: Data(json.utf8))
     }
 
-    /// Polls until the condition is true or the timeout elapses.
-    private func waitUntil(timeout: TimeInterval = 3.0, _ condition: @escaping () -> Bool) async {
-        let deadline = Date().addingTimeInterval(timeout)
-        while !condition() && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 20_000_000)
-        }
-    }
-
     // MARK: - Creation
 
     func testObtainUserCreatesUserOnFirstCall() async throws {
@@ -113,16 +105,19 @@ final class UserManagerTests: XCTestCase {
     func testConcurrentObtainUserCreatesExactlyOneUser() async throws {
         service.createUserResult = try makeUser(id: anonUid)
         // Hold the creation open so all callers pile up on the same in-flight request.
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onCreateUser = { await gate.wait() }
 
-        async let first = manager.obtainUser()
-        async let second = manager.obtainUser()
-        async let third = manager.obtainUser()
-        async let fourth = manager.obtainUser()
-        async let fifth = manager.obtainUser()
+        let entered = XCTestExpectation(description: "All callers entered obtainUser")
+        entered.expectedFulfillmentCount = 5
+        async let first = obtainUser(manager, entered: entered)
+        async let second = obtainUser(manager, entered: entered)
+        async let third = obtainUser(manager, entered: entered)
+        async let fourth = obtainUser(manager, entered: entered)
+        async let fifth = obtainUser(manager, entered: entered)
 
-        await waitUntil { self.service.createUserCallsCount >= 1 }
+        try await requireCheckpoint(gate.entered)
+        try await requireCheckpoint(entered)
         await gate.open()
 
         let users = try await [first, second, third, fourth, fifth]
@@ -153,14 +148,17 @@ final class UserManagerTests: XCTestCase {
 
     func testConcurrentObtainUserFailureFailsAllWaitersWithOneRequest() async throws {
         service.error = MockError.stubbed
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onCreateUser = { await gate.wait() }
 
-        async let first: Qonversion.User? = try? manager.obtainUser()
-        async let second: Qonversion.User? = try? manager.obtainUser()
-        async let third: Qonversion.User? = try? manager.obtainUser()
+        let entered = XCTestExpectation(description: "All callers entered obtainUser")
+        entered.expectedFulfillmentCount = 3
+        async let first: Qonversion.User? = try? obtainUser(manager, entered: entered)
+        async let second: Qonversion.User? = try? obtainUser(manager, entered: entered)
+        async let third: Qonversion.User? = try? obtainUser(manager, entered: entered)
 
-        await waitUntil { self.service.createUserCallsCount >= 1 }
+        try await requireCheckpoint(gate.entered)
+        try await requireCheckpoint(entered)
         await gate.open()
 
         let results = await [first, second, third]
@@ -237,6 +235,126 @@ final class UserManagerTests: XCTestCase {
         XCTAssertEqual(service.createIdentityCalls.first?.userId, anonUid)
     }
 
+    func testIdentifyNewAccountWithoutLogoutSwitchesAndPreservesInstallUid() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.identify("X")
+        service.createIdentityResultUid = identifiedUid
+        service.userResult = try makeUser(id: identifiedUid)
+        service.onCreateIdentity = { [service] in
+            service?.createIdentityError = service?.createIdentityCalls.last?.userId != nil
+                ? QonversionError(type: .identityCreationFailed, apiCode: "user_already_converted") : nil
+        }
+
+        let user = try await manager.identify("Y")
+
+        XCTAssertEqual(user.id, identifiedUid)
+        XCTAssertEqual(service.createIdentityCalls.map(\.externalId), ["X", "Y", "Y"])
+        XCTAssertEqual(service.createIdentityCalls.map(\.userId), [anonUid, anonUid, nil])
+        XCTAssertEqual(storage.string(forKey: identityStorageKey), "Y")
+        XCTAssertEqual(observer.userDidChangeCallsCount, 1)
+        await manager.logout()
+        XCTAssertEqual(config.getUserId(), anonUid)
+    }
+
+    func testIdentifyNewAccountFromExistingProfileWithoutLogout() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        service.identityLinkedUid = identifiedUid
+        service.userResult = try makeUser(id: identifiedUid)
+        _ = try await manager.identify("X")
+        service.identityLinkedUid = nil
+        service.createIdentityResultUid = ownerUid
+        service.userResult = try makeUser(id: ownerUid)
+        service.onCreateIdentity = { [service] in
+            service?.createIdentityError = service?.createIdentityCalls.count == 1
+                ? QonversionError(type: .identityCreationFailed, apiCode: "user_already_converted") : nil
+        }
+
+        let user = try await manager.identify("Y")
+
+        XCTAssertEqual(user.id, ownerUid)
+        XCTAssertEqual(service.createIdentityCalls.map(\.userId), [identifiedUid, nil])
+        XCTAssertEqual(observer.userDidChangeCallsCount, 2)
+        await manager.logout()
+        XCTAssertEqual(config.getUserId(), anonUid)
+    }
+
+    func testIdentifyFailedSeparateProfileCreationKeepsActiveAccount() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.identify("X")
+        service.onCreateIdentity = { [service] in
+            let code = service?.createIdentityCalls.count == 2 ? "user_already_converted" : "conflicting_purchases"
+            service?.createIdentityError = QonversionError(type: .identityCreationFailed, apiCode: code)
+        }
+
+        do {
+            _ = try await manager.identify("Y")
+            XCTFail("Expected the separate profile request to fail")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.apiCode, "conflicting_purchases")
+        }
+        XCTAssertEqual(service.createIdentityCalls.map(\.userId), [anonUid, anonUid, nil])
+        XCTAssertEqual(config.getUserId(), anonUid)
+        XCTAssertEqual(storage.string(forKey: identityStorageKey), "X")
+        XCTAssertEqual(observer.userDidChangeCallsCount, 0)
+    }
+
+    func testNewAccountAfterLogoutGetsSeparateProfileOnlyOnConvertedError() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.identify("X")
+        await manager.logout()
+        service.userResult = try makeUser(id: identifiedUid)
+        service.onCreateIdentity = { [service] in
+            service?.createIdentityError = service?.createIdentityCalls.count == 2
+                ? QonversionError(type: .identityCreationFailed, apiCode: "user_already_converted") : nil
+        }
+        service.createIdentityResultUid = identifiedUid
+        let user = try await manager.identify("Y")
+        XCTAssertEqual(user.id, identifiedUid)
+        XCTAssertEqual(service.createIdentityCalls.map(\.userId), [anonUid, anonUid, nil])
+        XCTAssertEqual(storage.string(forKey: identityStorageKey), "Y")
+        await manager.logout()
+        XCTAssertEqual(config.getUserId(), anonUid)
+    }
+
+    func testLogoutDuringSeparateProfileCreationCancelsSwitch() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.identify("X")
+        await manager.logout()
+        let gate = TestGate()
+        service.createIdentityResultUid = identifiedUid
+        service.onCreateIdentity = { [service] in
+            if service?.createIdentityCalls.count == 2 {
+                service?.createIdentityError = QonversionError(type: .identityCreationFailed, apiCode: "user_already_converted")
+            } else {
+                service?.createIdentityError = nil
+                await gate.wait()
+            }
+        }
+        async let identifying = manager.identify("Y")
+        try await requireCheckpoint(gate.entered)
+        await manager.logout()
+        await gate.open()
+        let result = try? await identifying
+        XCTAssertNil(result)
+        XCTAssertEqual(config.getUserId(), anonUid)
+        XCTAssertNil(storage.string(forKey: identityStorageKey))
+    }
+
+    func testConflictingPurchasesDoNotCreateSeparateProfile() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.identify("X")
+        await manager.logout()
+        service.createIdentityError = QonversionError(type: .identityCreationFailed, apiCode: "conflicting_purchases")
+        do {
+            _ = try await manager.identify("Y")
+            XCTFail("Expected conflict")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.apiCode, "conflicting_purchases")
+        }
+        XCTAssertEqual(service.createIdentityCalls.count, 2)
+        XCTAssertEqual(config.getUserId(), anonUid)
+    }
+
     func testIdentifySwitchesToExistingLinkedUser() async throws {
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
@@ -255,33 +373,21 @@ final class UserManagerTests: XCTestCase {
 
     func testIdentifyBeforeCreationRunsAfterCreateAndBeforeWaiters() async throws {
         service.createUserResult = try makeUser(id: anonUid)
-        let identityGate = AsyncGate()
+        let identityGate = TestGate()
         service.onCreateIdentity = { await identityGate.wait() }
 
-        // identify arrives first and registers a pending identity.
+        // Wait for creation to finish and the pending identity to reach the service.
         async let identified = manager.identify("external_1")
-        await waitUntil { self.service.createUserCallsCount >= 1 }
+        try await requireCheckpoint(identityGate.entered)
 
         // A data-sender arrives while identity is still in flight.
-        let waiterResumed = Flag()
-        let waiter = Task {
-            _ = try await manager.obtainUser()
-            await waiterResumed.set()
-        }
-
-        // Identity is held open → the waiter must NOT resume yet.
-        await waitUntil { self.service.createIdentityCalls.count >= 1 }
-        try await Task.sleep(nanoseconds: 100_000_000)
-        let resumedWhileIdentityInFlight = await waiterResumed.isSet
-        XCTAssertFalse(resumedWhileIdentityInFlight, "obtainUser waiter must wait for the pending identity")
-
+        let entered = XCTestExpectation(description: "Waiter joined the pipeline")
+        async let waiter = obtainUser(manager, entered: entered)
+        try await requireCheckpoint(entered)
         await identityGate.open()
         _ = try await identified
-        _ = try? await waiter.value
-
-        await waitUntil { true }
-        let resumedAfter = await waiterResumed.isSet
-        XCTAssertTrue(resumedAfter)
+        let user = try await waiter
+        XCTAssertEqual(user.identityId, "external_1", "the waiter must see the completed identity")
 
         // Order: user created first, then identity, and only then waiters were released.
         XCTAssertEqual(service.callLog.first, "createUser")
@@ -293,10 +399,18 @@ final class UserManagerTests: XCTestCase {
         service.createUserResult = try makeUser(id: anonUid)
         service.createIdentityError = MockError.stubbed
 
+        let gate = TestGate()
+        service.onCreateIdentity = { await gate.wait() }
         async let identified: Qonversion.User? = try? manager.identify("external_1")
-        // The data-sender still gets the created user even though identity failed.
-        let user = try await manager.obtainUser()
+        try await requireCheckpoint(gate.entered)
 
+        // The data-sender still gets the created user even though identity failed.
+        let entered = XCTestExpectation(description: "Waiter joined the pipeline")
+        async let waiter = obtainUser(manager, entered: entered)
+        try await requireCheckpoint(entered)
+        await gate.open()
+
+        let user = try await waiter
         let identifyResult = await identified
 
         XCTAssertNil(identifyResult, "identify must rethrow the identity error")
@@ -359,6 +473,31 @@ final class UserManagerTests: XCTestCase {
         XCTAssertNotNil(try storage.object(forKey: userStorageKey, dataType: Qonversion.User.self))
     }
 
+    func testExplicitIdentifySupersedesAnInterruptedLegacyAdoption() async throws {
+        config.pendingLegacyAccount = (anonUid, anonUid, nil)
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        _ = try await manager.identify("new-account")
+        XCTAssertTrue(storage.bool(forKey: LegacyDefaults.migrationCompleteKey))
+        XCTAssertEqual(storage.string(forKey: identityStorageKey), "new-account")
+        XCTAssertEqual(storage.string(forKey: UserServiceStorageKeys.userIdKey.rawValue), anonUid)
+    }
+
+    func testLogoutSupersedesAnInterruptedLegacyAdoption() async {
+        storage.removeObject(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue)
+        config.pendingLegacyAccount = (identifiedUid, anonUid, "prior")
+        config.userId = identifiedUid
+        storage.set(string: identifiedUid, forKey: LegacyDefaults.userIdKey)
+        storage.set(string: "prior", forKey: "com.qonversion.keys.identityUserID")
+        await manager.logout()
+        XCTAssertEqual(config.userId, anonUid)
+        XCTAssertTrue(storage.bool(forKey: LegacyDefaults.migrationCompleteKey))
+        let next = InternalConfig(userId: "")
+        _ = UserService(requestProcessor: MockRequestProcessor(), localStorage: storage, internalConfig: next, legacyDefaults: nil)
+        XCTAssertEqual(next.userId, anonUid)
+        XCTAssertNil(storage.string(forKey: identityStorageKey))
+    }
+
     func testLogoutReturnsToTheOriginalAnonymousUser() async throws {
         // Production semantics: the original anonymous user owns the
         // pre-identify purchases — logout must come back to it, not mint
@@ -406,19 +545,46 @@ final class UserManagerTests: XCTestCase {
                              "logout cleared the link — the next identify must hit the backend, not the local short-circuit")
     }
 
+    func testLogoutCancelsIdentifyQueuedBehindAnotherIdentity() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        let gate = TestGate()
+        service.onIdentity = { await gate.wait() }
+        service.identityLinkedUid = identifiedUid
+        service.userResult = try makeUser(id: identifiedUid)
+        async let first = manager.identify("external_1")
+        try await requireCheckpoint(gate.entered)
+        let entered = XCTestExpectation(description: "Second identify queued behind the first")
+        async let queued = identify(manager, "external_2", entered: entered)
+        try await requireCheckpoint(entered)
+
+        await manager.logout()
+        await gate.open()
+        _ = try? await first
+        do {
+            _ = try await queued
+            XCTFail("An identify queued before logout must not restart afterwards")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .canceled)
+        }
+        XCTAssertEqual(service.identityCalls, ["external_1"])
+        XCTAssertEqual(config.userId, anonUid)
+        XCTAssertNil(storage.string(forKey: identityStorageKey))
+    }
+
     func testLogoutDuringTheVeryFirstIdentifyPreventsLateIdentification() async throws {
         // The uid has not moved yet (first identify in flight) — logout must
         // still cancel it; the stale continuation must not identify the user
         // after logout returned.
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onIdentity = { await gate.wait() }
         service.identityLinkedUid = "QON_other_uid"
         service.userResult = try makeUser(id: "QON_other_uid")
 
         async let raced = manager.identify("external_1")
-        await waitUntil { self.service.identityCalls.count >= 1 }
+        try await requireCheckpoint(gate.entered)
         await manager.logout()
         await gate.open()
 
@@ -436,11 +602,11 @@ final class UserManagerTests: XCTestCase {
         _ = try await manager.identify("external_1")
 
         // A second identify hangs on the identity request; logout lands mid-flight.
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onIdentity = { await gate.wait() }
         service.identityLinkedUid = "QON_third_uid"
         async let racedIdentify = manager.identify("external_2")
-        await waitUntil { self.service.identityCalls.count >= 2 }
+        try await requireCheckpoint(gate.entered)
 
         await manager.logout()
         await gate.open()
@@ -478,7 +644,7 @@ final class UserManagerTests: XCTestCase {
         _ = try await manager.identify("external_1")
         service.userResult = try makeUser(id: ownerUid)
 
-        try await manager.switchToUser(with: ownerUid)
+        try await manager.switchToUser(with: ownerUid, from: manager.identitySnapshot)
 
         XCTAssertNil(storage.string(forKey: identityStorageKey),
                      "the previous user's identity must not survive a switch that did not carry one")
@@ -492,13 +658,157 @@ final class UserManagerTests: XCTestCase {
         _ = try await manager.obtainUser()
         _ = try await manager.identify("external_1")
         service.userResult = try makeUser(id: ownerUid)
-        try await manager.switchToUser(with: ownerUid)
+        try await manager.switchToUser(with: ownerUid, from: manager.identitySnapshot)
 
         _ = try await manager.identify("external_1")
 
         XCTAssertEqual(service.identityCalls.count, 2, "the identify must reach the backend, not answer from the previous user's identity")
         XCTAssertEqual(service.createIdentityCalls.last?.userId, ownerUid, "the external id must be linked to the user the switch landed on")
         XCTAssertEqual(storage.string(forKey: identityStorageKey), "external_1")
+    }
+
+    func testReturningToTheOriginalOwnerDoesNotReviveAnOldRestoreSession() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        let original = await manager.identitySnapshot
+        service.userResult = try makeUser(id: ownerUid)
+        try await manager.switchToUser(with: ownerUid, from: original)
+        service.userResult = try makeUser(id: anonUid)
+        try await manager.switchToUser(with: anonUid, from: manager.identitySnapshot)
+
+        do {
+            try await manager.switchToUser(with: ownerUid, from: original)
+            XCTFail("Returning to the initial UID must not make an old report current")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .canceled)
+        }
+        XCTAssertEqual(config.userId, anonUid)
+    }
+
+    func testRestoreOwnerCannotReplaceAnIdentityLinkedWhileItsReportWasInFlight() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        let reportedUnder = await manager.identitySnapshot
+        _ = try await manager.identify("host-account")
+
+        do {
+            try await manager.switchToUser(with: ownerUid, from: reportedUnder)
+            XCTFail("The owner was resolved for a session that the host has since identified")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .canceled)
+        }
+        XCTAssertEqual(config.userId, anonUid)
+        XCTAssertEqual(storage.string(forKey: identityStorageKey), "host-account")
+    }
+
+    func testIdentityLinkedDuringOwnerSwitchHandoffKeepsTheHostAccount() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        let reportedUnder = await manager.identitySnapshot
+        let gate = TestGate()
+        let handoff = SuspendingUserChangeObserver(gate: gate)
+        notifier.add(observer: handoff)
+        defer { withExtendedLifetime(handoff) {} }
+
+        async let ownerSwitch: Void = manager.switchToUser(with: ownerUid, from: reportedUnder)
+        try await requireCheckpoint(gate.entered)
+        _ = try await manager.identify("host-account")
+        await gate.open()
+
+        do {
+            try await ownerSwitch
+            XCTFail("An older owner switch must not undo the host's identify")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .canceled)
+        }
+        XCTAssertEqual(config.userId, anonUid)
+        XCTAssertEqual(storage.string(forKey: identityStorageKey), "host-account")
+    }
+
+    func testOwnerSnapshotTakenDuringLogoutCannotSwitchTheUser() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        _ = try await manager.identify("host-account")
+        let gate = TestGate()
+        let handoff = FirstHandoffObserver(gate: gate)
+        notifier.add(observer: handoff)
+        defer { withExtendedLifetime(handoff) {} }
+        async let logout: Void = manager.logout()
+        try await requireCheckpoint(gate.entered)
+        let snapshot = await manager.identitySnapshot
+        service.userResult = try makeUser(id: ownerUid)
+        do {
+            try await manager.switchToUser(with: ownerUid, from: snapshot)
+            XCTFail("A restore switched the UID during logout")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .canceled)
+        }
+        await gate.open()
+        await logout
+        do {
+            try await manager.switchToUser(with: ownerUid, from: snapshot)
+            XCTFail("A restore acquired during logout remained valid")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .canceled)
+        }
+        XCTAssertEqual(config.userId, anonUid)
+    }
+
+    func testRestoreCapturedDuringSameUIDIdentifyCannotReplaceCommittedIdentity() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        let gate = TestGate()
+        service.onCreateIdentity = { await gate.wait() }
+        async let identity = manager.identify("host-account")
+        try await requireCheckpoint(gate.entered)
+        let snapshot = await manager.identitySnapshot
+        await gate.open()
+        _ = try await identity
+        service.userResult = try makeUser(id: ownerUid)
+        do {
+            try await manager.switchToUser(with: ownerUid, from: snapshot)
+            XCTFail("The host identity committed after this restore started")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .canceled)
+        }
+        XCTAssertEqual(storage.string(forKey: identityStorageKey), "host-account")
+    }
+
+    func testOwnerSwitchFailureCarriesOnlyItsOwnCommittedSnapshot() async throws {
+        service.userError = MockError.stubbed
+        do {
+            try await manager.switchToUser(with: ownerUid, from: manager.identitySnapshot)
+            XCTFail("The owner's user fetch failed")
+        } catch let error as OwnerSwitchCommittedError {
+            let current = await manager.identitySnapshot
+            XCTAssertEqual(error.session, current)
+            XCTAssertEqual(current.userId, ownerUid)
+        }
+    }
+
+    func testOwnerFetchFinishingAfterIdentifyPreservesTheNewIdentityRecord() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        let reportedUnder = await manager.identitySnapshot
+        let gate = TestGate()
+        service.userResult = try makeUser(id: ownerUid)
+        service.onUser = { await gate.wait() }
+
+        async let ownerSwitch: Void = manager.switchToUser(with: ownerUid, from: reportedUnder)
+        try await requireCheckpoint(gate.entered)
+        service.createUserResult = try makeUser(id: ownerUid)
+        let identified = try await manager.identify("host-account")
+        XCTAssertEqual(identified.identityId, "host-account")
+        await gate.open()
+
+        do {
+            try await ownerSwitch
+            XCTFail("The older user response must not overwrite the new identity")
+        } catch let error as QonversionError {
+            XCTAssertEqual(error.type, .canceled)
+        }
+        let persisted = try storage.object(forKey: userStorageKey, dataType: Qonversion.User.self)
+        XCTAssertEqual(persisted?.identityId, "host-account")
     }
 
     func testUserInfoRacingLogoutDoesNotAnswerWithThePreviousIdentitysUser() async throws {
@@ -510,11 +820,11 @@ final class UserManagerTests: XCTestCase {
         service.identityLinkedUid = identifiedUid
         service.userResult = try makeUser(id: identifiedUid)
         _ = try await manager.identify("external_1")
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onUser = { await gate.wait() }
 
         async let raced: Qonversion.User = manager.userInfo()
-        await waitUntil { self.service.userCallsCount >= 2 }
+        try await requireCheckpoint(gate.entered)
         await manager.logout()
         await gate.open()
 
@@ -522,7 +832,7 @@ final class UserManagerTests: XCTestCase {
             _ = try await raced
             XCTFail("Expected the abandoned fetch to fail")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled)
+            XCTAssertEqual(error.type, .canceled)
         } catch {
             XCTFail("A raw \(type(of: error)) must never reach the host")
         }
@@ -542,27 +852,28 @@ final class UserManagerTests: XCTestCase {
         service.userResult = try makeUser(id: identifiedUid)
         _ = try await manager.identify("external_1")
 
-        let willChangeGate = AsyncGate()
+        let willChangeGate = TestGate()
         let willChangeObserver = SuspendingUserChangeObserver(gate: willChangeGate)
         notifier.add(observer: willChangeObserver)
-        let identityGate = AsyncGate()
+        defer { withExtendedLifetime(willChangeObserver) {} }
+        let identityGate = TestGate()
 
         async let loggedOut: Void = manager.logout()
-        await waitUntil { willChangeObserver.didStart }
+        try await requireCheckpoint(willChangeGate.entered)
         service.onIdentity = { await identityGate.wait() }
 
         async let raced: Qonversion.User = manager.identify("external_2")
-        await waitUntil { self.service.identityCalls.count >= 2 }
+        try await requireCheckpoint(identityGate.entered)
         await willChangeGate.open()
         await loggedOut
-        await waitUntil { self.config.userId == self.anonUid }
+        XCTAssertEqual(config.userId, anonUid)
         await identityGate.open()
 
         do {
             _ = try await raced
             XCTFail("Expected the abandoned identify to fail")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled)
+            XCTAssertEqual(error.type, .canceled)
         } catch {
             XCTFail("A raw \(type(of: error)) must never reach the host")
         }
@@ -593,16 +904,17 @@ final class UserManagerTests: XCTestCase {
         _ = try await manager.obtainUser()
         service.identityLinkedUid = "QON_other_uid"
         service.userResult = try makeUser(id: "QON_other_uid")
-        let gate = AsyncGate()
-        service.onIdentity = { await gate.wait() }
+        let gate = TestGate()
+        service.onUser = { await gate.wait() }
 
         async let raced: Qonversion.User = manager.identify("external_1")
-        await waitUntil { self.service.identityCalls.count >= 1 }
+        try await requireCheckpoint(gate.entered)
         await manager.logout()
         await gate.open()
         _ = try? await raced
 
         XCTAssertEqual(config.userId, anonUid)
+        XCTAssertNil(try storage.object(forKey: userStorageKey, dataType: Qonversion.User.self))
     }
 
     // MARK: - user stability gate
@@ -612,13 +924,15 @@ final class UserManagerTests: XCTestCase {
         // identify error instead of answering for the previous user.
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onIdentity = { await gate.wait() }
         service.identityError = MockError.stubbed
 
         async let failing: Qonversion.User = manager.identify("external_1")
-        await waitUntil { self.service.identityCalls.count >= 1 }
-        async let stability: Void = manager.awaitUserStability()
+        try await requireCheckpoint(gate.entered)
+        let entered = XCTestExpectation(description: "Waiting for identify to settle")
+        async let stability: Void = awaitStability(manager, entered: entered)
+        try await requireCheckpoint(entered)
         await gate.open()
         _ = try? await failing
 
@@ -630,26 +944,28 @@ final class UserManagerTests: XCTestCase {
         }
     }
 
-    func testACancelledIdentifyLeavesTheStabilityGateSilent() async throws {
-        // A task cancelled while suspended in URLSession reports
+    func testACanceledIdentifyLeavesTheStabilityGateSilent() async throws {
+        // A task canceled while suspended in URLSession reports
         // URLError(.cancelled), wrapped by the failing layer. That is a
         // teardown, not an identify failure the remote config caller must see.
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onIdentity = { await gate.wait() }
         service.identityError = QonversionError(type: .identityLoadingFailed, message: nil, error: URLError(.cancelled))
 
         async let raced: Qonversion.User = manager.identify("external_1")
-        await waitUntil { self.service.identityCalls.count >= 1 }
-        async let stability: Void = manager.awaitUserStability()
+        try await requireCheckpoint(gate.entered)
+        let entered = XCTestExpectation(description: "Waiting for identify to settle")
+        async let stability: Void = awaitStability(manager, entered: entered)
+        try await requireCheckpoint(entered)
         await gate.open()
         _ = try? await raced
 
         do {
             try await stability
         } catch {
-            XCTFail("A cancelled identify is a teardown, not a failure: \(error)")
+            XCTFail("A canceled identify is a teardown, not a failure: \(error)")
         }
     }
 
@@ -659,13 +975,14 @@ final class UserManagerTests: XCTestCase {
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
 
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onCreateIdentity = { await gate.wait() }
 
         async let first = manager.identify("external_1")
-        async let second = manager.identify("external_1")
-
-        await waitUntil { self.service.createIdentityCalls.count >= 1 }
+        try await requireCheckpoint(gate.entered)
+        let entered = XCTestExpectation(description: "Same-id identify joined")
+        async let second = identify(manager, "external_1", entered: entered)
+        try await requireCheckpoint(entered)
         await gate.open()
 
         _ = try await [first, second]
@@ -677,15 +994,16 @@ final class UserManagerTests: XCTestCase {
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
 
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onCreateIdentity = { await gate.wait() }
 
         async let first = manager.identify("external_1")
-        await waitUntil { self.service.createIdentityCalls.count >= 1 }
-        async let second = manager.identify("external_2")
+        try await requireCheckpoint(gate.entered)
+        let entered = XCTestExpectation(description: "Second identify entered")
+        async let second = identify(manager, "external_2", entered: entered)
 
         // The second identify must wait for the first one to settle.
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        try await requireCheckpoint(entered)
         XCTAssertEqual(service.createIdentityCalls.count, 1)
 
         await gate.open()
@@ -759,7 +1077,214 @@ final class UserManagerTests: XCTestCase {
         XCTAssertEqual(observer.userDidChangeCallsCount, 0)
     }
 
+    // MARK: - Same-uid identity change (remote config refresh, 6.x DEV-1236 parity)
+
+    func testIdentifyKeepingSameUserNotifiesAnIdentityChange() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+
+        _ = try await manager.identify("external_1")
+
+        XCTAssertEqual(observer.userIdentityDidChangeCallsCount, 1)
+        XCTAssertEqual(observer.userDidChangeCallsCount, 0)
+    }
+
+    func testFirstIdentifyBeforeCreationKeepingTheUidNotifiesAnIdentityChange() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+
+        _ = try await manager.identify("external_1")
+
+        XCTAssertEqual(observer.userIdentityDidChangeCallsCount, 1)
+    }
+
+    func testIdentifySwitchingToAnotherUserNotifiesAUserChangeOnly() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        service.identityLinkedUid = "QON_other_uid"
+        service.userResult = try makeUser(id: "QON_other_uid")
+
+        _ = try await manager.identify("external_1")
+
+        XCTAssertEqual(observer.userDidChangeCallsCount, 1)
+        XCTAssertEqual(observer.userIdentityDidChangeCallsCount, 0)
+    }
+
+    func testAFailedIdentifyDoesNotNotifyAnIdentityChange() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        service.createIdentityError = MockError.stubbed
+
+        _ = try? await manager.identify("external_1")
+
+        XCTAssertEqual(observer.userIdentityDidChangeCallsCount, 0)
+    }
+
+    func testRepeatedIdentifyWithTheSameIdAnsweredLocallyDoesNotNotifyAgain() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        _ = try await manager.identify("external_1")
+
+        _ = try await manager.identify("external_1")
+
+        XCTAssertEqual(observer.userIdentityDidChangeCallsCount, 1)
+    }
+
+    func testPurchaseWaitsForAnExistingAccountSwitch() async throws {
+        try await assertPurchaseWaitsForIdentity(queued: false)
+    }
+
+    func testPurchaseWaitsForIdentityQueuedBehindAnEarlierLink() async throws {
+        try await assertPurchaseWaitsForIdentity(queued: true)
+    }
+
+    private func assertPurchaseWaitsForIdentity(queued: Bool) async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        let userManager = try XCTUnwrap(manager)
+        _ = try await userManager.obtainUser()
+        let gate = TestGate()
+        let next = TestGate("second identity")
+        service.onIdentity = { [weak service] in
+            if service?.identityCalls.last == "first" {
+                await gate.wait()
+            } else {
+                await next.wait()
+            }
+        }
+        service.identityLinkedUid = queued ? anonUid : identifiedUid
+        service.userResult = try makeUser(id: identifiedUid)
+
+        let entered = XCTestExpectation(description: "Purchase entered the identity stability gate")
+        let users = MockUserManager()
+        users.onAwaitUserStability = { try await awaitStability(userManager, entered: entered) }
+        users.onObtainUser = { try await userManager.obtainUser() }
+        users.identityUserId = { [config = self.config!] in config.userId }
+        let store = MockStoreKitFacade()
+        let payment = MockPurchasesService()
+        config.launchMode = .subscriptionManagement
+        store.purchaseResult = Qonversion.Transaction(id: "tx", productId: "com.app.pro", purchaseDate: Date(), jws: "signed")
+        let purchases = PurchasesManager(
+            purchasesService: payment, storeKitFacade: store, userManager: users,
+            entitlementsManager: MockEntitlementsManager(), userIdProvider: config, launchModeProvider: config,
+            purchaseAssociationsStorage: PurchaseAssociationsStorage(localStorage: storage),
+            localStorage: storage, reportsGate: TransactionReportsGate(), logger: LoggerWrapper()
+        )
+        async let link = userManager.identify("first")
+        try await requireCheckpoint(gate.entered)
+        let secondEntered = XCTestExpectation(description: "Another identify entered")
+        let second: Task<Qonversion.User, Error>? = queued ? Task {
+            try await identify(userManager, "second", entered: secondEntered)
+        } : nil
+        if queued { try await requireCheckpoint(secondEntered) }
+        async let purchase = purchases.purchase(Qonversion.Product(qonversionId: "pro", storeId: "com.app.pro"))
+        try await requireCheckpoint(entered)
+        XCTAssertTrue(payment.sentTransactions.isEmpty)
+        await gate.open()
+        if queued {
+            try await requireCheckpoint(next.entered)
+            XCTAssertTrue(payment.sentTransactions.isEmpty)
+            service.identityLinkedUid = identifiedUid
+            await next.open()
+            _ = try await second?.value
+        }
+        _ = try await link
+        _ = try await purchase
+
+        XCTAssertEqual(config.userId, identifiedUid)
+        XCTAssertEqual(payment.sentTransactions.first?.userId, identifiedUid)
+    }
+
+    /// The bug surface: a remoteConfig call parked on the stability gate while
+    /// a same-uid identify runs must be answered with a fresh evaluation, not
+    /// the pre-identify cache.
+    func testARemoteConfigCallParkedDuringASameUidIdentifyGetsAFreshEvaluation() async throws {
+        service.createUserResult = try makeUser(id: anonUid)
+        let userManager = try XCTUnwrap(manager)
+        _ = try await userManager.obtainUser()
+
+        let configUserManager = MockUserManager()
+        configUserManager.onObtainUser = { try await userManager.obtainUser() }
+        let remoteConfigService = MockRemoteConfigService()
+        let remoteConfigManager = RemoteConfigManager(
+            remoteConfigService: remoteConfigService,
+            userManager: configUserManager,
+            userPropertiesManager: MockUserPropertiesManager(),
+            fallbackService: MockFallbackService(),
+            logger: LoggerWrapper()
+        )
+        notifier.add(observer: remoteConfigManager)
+
+        remoteConfigService.remoteConfigResult = makeRemoteConfig(identifier: "pre-identify")
+        let before: Qonversion.RemoteConfig = try await remoteConfigManager.loadRemoteConfig(contextKey: "main")
+        XCTAssertEqual(before.source?.identifier, "pre-identify")
+
+        let identityGate = TestGate()
+        service.onCreateIdentity = { await identityGate.wait() }
+        async let identified: Qonversion.User = manager.identify("external_1")
+        try await requireCheckpoint(identityGate.entered)
+
+        let entered = XCTestExpectation(description: "Remote config entered the stability gate")
+        configUserManager.onAwaitUserStability = {
+            try await awaitStability(userManager, entered: entered)
+        }
+        remoteConfigService.remoteConfigResult = makeRemoteConfig(identifier: "post-identify")
+        async let parked: Qonversion.RemoteConfig = remoteConfigManager.loadRemoteConfig(contextKey: "main")
+        try await requireCheckpoint(entered)
+        await identityGate.open()
+
+        let user: Qonversion.User = try await identified
+        let after: Qonversion.RemoteConfig = try await parked
+
+        XCTAssertEqual(user.id, anonUid, "the uid did not move")
+        XCTAssertEqual(after.source?.identifier, "post-identify")
+        XCTAssertEqual(remoteConfigService.loadRemoteConfigContextKeys.count, 2)
+    }
+
+    private func makeRemoteConfig(identifier: String) -> Qonversion.RemoteConfig {
+        let source = Qonversion.RemoteConfig.Source(
+            identifier: identifier,
+            name: "source-name",
+            type: .remoteConfiguration,
+            assignmentType: .auto,
+            contextKey: "main"
+        )
+        return Qonversion.RemoteConfig(payload: ["flag": "on"], experiment: nil, source: source)
+    }
+
     // MARK: - User info
+
+    func testUserInfoFinishingAfterSameUidIdentifyPreservesLinkedUser() async throws {
+        try await checkDelayedUserInfoAfterIdentify(version: nil)
+    }
+
+    func testUserInfoFinishingAfterSameUidIdentifyKeepsTheStoreVersion() async throws {
+        try await checkDelayedUserInfoAfterIdentify(version: "1.0.3")
+    }
+
+    private func checkDelayedUserInfoAfterIdentify(version: String?) async throws {
+        appTransactionReader.originalAppVersionResult = version
+        service.createUserResult = try makeUser(id: anonUid)
+        _ = try await manager.obtainUser()
+        let gate = TestGate()
+        service.userResult = try makeUser(id: anonUid)
+        service.onUser = { await gate.wait() }
+
+        async let pending = manager.userInfo()
+        try await requireCheckpoint(gate.entered)
+        let linked = try await manager.identify("external_1")
+        XCTAssertEqual(linked.id, anonUid)
+        XCTAssertEqual(linked.identityId, "external_1")
+        await gate.open()
+
+        let result = try await pending
+        let persisted = try storage.object(forKey: userStorageKey, dataType: Qonversion.User.self)
+        let repeated = try await manager.identify("external_1")
+        XCTAssertEqual(result.identityId, "external_1")
+        XCTAssertEqual(result.originalAppVersion, version)
+        XCTAssertEqual(persisted?.identityId, "external_1")
+        XCTAssertEqual(persisted?.originalAppVersion, version)
+        XCTAssertEqual(repeated.identityId, "external_1")
+        XCTAssertEqual(service.userCallsCount, 1)
+    }
 
     func testUserInfoFetchesUserAfterGate() async throws {
         service.createUserResult = try makeUser(id: anonUid)
@@ -852,16 +1377,16 @@ final class UserManagerTests: XCTestCase {
 
     // MARK: - cancellation never escapes unclassified
 
-    func testObtainUserCancelledByLogoutThrowsAQonversionError() async throws {
+    func testObtainUserCanceledByLogoutThrowsAQonversionError() async throws {
         // The pipeline's generation guards throw CancellationError, a Swift
         // runtime type: no `catch let error as QonversionError` can classify
         // it, so it must never leave a public entry point.
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onCreateUser = { await gate.wait() }
         service.createUserResult = try makeUser(id: anonUid)
 
         async let raced: Qonversion.User = manager.obtainUser()
-        await waitUntil { self.service.createUserCallsCount >= 1 }
+        try await requireCheckpoint(gate.entered)
         await manager.logout()
         await gate.open()
 
@@ -869,20 +1394,20 @@ final class UserManagerTests: XCTestCase {
             _ = try await raced
             XCTFail("Expected the abandoned pipeline to fail")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled)
+            XCTAssertEqual(error.type, .canceled)
         } catch {
             XCTFail("A raw \(type(of: error)) must never reach the host")
         }
     }
 
-    func testUserInfoCancelledByLogoutThrowsAQonversionError() async throws {
-        let gate = AsyncGate()
+    func testUserInfoCanceledByLogoutThrowsAQonversionError() async throws {
+        let gate = TestGate()
         service.onCreateUser = { await gate.wait() }
         service.createUserResult = try makeUser(id: anonUid)
         service.userResult = try makeUser(id: anonUid)
 
         async let raced: Qonversion.User = manager.userInfo()
-        await waitUntil { self.service.createUserCallsCount >= 1 }
+        try await requireCheckpoint(gate.entered)
         await manager.logout()
         await gate.open()
 
@@ -890,22 +1415,22 @@ final class UserManagerTests: XCTestCase {
             _ = try await raced
             XCTFail("Expected the abandoned call to fail")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled)
+            XCTAssertEqual(error.type, .canceled)
         } catch {
             XCTFail("A raw \(type(of: error)) must never reach the host")
         }
     }
 
-    func testIdentifyCancelledByLogoutThrowsAQonversionError() async throws {
+    func testIdentifyCanceledByLogoutThrowsAQonversionError() async throws {
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onIdentity = { await gate.wait() }
         service.identityLinkedUid = "QON_other_uid"
         service.userResult = try makeUser(id: "QON_other_uid")
 
         async let raced: Qonversion.User = manager.identify("external_1")
-        await waitUntil { self.service.identityCalls.count >= 1 }
+        try await requireCheckpoint(gate.entered)
         await manager.logout()
         await gate.open()
 
@@ -913,14 +1438,14 @@ final class UserManagerTests: XCTestCase {
             _ = try await raced
             XCTFail("Expected the abandoned identify to fail")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled)
+            XCTAssertEqual(error.type, .canceled)
         } catch {
             XCTFail("A raw \(type(of: error)) must never reach the host")
         }
     }
 
-    func testACancelledUserFetchIsNotAnsweredFromTheStaleCache() async throws {
-        // The offline answer exists for outages. A cancelled fetch is a user
+    func testACanceledUserFetchIsNotAnsweredFromTheStaleCache() async throws {
+        // The offline answer exists for outages. A canceled fetch is a user
         // switch, and the persisted record belongs to the PREVIOUS user.
         service.createUserResult = try makeUser(id: anonUid)
         service.userResult = try makeUser(id: anonUid)
@@ -929,28 +1454,29 @@ final class UserManagerTests: XCTestCase {
 
         do {
             _ = try await manager.userInfo()
-            XCTFail("Expected the cancelled fetch to fail")
+            XCTFail("Expected the canceled fetch to fail")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled)
+            XCTAssertEqual(error.type, .canceled)
         } catch {
             XCTFail("A raw \(type(of: error)) must never reach the host")
         }
     }
 
-    func testAJoinedIdentifyCancelledByLogoutThrowsAQonversionError() async throws {
+    func testAJoinedIdentifyCanceledByLogoutThrowsAQonversionError() async throws {
         // A second caller with the same external id joins the in-flight
         // identify — it leaves through the public API too.
         service.createUserResult = try makeUser(id: anonUid)
         _ = try await manager.obtainUser()
-        let gate = AsyncGate()
+        let gate = TestGate()
         service.onIdentity = { await gate.wait() }
         service.identityLinkedUid = "QON_other_uid"
         service.userResult = try makeUser(id: "QON_other_uid")
 
         async let owner: Qonversion.User = manager.identify("external_1")
-        await waitUntil { self.service.identityCalls.count >= 1 }
-        async let joiner: Qonversion.User = manager.identify("external_1")
-        try? await Task.sleep(nanoseconds: 100_000_000)
+        try await requireCheckpoint(gate.entered)
+        let entered = XCTestExpectation(description: "Same-id identify joined")
+        async let joiner = identify(manager, "external_1", entered: entered)
+        try await requireCheckpoint(entered)
 
         await manager.logout()
         await gate.open()
@@ -960,7 +1486,7 @@ final class UserManagerTests: XCTestCase {
             _ = try await joiner
             XCTFail("Expected the abandoned identify to fail")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled)
+            XCTAssertEqual(error.type, .canceled)
         } catch {
             XCTFail("A raw \(type(of: error)) must never reach the host")
         }
@@ -1016,62 +1542,47 @@ final class UserManagerTests: XCTestCase {
 
 // MARK: - Async helpers
 
-/// A reusable async gate: `wait()` suspends until `open()` is called.
-private actor AsyncGateStorage {
-    var isOpen = false
-    var waiters: [CheckedContinuation<Void, Never>] = []
-
-    func open() {
-        isOpen = true
-        waiters.forEach { $0.resume() }
-        waiters.removeAll()
-    }
-
-    func wait() async {
-        if isOpen { return }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
-        }
-    }
+// Signal from the manager's actor turn, so a competing operation cannot
+// run on the actor between the signal and the call reaching its first suspension.
+private func obtainUser(_ manager: isolated UserManager, entered: XCTestExpectation) async throws -> Qonversion.User {
+    entered.fulfill()
+    return try await manager.obtainUser()
 }
 
-private final class AsyncGate: @unchecked Sendable {
-    private let storage = AsyncGateStorage()
-    func open() async { await storage.open() }
-    func wait() async { await storage.wait() }
+private func identify(_ manager: isolated UserManager, _ id: String, entered: XCTestExpectation) async throws -> Qonversion.User {
+    entered.fulfill()
+    return try await manager.identify(id)
 }
 
-private actor Flag {
-    private(set) var isSet = false
-    func set() { isSet = true }
+private func awaitStability(_ manager: isolated UserManager, entered: XCTestExpectation) async throws {
+    entered.fulfill()
+    try await manager.awaitUserStability()
 }
 
 /// Holds the will-change step open, so a test can park logout inside the window
 /// it opens between the generation bump and the uid revert.
-private final class SuspendingUserChangeObserver: UserChangedObserver, @unchecked Sendable {
+private final class SuspendingUserChangeObserver: UserChangedObserver, Sendable {
 
-    private let gate: AsyncGate
-    private let lock = NSLock()
-    private var started = false
+    private let gate: TestGate
 
-    var didStart: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-
-        return started
-    }
-
-    init(gate: AsyncGate) {
+    init(gate: TestGate) {
         self.gate = gate
     }
 
     func userWillChange() async {
-        lock.lock()
-        started = true
-        lock.unlock()
-
         await gate.wait()
     }
 
     func userDidChange() {}
+}
+
+private actor FirstHandoffObserver: UserChangedObserver {
+    private var gate: TestGate?
+    init(gate: TestGate) { self.gate = gate }
+    func userWillChange() async {
+        let first = gate
+        gate = nil
+        await first?.wait()
+    }
+    nonisolated func userDidChange() {}
 }

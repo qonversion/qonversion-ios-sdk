@@ -39,7 +39,7 @@ final class MiscAssembly {
     private let transactionReportsGateInstance = TransactionReportsGate()
 
     // One instance per assembly graph: a revoked project key kills every
-    // per-service processor at once. NoCodes keeps its own.
+    // per-service processor at once.
     private let criticalErrorLatchInstance = CriticalErrorLatch()
 
     init(apiKey: String, userDefaults: UserDefaults, internalConfig: InternalConfig) {
@@ -161,7 +161,7 @@ final class MiscAssembly {
     
 }
 
-/// Clears the offline replay queue when the SDK switches users.
+/// Clears auxiliary retries on user switch, preserving UID-bound payments.
 private final class ReplayQueueUserObserver: UserChangedObserver {
 
     private let requestsStorage: RequestsStorageInterface

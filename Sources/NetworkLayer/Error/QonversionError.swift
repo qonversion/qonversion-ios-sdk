@@ -8,7 +8,7 @@
 import Foundation
 
 /// The error type of every failure the SDK throws. Switch on ``type`` to
-/// react precisely — e.g. a cancelled purchase, a pending Ask to Buy
+/// react precisely — e.g. a canceled purchase, a pending Ask to Buy
 /// purchase and a network failure deserve different paywall UX.
 // @unchecked: additionalInfo carries plist-like values only.
 public struct QonversionError: Error, @unchecked Sendable {
@@ -66,7 +66,7 @@ extension QonversionError: LocalizedError {
 
 extension Error {
 
-    /// Cancellation reaches the SDK in more than one shape: a task cancelled
+    /// Cancellation reaches the SDK in more than one shape: a task canceled
     /// while suspended in URLSession surfaces as `URLError(.cancelled)`,
     /// wrapped in the SDK error of whichever layer failed, while the SDK's own
     /// generation guards throw `CancellationError` directly.
@@ -74,13 +74,69 @@ extension Error {
         if self is CancellationError { return true }
         if let urlError = self as? URLError, urlError.code == .cancelled { return true }
         if let qonversionError = self as? QonversionError {
-            if qonversionError.type == .cancelled { return true }
+            if qonversionError.type == .canceled { return true }
             if let underlying: Error = qonversionError.error {
                 return underlying.isCancellation
             }
         }
 
         return false
+    }
+
+    /// The status the backend answered with, wherever it sits in the chain of
+    /// errors the layers above wrapped it in.
+    var backendStatusCode: Int? {
+        guard let qonversionError = self as? QonversionError else { return nil }
+        if let statusCode = qonversionError.additionalInfo?[ErrorConstants.statusCodeKey.rawValue] as? Int {
+            return statusCode
+        }
+
+        return qonversionError.error?.backendStatusCode
+    }
+
+    /// The backend refused the request rather than failing to answer it: any
+    /// 4xx but the ones that clear on their own. Repeating such a request gets
+    /// the same answer forever, so the caller has to stop instead of retrying.
+    ///
+    /// 401/402/403 are excluded: they describe the state of the project (a
+    /// revoked key, an overdue account, a misconfigured proxy), not a verdict
+    /// on the request, and they clear once the project is fixed. The critical
+    /// error latch and the replay queue handle those.
+    ///
+    /// 404 is excluded too: on a nested route it says the user (or the mapped
+    /// product) is not there YET, not that the request was refused — the
+    /// backend answers `not_found`/`relation_not_found` for that, and the SDK
+    /// itself reads a 404 as an absent entity (``UserService/identity(for:)``).
+    /// The report stays retriable: the transaction is neither finished nor
+    /// blacklisted.
+    var isRejectedByBackend: Bool {
+        guard let statusCode: Int = backendStatusCode else { return false }
+
+        return (ResponseCode.clientErrorMin.rawValue...ResponseCode.clientErrorMax.rawValue).contains(statusCode)
+            && statusCode != ResponseCode.tooManyRequests.rawValue
+            && statusCode != ResponseCode.requestTimeout.rawValue
+            && statusCode != ResponseCode.unauthorized.rawValue
+            && statusCode != ResponseCode.paymentRequired.rawValue
+            && statusCode != ResponseCode.forbidden.rawValue
+            && statusCode != ResponseCode.notFound.rawValue
+    }
+
+    /// These v4 responses stop automatic delivery for this UID without
+    /// acknowledging the payment. Explicit restore is a separate operation.
+    var blocksAutomaticPurchaseReport: Bool {
+        guard backendStatusCode == 422, let code = (self as? QonversionError)?.apiCode else { return false }
+        return code == "invalid_transaction" || code == "restore_required"
+    }
+
+    /// Legacy validation errors stop automatic reporting, but they never
+    /// authorize finish. purchase_fraud may mean Apple data is not ready yet.
+    var isUnacceptablePurchase: Bool {
+        guard isRejectedByBackend, let qonversionError = self as? QonversionError else { return false }
+        // The verdict travels in the API code, which survives the wrapping the
+        // layers above add; their own `type` describes the operation instead.
+        guard let verdict: QonversionErrorType = QonversionErrorType(apiCode: qonversionError.apiCode) else { return false }
+
+        return verdict == .receiptValidationError
     }
 
     /// What a public API is allowed to throw. Every public entry point
@@ -91,8 +147,8 @@ extension Error {
     var classifiedForPublicAPI: Error {
         guard isCancellation else { return self }
         // Already named for what it is; re-wrapping would only nest messages.
-        if let qonversionError = self as? QonversionError, qonversionError.type == .cancelled { return self }
+        if let qonversionError = self as? QonversionError, qonversionError.type == .canceled { return self }
 
-        return QonversionError(type: .cancelled, message: nil, error: self)
+        return QonversionError(type: .canceled, message: nil, error: self)
     }
 }

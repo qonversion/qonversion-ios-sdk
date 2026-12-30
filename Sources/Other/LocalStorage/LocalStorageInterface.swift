@@ -23,6 +23,8 @@ protocol LocalStorageInterface {
 
     func data(forKey key: String) -> Data?
 
+    func set(rawData: Data, forKey key: String)
+
     func integer(forKey key: String) -> Int
 
     func float(forKey key: String) -> Float

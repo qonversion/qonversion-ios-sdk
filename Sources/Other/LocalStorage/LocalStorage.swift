@@ -64,6 +64,10 @@ class LocalStorage: LocalStorageInterface, @unchecked Sendable {
         return userDefaults.dictionary(forKey: key)
     }
 
+    func set(rawData: Data, forKey key: String) {
+        userDefaults.set(rawData, forKey: key)
+    }
+
     func data(forKey key: String) -> Data? {
         return userDefaults.data(forKey: key)
     }

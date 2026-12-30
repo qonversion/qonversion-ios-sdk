@@ -47,12 +47,12 @@ final class StoreKitWrapper: StoreKitWrapperInterface, @unchecked Sendable {
     }
 
     func currentEntitlements() async -> [Qonversion.Transaction] {
-        return await fetchTransactions(for: StoreKit.Transaction.currentEntitlements)
+        return await fetchTransactions(for: StoreKit.Transaction.currentEntitlements).verified
     }
 
     func restore() async throws -> [Qonversion.Transaction] {
         return try await Self.restoreTransactions(
-            localTransactions: { await self.fetchTransactions(for: StoreKit.Transaction.all) },
+            localTransactions: { await self.fetchTransactions(for: StoreKit.Transaction.all).verified },
             sync: { try await AppStore.sync() }
         )
     }
@@ -77,18 +77,21 @@ final class StoreKitWrapper: StoreKitWrapperInterface, @unchecked Sendable {
     }
 
     /// Extracted so the mapping stays testable without a real StoreKit product.
-    static func storeOptions(for options: Qonversion.PurchaseOptions) -> Set<Product.PurchaseOption> {
+    static func storeOptions(
+        for options: Qonversion.PurchaseOptions,
+        makePromo: (String, String, UUID, Data, Int) -> Product.PurchaseOption =
+            Product.PurchaseOption.promotionalOffer(offerID:keyID:nonce:signature:timestamp:)
+    ) -> Set<Product.PurchaseOption> {
         var purchaseOptions: Set<Product.PurchaseOption> = []
         if options.quantity > 1 {
             purchaseOptions.insert(.quantity(options.quantity))
         }
+        if let appAccountToken = options.appAccountToken {
+            purchaseOptions.insert(.appAccountToken(appAccountToken))
+        }
         if let promoOffer = options.promoOffer {
-            purchaseOptions.insert(.promotionalOffer(
-                offerID: promoOffer.offerId,
-                keyID: promoOffer.keyId,
-                nonce: promoOffer.nonce,
-                signature: promoOffer.signature,
-                timestamp: promoOffer.timestamp
+            purchaseOptions.insert(makePromo(
+                promoOffer.offerId, promoOffer.keyId, promoOffer.nonce, promoOffer.signature, promoOffer.timestamp
             ))
         }
         if #available(iOS 18.0, macOS 15.0, tvOS 18.0, watchOS 11.0, visionOS 2.0, *) {
@@ -102,12 +105,12 @@ final class StoreKitWrapper: StoreKitWrapperInterface, @unchecked Sendable {
         return purchaseOptions
     }
 
-    func fetchAll() async -> [Qonversion.Transaction] {
+    func fetchAll() async -> StoreTransactionBatch {
         return await fetchTransactions(for: StoreKit.Transaction.all)
     }
 
     func fetchUnfinished() async -> [Qonversion.Transaction] {
-        return await fetchTransactions(for: StoreKit.Transaction.unfinished)
+        return await fetchTransactions(for: StoreKit.Transaction.unfinished).verified
     }
 
     func finish(_ transaction: Qonversion.Transaction) async {
@@ -140,7 +143,7 @@ final class StoreKitWrapper: StoreKitWrapperInterface, @unchecked Sendable {
                 outcome = .unverified(verificationError)
             }
         case .userCancelled:
-            outcome = .userCancelled
+            outcome = .userCanceled
         case .pending:
             outcome = .pending
         @unknown default:
@@ -225,7 +228,7 @@ final class StoreKitWrapper: StoreKitWrapperInterface, @unchecked Sendable {
         promoIntentsTask = Task { [weak self] in
             for await purchaseIntent in PurchaseIntent.intents {
                 guard let self, !Task.isCancelled else { return }
-                self.delegate?.promoPurchaseIntent(product: purchaseIntent.product)
+                self.delegate?.promoPurchaseIntent(purchaseIntent)
             }
         }
     }
@@ -245,17 +248,19 @@ final class StoreKitWrapper: StoreKitWrapperInterface, @unchecked Sendable {
     }
     #endif
 
-    private func fetchTransactions(for type: StoreKit.Transaction.Transactions) async -> [Qonversion.Transaction] {
-        var transasctions: [Qonversion.Transaction] = []
+    private func fetchTransactions(for type: StoreKit.Transaction.Transactions) async -> StoreTransactionBatch {
+        var transactions: [Qonversion.Transaction] = []
+        var hadUnverifiedTransactions = false
         for await transaction in type {
             switch transaction {
             case .verified(let verifiedTransaction):
-                transasctions.append(mapper.map(verifiedTransaction, jws: transaction.jwsRepresentation))
+                transactions.append(mapper.map(verifiedTransaction, jws: transaction.jwsRepresentation))
             case .unverified(_, let error):
+                hadUnverifiedTransactions = true
                 unverifiedReporter?.reportUnverifiedTransaction(error, source: "a store transactions query")
             }
         }
 
-        return transasctions
+        return StoreTransactionBatch(verified: transactions, hadUnverifiedTransactions: hadUnverifiedTransactions)
     }
 }

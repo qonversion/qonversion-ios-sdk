@@ -13,7 +13,7 @@ enum StoreKitPurchaseOutcome {
     case success(Qonversion.Transaction)
 
     /// The user backed out of the payment sheet.
-    case userCancelled
+    case userCanceled
 
     /// The purchase awaits an external action (Ask to Buy / SCA).
     case pending
@@ -29,8 +29,8 @@ enum StoreKitPurchaseOutcome {
         switch self {
         case .success:
             return nil
-        case .userCancelled:
-            return QonversionError(type: .purchaseCancelled)
+        case .userCanceled:
+            return QonversionError(type: .purchaseCanceled)
         case .pending:
             return QonversionError(type: .purchasePending)
         case .unverified(let error):
@@ -44,8 +44,8 @@ enum StoreKitPurchaseOutcome {
     /// payment sheet; nothing raw may reach a public entry point.
     /// `fallbackType` names the operation for what the store cannot classify.
     ///
-    /// A STORE-reported cancellation stays `.purchaseCancelled`; only the SDK
-    /// abandoning the run becomes `.cancelled` — nothing failed, so the host
+    /// A STORE-reported cancellation stays `.purchaseCanceled`; only the SDK
+    /// abandoning the run becomes `.canceled` — nothing failed, so the host
     /// must not retry.
     static func storeError(_ error: Error, fallbackType: QonversionErrorType) -> QonversionError {
         // Re-wrapping would nest messages and bury the precise type.
@@ -56,7 +56,7 @@ enum StoreKitPurchaseOutcome {
         let storeType: QonversionErrorType = failureType(for: error)
         guard storeType == .purchaseFailed else { return QonversionError(type: storeType, error: error) }
 
-        guard !error.isCancellation else { return QonversionError(type: .cancelled, error: error) }
+        guard !error.isCancellation else { return QonversionError(type: .canceled, error: error) }
 
         return QonversionError(type: fallbackType, error: error)
     }
@@ -68,7 +68,7 @@ enum StoreKitPurchaseOutcome {
         if let storeKitError = error as? StoreKitError {
             switch storeKitError {
             case .userCancelled:
-                return .purchaseCancelled
+                return .purchaseCanceled
             case .notAvailableInStorefront:
                 return .storeProductNotAvailable
             case .notEntitled:
@@ -84,6 +84,8 @@ enum StoreKitPurchaseOutcome {
                 return .storeProductNotAvailable
             case .purchaseNotAllowed:
                 return .paymentNotAllowed
+            case .invalidOfferSignature, .invalidOfferIdentifier, .invalidOfferPrice, .ineligibleForOffer:
+                return .promoOfferRejected
             default:
                 return .purchaseFailed
             }

@@ -41,11 +41,25 @@ final class StoreKitFacadeTests: XCTestCase {
 
     // MARK: - storefront changes
 
+    func testStorefrontChangeDuringProductLoadDiscardsTheResult() async throws {
+        let gate = TestGate()
+        wrapper.onProducts = { await gate.wait() }
+        async let loading = facade.products(for: ["com.app.pro"])
+        try await requireCheckpoint(gate.entered)
+        facade.clearLoadedProducts()
+        await gate.open()
+
+        do {
+            _ = try await loading
+            XCTFail("The store response belongs to the previous storefront")
+        } catch is StoreKitFacade.StorefrontChanged { }
+    }
+
     func testStorefrontChangeDropsTheLoadedProducts() async {
         // Prices, availability and offers are per-storefront: keeping the
         // previous storefront's products would show the wrong prices.
         facade.startObservingTransactionUpdates()
-        await waitUntil { self.wrapper.transactionUpdatesCallsCount >= 1 }
+        await waitUntil { self.wrapper.hasStorefrontSubscriber }
         _ = try? await facade.products(for: ["com.app.pro"])
 
         wrapper.emitStorefrontChange()
@@ -59,7 +73,7 @@ final class StoreKitFacadeTests: XCTestCase {
         // the user switches to the JP store, the change empties the cache — and
         // the load then finishes and writes the US products back in.
         facade.startObservingTransactionUpdates()
-        await waitUntil { self.wrapper.transactionUpdatesCallsCount >= 1 }
+        await waitUntil { self.wrapper.hasStorefrontSubscriber }
         let generationAtLoadStart: Int = facade.productsCacheGeneration
 
         wrapper.emitStorefrontChange()
@@ -116,9 +130,11 @@ final class StoreKitFacadeTests: XCTestCase {
     func testHistoricalDataReturnsAllWrapperTransactions() async throws {
         wrapper.fetchAllResult = [makeTransaction(id: "1"), makeTransaction(id: "2"), makeTransaction(id: "3")]
 
+        wrapper.fetchAllHadUnverifiedTransactions = true
         let history = try await facade.historicalData()
 
-        XCTAssertEqual(history.map(\.id), ["1", "2", "3"])
+        XCTAssertTrue(history.hadUnverifiedTransactions)
+        XCTAssertEqual(history.verified.map(\.id), ["1", "2", "3"])
     }
 
     func testCurrentEntitlementsPassesWrapperTransactionsThrough() async {
@@ -151,19 +167,20 @@ final class StoreKitFacadeTests: XCTestCase {
 
     // MARK: - Transaction updates listener
 
-    func testStartObservingDeliversVerifiedUpdatesToDelegate() async {
+    func testStartObservingDeliversVerifiedUpdatesToDelegate() async throws {
+        observer.receivedUpdate.expectedFulfillmentCount = 2
         facade.startObservingTransactionUpdates()
         await waitUntil { self.wrapper.transactionUpdatesCallsCount >= 1 }
 
         wrapper.emitUpdate(makeTransaction(id: "u1", jws: "jws-u1"))
         wrapper.emitUpdate(makeTransaction(id: "u2"))
 
-        await waitUntil { self.observer.updatedTransactions.count >= 2 }
+        try await requireCheckpoint(observer.receivedUpdate)
         XCTAssertEqual(observer.updatedTransactions.map(\.id), ["u1", "u2"])
         XCTAssertEqual(observer.updatedTransactions.first?.jws, "jws-u1")
     }
 
-    func testObservedUpdatesAreNeverFinishedAutomatically() async {
+    func testObservedUpdatesAreNeverFinishedAutomatically() async throws {
         // In Analytics mode the host app owns the transaction lifecycle:
         // the SDK must not finish observed transactions on its own.
         facade.startObservingTransactionUpdates()
@@ -171,7 +188,7 @@ final class StoreKitFacadeTests: XCTestCase {
 
         wrapper.emitUpdate(makeTransaction(id: "u1"))
 
-        await waitUntil { self.observer.updatedTransactions.count >= 1 }
+        try await requireCheckpoint(observer.receivedUpdate)
         XCTAssertTrue(wrapper.finishedTransactions.isEmpty, "the listener must not auto-finish transactions")
     }
 
@@ -245,7 +262,7 @@ final class StoreKitFacadeTests: XCTestCase {
 
     func testPurchaseOutcomeMapsToGranularErrors() {
         XCTAssertNil(StoreKitPurchaseOutcome.success(makeTransaction(id: "1")).qonversionError())
-        XCTAssertEqual(StoreKitPurchaseOutcome.userCancelled.qonversionError()?.type, .purchaseCancelled)
+        XCTAssertEqual(StoreKitPurchaseOutcome.userCanceled.qonversionError()?.type, .purchaseCanceled)
         XCTAssertEqual(StoreKitPurchaseOutcome.pending.qonversionError()?.type, .purchasePending)
         XCTAssertEqual(StoreKitPurchaseOutcome.unverified(MockError.stubbed).qonversionError()?.type, .transactionVerificationFailed)
         XCTAssertEqual(StoreKitPurchaseOutcome.failed(nil).qonversionError()?.type, .purchaseFailed)
@@ -264,13 +281,19 @@ final class StoreKitFacadeTests: XCTestCase {
 
 private final class RecordingFacadeDelegate: StoreKitFacadeDelegate {
 
-    private(set) var updatedTransactions: [Qonversion.Transaction] = []
+    private let lock = NSLock()
+    private var transactions: [Qonversion.Transaction] = []
+    var updatedTransactions: [Qonversion.Transaction] { lock.withLock { transactions } }
+    let receivedUpdate = XCTestExpectation(description: "Transaction delivered to the delegate")
 
+    #if !os(watchOS) && !os(tvOS) && !os(visionOS)
     @available(iOS 16.4, macOS 14.4, *)
-    func promoPurchaseIntent(product: Product) { }
+    func promoPurchaseIntent(_ intent: StoreKit.PurchaseIntent) { }
+    #endif
 
     func transactionUpdated(_ transaction: Qonversion.Transaction) {
-        updatedTransactions.append(transaction)
+        lock.withLock { transactions.append(transaction) }
+        receivedUpdate.fulfill()
     }
 }
 
@@ -330,7 +353,7 @@ final class StoreKitRestoreTests: XCTestCase {
         }
     }
 
-    func testACancelledSignInIsNamedTheSameWayAsACancelledPurchase() async {
+    func testACanceledSignInIsNamedTheSameWayAsACanceledPurchase() async {
         // AppStore.sync() shows the App Store authentication prompt; backing
         // out of it is a cancellation, not a failure.
         do {
@@ -340,13 +363,13 @@ final class StoreKitRestoreTests: XCTestCase {
             )
             XCTFail("Expected the cancellation to propagate")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .purchaseCancelled)
+            XCTAssertEqual(error.type, .purchaseCanceled)
         } catch {
             XCTFail("Raw store errors must never reach the integrator: \(error)")
         }
     }
 
-    func testACancelledRunIsNotNamedARestoreFailure() async {
+    func testACanceledRunIsNotNamedARestoreFailure() async {
         // A run abandoned because the SDK switched users did not fail — and a
         // bare CancellationError no `catch let error as QonversionError` can
         // classify must never reach the host either.
@@ -357,7 +380,7 @@ final class StoreKitRestoreTests: XCTestCase {
             )
             XCTFail("Expected the cancellation to propagate")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .cancelled)
+            XCTAssertEqual(error.type, .canceled)
         } catch {
             XCTFail("Raw cancellation must never reach the integrator: \(error)")
         }
@@ -367,11 +390,11 @@ final class StoreKitRestoreTests: XCTestCase {
         do {
             _ = try await StoreKitWrapper.restoreTransactions(
                 localTransactions: { [] },
-                sync: { throw QonversionError(type: .purchaseCancelled) }
+                sync: { throw QonversionError(type: .purchaseCanceled) }
             )
             XCTFail("Expected the error to propagate")
         } catch let error as QonversionError {
-            XCTAssertEqual(error.type, .purchaseCancelled)
+            XCTAssertEqual(error.type, .purchaseCanceled)
             XCTAssertNil(error.error, "an already classified error must pass through untouched")
         } catch {
             XCTFail("Unexpected error type: \(error)")
@@ -384,7 +407,7 @@ final class StoreKitRestoreTests: XCTestCase {
 final class StoreKitPurchaseFailureMappingTests: XCTestCase {
 
     func testStoreKitErrorsMapToTypedFailures() {
-        XCTAssertEqual(StoreKitPurchaseOutcome.failureType(for: StoreKitError.userCancelled), .purchaseCancelled)
+        XCTAssertEqual(StoreKitPurchaseOutcome.failureType(for: StoreKitError.userCancelled), .purchaseCanceled)
         XCTAssertEqual(StoreKitPurchaseOutcome.failureType(for: StoreKitError.notAvailableInStorefront), .storeProductNotAvailable)
         XCTAssertEqual(StoreKitPurchaseOutcome.failureType(for: StoreKitError.notEntitled), .paymentNotAllowed)
         XCTAssertEqual(StoreKitPurchaseOutcome.failureType(for: StoreKitError.networkError(URLError(.timedOut))), .purchaseFailed)
@@ -393,7 +416,7 @@ final class StoreKitPurchaseFailureMappingTests: XCTestCase {
     func testProductPurchaseErrorsMapToTypedFailures() {
         XCTAssertEqual(StoreKitPurchaseOutcome.failureType(for: StoreKit.Product.PurchaseError.productUnavailable), .storeProductNotAvailable)
         XCTAssertEqual(StoreKitPurchaseOutcome.failureType(for: StoreKit.Product.PurchaseError.purchaseNotAllowed), .paymentNotAllowed)
-        XCTAssertEqual(StoreKitPurchaseOutcome.failureType(for: StoreKit.Product.PurchaseError.invalidOfferIdentifier), .purchaseFailed)
+        XCTAssertEqual(StoreKitPurchaseOutcome.failureType(for: StoreKit.Product.PurchaseError.invalidOfferIdentifier), .promoOfferRejected)
     }
 
     func testAnUnknownFailureStaysPurchaseFailedAndKeepsTheUnderlyingError() throws {
@@ -404,13 +427,34 @@ final class StoreKitPurchaseFailureMappingTests: XCTestCase {
     }
 
     func testStoreOptionsCarryQuantityAndPromoOffer() {
-        let promoOffer = Qonversion.PromotionalOffer(offerId: "offer1", keyId: "KEY", nonce: UUID(), signature: Data([0x01]), timestamp: 1)
-        let options = Qonversion.PurchaseOptions(quantity: 3, promoOffer: promoOffer)
+        let token = UUID()
+        let nonce = UUID()
+        let signature = Data([0x01, 0x02, 0x03])
+        let promoOffer = Qonversion.PromotionalOffer(offerId: "offer1", keyId: "KEY", nonce: nonce, signature: signature, timestamp: 123456)
+        let options = Qonversion.PurchaseOptions(quantity: 3, promoOffer: promoOffer, appAccountToken: token)
 
-        let storeOptions: Set<StoreKit.Product.PurchaseOption> = StoreKitWrapper.storeOptions(for: options)
+        // StoreKit compares PurchaseOption by kind. Check the actual constructor arguments.
+        var calls = 0
+        let mapped = StoreKitWrapper.storeOptions(for: options) { offerID, keyID, mappedNonce, data, timestamp in
+            calls += 1
+            XCTAssertEqual(offerID, "offer1")
+            XCTAssertEqual(keyID, "KEY")
+            XCTAssertEqual(mappedNonce, nonce)
+            XCTAssertEqual(data, signature)
+            XCTAssertEqual(timestamp, 123456)
+            return .promotionalOffer(offerID: offerID, keyID: keyID, nonce: mappedNonce, signature: data, timestamp: timestamp)
+        }
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(mapped, StoreKitWrapper.storeOptions(for: options))
+        XCTAssertTrue(mapped.contains(.quantity(3)))
+        XCTAssertTrue(mapped.contains(.appAccountToken(token)))
+        XCTAssertEqual(mapped.count, 3)
+    }
 
-        XCTAssertTrue(storeOptions.contains(.quantity(3)))
-        XCTAssertEqual(storeOptions.count, 2)
+    func testStoreOptionsCarryAnAccountTokenWithoutAnOffer() {
+        let token = UUID()
+        XCTAssertEqual(StoreKitWrapper.storeOptions(for: .init(appAccountToken: token)), [.appAccountToken(token)])
+        XCTAssertTrue(StoreKitWrapper.storeOptions(for: .init()).isEmpty)
     }
 
     func testStoreOptionsIgnoreAWinBackOfferWithoutAStoreObject() {
