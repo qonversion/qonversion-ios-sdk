@@ -495,7 +495,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                     // for the original account, without replacing a newer transfer or
                     // touching the current user's rejected transactions.
                     try transactionAccess.recordReplay(id, reportedBy: userId, result: .accepted(ownerId: owner),
-                                                       paymentOriginalId: transaction.paymentChain)
+                                                       paymentOriginalId: transaction.paymentChain, purchaseDate: transaction.purchaseDate)
                 }
             }
             // The id stays taken — this call finishes and surfaces the
@@ -843,7 +843,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                 // Keep its confirmation without replacing a newer owner.
                 if trigger == .restore, let id = transaction.id {
                     try transactionAccess.recordReplay(id, reportedBy: userId, result: .accepted(ownerId: ownerUserId),
-                                                       restoredOriginalId: transaction.originalId)
+                                                       restoredOriginalId: transaction.originalId, purchaseDate: transaction.purchaseDate)
                 }
                 if let claim { reportsGate.release(claim) }
                 return nil
@@ -939,7 +939,9 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     /// Associations of the original SDK-initiated purchase of this product,
     /// if the report has not delivered them yet.
     private func reportOptions(for transaction: Qonversion.Transaction, restoring: Bool = false, liveUpdate: Bool = false) -> Qonversion.PurchaseOptions? {
-        guard let associations = purchaseAssociationsStorage.associations(for: transaction, restoring: restoring, liveUpdate: liveUpdate) else { return nil }
+        // A redelivery after launch cannot be the new pending approval.
+        let allowSkew = liveUpdate && transactionAccess.snapshot().revision(transaction.id) == 0
+        guard let associations = purchaseAssociationsStorage.associations(for: transaction, restoring: restoring, liveUpdate: allowSkew) else { return nil }
 
         return Qonversion.PurchaseOptions(contextKeys: associations.contextKeys, screenUid: associations.screenUid)
     }
@@ -1231,7 +1233,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
               try recordTransactionOwner(transaction, ownerId: ownerId ?? userId, reportedBy: userId, in: session,
                                          restoredOriginalId: restoredOriginalId) else {
             try transactionAccess.recordReplay(id, reportedBy: userId, result: .accepted(ownerId: ownerId),
-                                               restoredOriginalId: restoredOriginalId, paymentOriginalId: transaction.paymentChain)
+                                               restoredOriginalId: restoredOriginalId, paymentOriginalId: transaction.paymentChain, purchaseDate: transaction.purchaseDate)
             return false
         }
         return session == reportsGate.currentSession

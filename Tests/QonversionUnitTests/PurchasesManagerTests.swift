@@ -4835,6 +4835,43 @@ extension PurchasesManagerTests {
         XCTAssertEqual(service.sentTransactions.map { $0.options?.screenUid }, [nil, nil, "pending"])
     }
 
+    func testConfirmedTransactionCannotConsumeContextInsideClockTolerance() async throws {
+        manager = makeManager(launchMode: .analytics)
+        let earlier = makeTransaction(id: "earlier", purchaseDate: Date().addingTimeInterval(-10))
+        _ = await manager.handle(transactions: [earlier])
+        XCTAssertTrue(TransactionAccess(localStorage: localStorage).snapshot().isConfirmed("earlier", userId: uid))
+        await startPendingPaywallPurchase()
+        manager = makeManager(launchMode: .analytics)
+        let retry = XCTestExpectation(description: "Retry from StoreKit")
+        service.onSend = { retry.fulfill() }
+        manager.transactionUpdated(earlier)
+        try await requireCheckpoint(retry)
+        XCTAssertNil(service.sentTransactions.last?.options)
+    }
+
+    func testOlderReplayCannotDisplacePaymentAcknowledgedAfterSwitch() async throws {
+        manager = makeManager(launchMode: .subscriptionManagement)
+        let paid = Qonversion.Transaction(id: "paid", originalId: "O", productId: "pro", storeProductType: .autoRenewable,
+                                          purchaseDate: Date(timeIntervalSince1970: 20), jws: "proof")
+        facade.unfinishedTransactionsResult = [paid]
+        service.reportedOwnerUserId = uid
+        service.onSend = { [weak self] in
+            self?.config.userId = "QON_new"
+            self?.manager.userDidChange()
+        }
+        let journal = TransactionAccess(localStorage: localStorage)
+        journal.userDidChange()
+        await manager.processUnfinishedTransactions()
+        let access = TransactionAccess(localStorage: localStorage)
+        let next = Qonversion.Transaction(id: "next", originalId: "O", productId: "pro", storeProductType: .autoRenewable)
+        XCTAssertTrue(access.snapshot().allows(next, userId: uid))
+        try access.recordReplay("older", reportedBy: uid, result: .accepted(ownerId: uid), paymentOriginalId: "O",
+                                purchaseDate: Date(timeIntervalSince1970: 10))
+        access.reject("older")
+        XCTAssertTrue(access.snapshot().allows(next, userId: uid))
+        XCTAssertFalse(access.snapshot().allows(next, userId: "QON_new"))
+    }
+
     func testEarlierUntaggedRetryCannotConsumeContextInsideClockTolerance() async throws {
         let earlier = makeTransaction(id: "earlier", purchaseDate: Date().addingTimeInterval(-10))
         facade.purchaseResult = earlier

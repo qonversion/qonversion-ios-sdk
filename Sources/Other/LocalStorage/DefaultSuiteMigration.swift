@@ -91,7 +91,7 @@ final class DefaultSuiteMigration {
                             reports?.recordFailure(keyed: sourceValue as? Data)
                         }
                         if let reports {
-                            retryLegacyCaches(keys: keys, project: reports.apiKey, uid: reports.userId, recordFailure: true)
+                            retryLegacyCaches(keys: keys, project: reports.apiKey, uid: reports.userId, mode: .recordFailure)
                         }
                         return
                     }
@@ -110,11 +110,16 @@ final class DefaultSuiteMigration {
                         // The dedicated archive follows the UID and has not been copied yet.
                         let keyed = LegacyPurchaseReportMigration.keyed
                         migration.recordFailure(keyed: allowed.contains(keyed) ? source.data(forKey: keyed) : nil, mixed: mixed)
-                        retryLegacyCaches(keys: keys, project: legacyProject, uid: uid, recordFailure: true)
+                        retryLegacyCaches(keys: keys, project: legacyProject, uid: uid, mode: .recordFailure)
                         return
                     }
                 }
                 copied.append(key)
+            }
+            // The previous run may have stopped before UserService adopted the UID.
+            // Retire only our own marker for an identical, fully verified cache.
+            if let reports {
+                retryLegacyCaches(keys: keys, project: reports.apiKey, uid: reports.userId, mode: .verifiedCopy)
             }
             for key in queues {
                 guard let sourceValue = source.object(forKey: key) else { continue }
@@ -139,21 +144,32 @@ final class DefaultSuiteMigration {
         ["com.qonversion.keys.products.permissions.relation"]
     ]
 
-    private func retryLegacyCaches(keys: [String], project: String, uid: String, recordFailure: Bool = false) {
+    private enum CacheRetry { case recordFailure, verifiedCopy, resume }
+
+    private func retryLegacyCaches(keys: [String], project: String, uid: String, mode: CacheRetry = .resume) {
         for group in Self.cacheGroups where group.allSatisfy(keys.contains) {
             let archive = group[0]
             let marker = "qonversion.keys.legacyRetry." + archive
-            guard source.data(forKey: archive) != nil, destination.object(forKey: archive) == nil else { continue }
+            guard source.data(forKey: archive) != nil else { continue }
+            if mode == .verifiedCopy {
+                guard destination.object(forKey: marker) != nil else { continue }
+            } else if destination.object(forKey: archive) != nil { continue }
             let values = group.map { source.object(forKey: $0) }
             guard let data = try? PropertyListSerialization.data(fromPropertyList: values.map { $0 ?? "" }, format: .binary, options: 0)
             else { continue }
             let digest = Data(SHA256.hash(data: data)).base64EncodedString()
             let pending = ["project": project, "uid": uid, "host": digest, "standard": digest]
-            if recordFailure {
+            if mode == .recordFailure {
                 if destination.object(forKey: marker) == nil { destination.set(pending, forKey: marker) }
                 continue
             }
             guard destination.dictionary(forKey: marker) as? [String: String] == pending else { continue }
+            if mode == .verifiedCopy {
+                if zip(group, values).allSatisfy({ (destination.object(forKey: $0.0) as? NSObject) == ($0.1 as? NSObject) }) {
+                    destination.removeObject(forKey: marker)
+                }
+                continue
+            }
             // Never mix a changed snapshot or a different clock with the grants.
             for (key, value) in zip(group, values).reversed() {
                 if destination.object(forKey: key) == nil, let value { destination.set(value, forKey: key) }

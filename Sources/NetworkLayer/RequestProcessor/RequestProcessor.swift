@@ -285,7 +285,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                         }
                         if let id = stored.ownershipTransactionId, let userId = stored.purchaseUserId {
                             if accepted && stored.operation == .history {
-                                try self.transactionAccess?.recordHistory(id, reportedBy: userId)
+                                try self.transactionAccess?.recordHistory(id, reportedBy: userId, purchaseDate: stored.reportedPurchase?.date)
                             } else {
                                 let currentRestore = stored.operation == .restore &&
                                     gate.currentSession == replaySession && self.userIdProvider?.getUserId() == userId

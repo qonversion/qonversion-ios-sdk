@@ -419,6 +419,28 @@ final class EntitlementsManagerTests: XCTestCase {
         XCTAssertFalse(restored.snapshot().allows(next, userId: uid))
     }
 
+    func testOlderQueuedReportsPreserveNewerSubscriptionAtCapacity() throws {
+        for history in [true, false] {
+            let storage = MockLocalStorage()
+            let access = TransactionAccess(localStorage: storage)
+            var state = TransactionAccess.State()
+            state.recent = ["paid"] + (1...999).map { String($0) }
+            state.subscriptionDates = ["paid": 20]
+            state.confirm("paid", userId: uid, ownerId: uid, restoredOriginalId: nil, paymentOriginalId: "O")
+            try storage.set(state, forKey: TransactionAccess.storageKey)
+            let date = Date(timeIntervalSince1970: 10)
+            if history {
+                try access.recordHistory("older", reportedBy: uid, purchaseDate: date)
+            } else {
+                try access.recordReplay("older", reportedBy: uid, result: .accepted(ownerId: uid), paymentOriginalId: "O", purchaseDate: date)
+            }
+            let next = Qonversion.Transaction(id: "next", originalId: "O", storeProductType: .autoRenewable)
+            XCTAssertTrue(access.snapshot().allows(next, userId: uid))
+            XCTAssertFalse(access.snapshot().allows(next, userId: "other"))
+            XCTAssertEqual(access.snapshot().recent.count, 1000)
+        }
+    }
+
     func testDelayedPaymentCannotReplaceNewerRenewalEvidence() throws {
         let access = TransactionAccess(localStorage: storage)
         access.userDidChange()

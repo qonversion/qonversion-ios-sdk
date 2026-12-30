@@ -86,15 +86,15 @@ struct StoredRequest: Codable, Equatable {
         return key != nil && dedupKey == key
     }
 
-    var reportedPurchase: (originalId: String, date: Date?)? {
-        guard operation != .history, let transactionId, let body,
+    var reportedPurchase: (originalId: String?, date: Date?)? {
+        guard let transactionId, let body,
               let payload = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
               payload["platform"] as? String == "app_store",
               let store = payload["store_data"] as? [String: Any],
-              store["transaction_id"] as? String == transactionId,
-              let original = store["original_transaction_id"] as? String, !original.isEmpty else { return nil }
+              store["transaction_id"] as? String == transactionId else { return nil }
+        let original = store["original_transaction_id"] as? String ?? ""
         let date = (payload["purchased_at"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) }
-        return (original, date)
+        return (original.isEmpty ? nil : original, date)
     }
 
     var isPurchaseReport: Bool {

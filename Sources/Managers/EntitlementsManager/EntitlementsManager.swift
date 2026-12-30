@@ -761,7 +761,7 @@ struct TransactionAccess {
             }
         }
 
-        mutating func remember(_ id: String, transaction: Qonversion.Transaction? = nil) {
+        mutating func remember(_ id: String, transaction: Qonversion.Transaction? = nil, purchaseDate: Date? = nil) {
             if transaction?.storeProductType == .autoRenewable, let date = transaction?.purchaseDate {
                 if subscriptionDates == nil { subscriptionDates = [:] }
                 subscriptionDates?[id] = date.timeIntervalSince1970
@@ -775,7 +775,7 @@ struct TransactionAccess {
                 // Keep FIFO unless an older purchase would evict a newer
                 // subscription. Always leave room for the incoming verdict.
                 var index = 0
-                if let date = transaction?.purchaseDate?.timeIntervalSince1970, let dates = subscriptionDates {
+                if let date = (transaction?.purchaseDate ?? purchaseDate)?.timeIntervalSince1970, let dates = subscriptionDates {
                     for i in recent.dropLast().indices {
                         guard let time = dates[recent[i]], time >= date else { index = i; break }
                         if time < (dates[recent[index]] ?? time) { index = i }
@@ -921,12 +921,12 @@ struct TransactionAccess {
 
     /// History can settle an unclaimed transaction for offline use, but
     /// cannot transfer it, clear a refusal or acknowledge a pending payment.
-    func recordHistory(_ id: String, reportedBy userId: String, transaction: Qonversion.Transaction? = nil) throws {
+    func recordHistory(_ id: String, reportedBy userId: String, transaction: Qonversion.Transaction? = nil, purchaseDate: Date? = nil) throws {
         try Self.lock.withLock {
             var state = read()
             guard !state.excludes(id, userId: userId),
                   state.throttledUsers?[id]?.contains(userId) != true else { return }
-            state.remember(id, transaction: transaction)
+            state.remember(id, transaction: transaction, purchaseDate: purchaseDate)
             state.owners[id] = userId
             state.queued.remove(id)
             try write(state)
@@ -944,7 +944,7 @@ struct TransactionAccess {
             switch result {
             case .blocked(let revision):
                 guard state.revision(transactionId) == revision else { return }
-                state.remember(transactionId)
+                state.remember(transactionId, purchaseDate: purchaseDate)
                 if state.blockedUsers == nil { state.blockedUsers = [:] }
                 state.blockedUsers?[transactionId, default: []].insert(userId)
                 state.recordRefusal(transactionId)
@@ -956,7 +956,7 @@ struct TransactionAccess {
                 } else if let owner = state.owners[transactionId], owner != userId {
                     return
                 }
-                state.remember(transactionId)
+                state.remember(transactionId, purchaseDate: purchaseDate)
                 state.queued.remove(transactionId)
                 let owner = ownerId.flatMap { $0.isEmpty ? nil : $0 } ?? userId
                 if let original = restoredOriginalId ?? paymentOriginalId, original != transactionId,
@@ -970,7 +970,7 @@ struct TransactionAccess {
             case .rejected(let revision):
                 guard state.revision(transactionId) == revision else { return }
                 guard state.owners[transactionId] == nil || state.owners[transactionId] == userId else { return }
-                state.remember(transactionId)
+                state.remember(transactionId, purchaseDate: purchaseDate)
                 state.queued.remove(transactionId)
                 state.owners[transactionId] = userId
                 state.denials.insert(transactionId)
