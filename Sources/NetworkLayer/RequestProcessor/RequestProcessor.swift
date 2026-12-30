@@ -277,7 +277,11 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                         // A previous UID has no claim, or lost its claim while
                         // awaiting HTTP. Its durable outcome is independent of
                         // the current user's StoreKit callbacks.
-                        if let id = stored.transactionId, let userId = stored.purchaseUserId {
+                        // An acknowledged older payment still needs a durable owner
+                        // before removing its only queued copy during migration.
+                        let paymentId = accepted && stored.operation == .payment
+                            ? stored.archivedTransactionId : stored.transactionId
+                        if let id = paymentId, let userId = stored.purchaseUserId {
                             if accepted && stored.operation == .history {
                                 try self.transactionAccess?.recordHistory(id, reportedBy: userId)
                             } else {

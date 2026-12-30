@@ -527,19 +527,28 @@ struct LegacyPurchaseReportMigration {
         "qonversion.keys.legacyPurchaseReports.\(apiKey.utf8.count).\(apiKey).\(userId)"
     }
 
-    @discardableResult
-    func stage(store: StoreKitFacadeInterface, service: PurchasesServiceInterface, queue: RequestsStorageInterface,
-               access: TransactionAccess, gate: TransactionReportsGate,
-               queuedPayments: Set<String> = [], alreadyHandled: (String, String) -> Bool = { _, _ in false }) async -> [String: String] {
+    struct PendingPayment {
+        let userId: String
+        let originalId: String
+        let product: String
+        let options: Qonversion.PurchaseOptions?
+        let stagedKey: String
+
+        func matches(_ transaction: Qonversion.Transaction) -> Bool {
+            transaction.revocationDate == nil && transaction.jws?.isEmpty == false
+                && transaction.originalId == originalId && transaction.productId == product
+        }
+    }
+
+    func pendingPayments(queuedPayments: Set<String> = []) -> [String: PendingPayment] {
         guard !apiKey.isEmpty, !userId.isEmpty else { return [:] }
         // One StoreKit scan for both owners. Conflicting archived UIDs cannot
         // establish ownership, even if the product and signed IDs match.
         // The mirror belongs to the active account, even when it contains
         // earlier purchases. Check the owning suite once, then each request.
         let archives = sources
-        var pending: [String: (owner: Self, matches: [Purchase])] = [:]
+        var pending: [String: PendingPayment] = [:]
         var conflicts = Set<String>()
-        var staged: [String: Set<String>] = [:]
         for owner in owners {
             let uid = owner.userId
             let transferred = Set(host.stringArray(forKey: owner.stagedKey) ?? [])
@@ -548,50 +557,60 @@ struct LegacyPurchaseReportMigration {
             // The Swift queue already owns delivery. Persist this before waiting
             // for history, which may omit a finished purchase on the first launch.
             let handled = transferred.union(queuedPayments.intersection(byID.keys))
-            staged[uid] = handled
             if handled != transferred { host.set(handled.sorted(), forKey: owner.stagedKey) }
             for (id, matches) in byID {
-                if handled.contains(id) || pending[id] != nil {
+                guard !handled.contains(id), pending[id] == nil, let first = matches.first,
+                      matches.allSatisfy({ $0.original_transaction_id == first.original_transaction_id && $0.product == first.product })
+                else {
                     conflicts.insert(id)
-                } else {
-                    pending[id] = (owner, matches)
+                    continue
                 }
+                pending[id] = PendingPayment(userId: uid, originalId: first.original_transaction_id,
+                                             product: first.product, options: Purchase.options(from: matches), stagedKey: owner.stagedKey)
             }
         }
         for id in conflicts { pending[id] = nil }
+        return pending
+    }
+
+    @discardableResult
+    func stage(store: StoreKitFacadeInterface, service: PurchasesServiceInterface, queue: RequestsStorageInterface,
+               access: TransactionAccess, gate: TransactionReportsGate, prepared: [String: PendingPayment]? = nil,
+               alreadyHandled: (String, String) -> Bool = { _, _ in false }) async -> [String: String] {
+        let pending = prepared ?? pendingPayments()
         guard !pending.isEmpty, let history = try? await store.historicalData().verified else { return [:] }
 
+        var staged = Dictionary(uniqueKeysWithValues: owners.map { ($0.userId, Set(host.stringArray(forKey: $0.stagedKey) ?? [])) })
         var added: [String: String] = [:]
         for transaction in history {
-            guard let id = transaction.id, let (owner, matches) = pending[id],
-                  staged[owner.userId]?.contains(id) == false, transaction.revocationDate == nil,
-                  transaction.jws?.isEmpty == false,
-                  matches.allSatisfy({ transaction.originalId == $0.original_transaction_id && transaction.productId == $0.product })
-            else { continue }
-            let userId = owner.userId
+            guard let id = transaction.id, let payment = pending[id], payment.matches(transaction),
+                  staged[payment.userId]?.contains(id) == false else { continue }
+            let userId = payment.userId
             // A concurrent restore, listener or launch sweep can decide the
             // next entry while this loop is staging the previous one.
             guard !access.snapshot().excludes(id, userId: userId) else { continue }
 
             // Replay or the unfinished sweep may have delivered the purchase
             // while history was suspended. A live failure may have queued it.
-            func isQueued() -> Bool {
-                queue.fetchRequests().contains {
-                    $0.operation == .payment && $0.transactionId == id && $0.purchaseUserId == userId
-                }
+            // The queue may now hold another owner's older payment with
+            // the transaction ID only in its exact endpoint-based dedup key.
+            let hasPayment = queue.fetchRequests().contains {
+                $0.operation == .payment && $0.archivedTransactionId == id
             }
-            if !alreadyHandled(userId, id) && !isQueued() {
+            if !alreadyHandled(userId, id) && !hasPayment {
                 var queued = false
                 let accepted = gate.acceptedDuringTransfer(id, userId: userId) {
-                    service.enqueueForUserCreation(transaction, userId: userId, options: Purchase.options(from: matches),
+                    service.enqueueForUserCreation(transaction, userId: userId, options: payment.options,
                                                    trigger: .handleStoreKit2Transactions)
-                    queued = isQueued()
+                    queued = queue.fetchRequests().contains {
+                        $0.operation == .payment && $0.transactionId == id && $0.purchaseUserId == userId
+                    }
                 }
                 guard queued || accepted else { continue }
                 if queued { added[id] = userId }
             }
             staged[userId]?.insert(id)
-            host.set(staged[userId]?.sorted(), forKey: owner.stagedKey)
+            host.set(staged[userId]?.sorted(), forKey: payment.stagedKey)
         }
         return added
     }

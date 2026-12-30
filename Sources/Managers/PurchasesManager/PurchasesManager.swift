@@ -1010,7 +1010,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                 }
                 // A stored report belongs to its original SDK user. A host
                 // handoff is not an explicit restore or ownership transfer.
-                if let owner = transactionAccess.owner(of: id), owner != userId {
+                if let owner = transactionAccess.owner(of: id) ?? reportsGate.legacyOwner(of: transaction), owner != userId {
                     reportsGate.release(taken)
                     allReported = false
                     continue
@@ -1231,7 +1231,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
         guard !userId.isEmpty, let id = transaction.id, !id.isEmpty,
               !isRejectedTransaction(id), !transactionAccess.snapshot().blocksReport(id, userId: userId),
               transaction.revocationDate == nil else { return }
-        if let owner = transactionAccess.owner(of: id), owner != userId { return }
+        if let owner = transactionAccess.owner(of: id) ?? reportsGate.legacyOwner(of: transaction), owner != userId { return }
 
         let options = isPurchasing(transaction.productId) ? nil : reportOptions(for: transaction)
         purchasesService.enqueueForUserCreation(transaction, userId: userId, options: options, trigger: trigger)
@@ -1335,7 +1335,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             return
         }
         if let claim, let id = transaction.id,
-           let owner = transactionAccess.owner(of: id), owner != reportUserId {
+           let owner = transactionAccess.owner(of: id) ?? reportsGate.legacyOwner(of: transaction), owner != reportUserId {
             // Neither post nor deliver a replay that belongs to a different account.
             reportsGate.release(claim)
             return

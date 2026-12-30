@@ -69,6 +69,20 @@ final class TransactionReportsGate: @unchecked Sendable {
     private var session = 0
     private var paymentRetries: [UUID: Task<Void, Never>] = [:]
 
+    // Unlike a live claim, this evidence belongs to the archive and survives
+    // account switches. A recorded owner or an explicit restore takes priority.
+    private var legacyPayments: [String: LegacyPurchaseReportMigration.PendingPayment] = [:]
+
+    func registerLegacyPayments(_ payments: [String: LegacyPurchaseReportMigration.PendingPayment]) {
+        lock.withLock { legacyPayments = payments }
+    }
+
+    func legacyOwner(of transaction: Qonversion.Transaction) -> String? {
+        guard let id = transaction.id, let payment = lock.withLock({ legacyPayments[id] }),
+              payment.matches(transaction) else { return nil }
+        return payment.userId
+    }
+
     // A throttled payment must outlive the launch pass but not a user reset.
     func schedulePaymentRetry(in expectedSession: Int, run: @escaping @Sendable () async -> Void) {
         lock.withLock {

@@ -143,7 +143,7 @@ final class LegacyPurchaseReplayTests: XCTestCase {
         defaults.set("buyer", forKey: "com.qonversion.keys.originalUserID")
         defaults.set(try archive(["shared", "delayed", "other"]), forKey: archiveKey)
         let store = MockStoreKit2Wrapper()
-        store.fetchAllResult = [verifiedPurchase("shared"), verifiedPurchase("other")]
+        store.fetchAllResult = [verifiedPurchase("shared")]
         let network = StubNetworkProvider()
         let activePath = "/v4/users/identified/purchases"
         network.stub("POST", activePath, body: #"{"user_id":"identified"}"#)
@@ -157,10 +157,114 @@ final class LegacyPurchaseReplayTests: XCTestCase {
                                        body: body, dedupKey: "createPurchase-identified-" + id))
         }
         await first.replayStoredRequests()?.value
+        let journal = TransactionAccess(localStorage: first.servicesAssembly.miscAssembly.localStorage())
+        XCTAssertEqual(journal.owner(of: "shared"), "identified")
+        XCTAssertEqual(journal.owner(of: "delayed"), "identified")
+        // Simulate losing the archive transfer marker after the old Swift
+        // queue was acknowledged. The recorded owner must still protect it.
+        let marker = "qonversion.keys.legacyPurchaseReports.7.project.buyer"
+        XCTAssertEqual(defaults.stringArray(forKey: marker), ["delayed", "shared"])
+        defaults.removeObject(forKey: marker)
         store.fetchAllResult = ["shared", "delayed", "other"].map(verifiedPurchase)
         await launch(store: store, network: network).replayStoredRequests()?.value
         XCTAssertEqual(network.recordedRequests("POST", activePath).count, 3)
         XCTAssertEqual(try receipts(network), ["verified-other"])
+    }
+
+    func testOlderPaymentQueuedWhileHistoryIsParkedKeepsItsOwnEndpoint() async throws {
+        defaults.set("identified", forKey: LegacyDefaults.userIdKey)
+        defaults.set("buyer", forKey: "com.qonversion.keys.originalUserID")
+        defaults.set(try archive(["shared", "new"]), forKey: archiveKey)
+        let store = ParkedHistory()
+        let network = StubNetworkProvider()
+        let active = "/v4/users/identified/purchases"
+        network.stub("POST", active, body: #"{"user_id":"identified"}"#)
+        network.stub("POST", path, body: #"{"user_id":"buyer"}"#)
+        network.stub("POST", "/v4/users", body: #"{"id":"buyer","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+        let assembly = launch(store: store, network: network)
+        let queue = assembly.servicesAssembly.miscAssembly.requestsStorage()
+        let replay = assembly.replayStoredRequests()
+        defer { store.history.open() }
+        try await store.history.requireArrivals()
+        let legacy = StoredRequest(url: "https://api.invalid" + active, method: "POST", body: nil,
+                                   dedupKey: "createPurchase-identified-shared")
+        queue.append(legacy)
+        store.history.open()
+        try await requireReplayCompletion(replay)
+        XCTAssertEqual(try receipts(network), ["verified-new"])
+        XCTAssertEqual(queue.fetchRequests(), [legacy])
+        await launch(store: store, network: network).replayStoredRequests()?.value
+        XCTAssertEqual(network.recordedRequests("POST", active).count, 1)
+        XCTAssertEqual(try receipts(network), ["verified-new"])
+        XCTAssertTrue(queue.fetchRequests().isEmpty)
+    }
+
+    func testOriginalArchiveKeepsOwnershipAcrossUnfinishedSweep() async throws {
+        try await checkOverlappingSweep(status: 200)
+    }
+
+    func testOriginalArchiveKeepsOwnershipAcrossUnfinishedSweepAndRetryableFailure() async throws {
+        try await checkOverlappingSweep(status: 503)
+    }
+
+    func testOriginalArchiveProtectsOnlyExactProofWhenUserCreationFails() async throws {
+        defaults.set("identified", forKey: LegacyDefaults.userIdKey)
+        defaults.set("buyer", forKey: "com.qonversion.keys.originalUserID")
+        defaults.set(try archive(["shared"]), forKey: archiveKey)
+        let store = ParkedHistory()
+        let network = StubNetworkProvider()
+        network.stub("POST", "/v4/users", status: 503)
+        let assembly = launch(store: store, network: network)
+        let misc = assembly.servicesAssembly.miscAssembly
+        let replay = assembly.replayStoredRequests()
+        defer { store.history.open() }
+        try await store.history.requireArrivals()
+        let gate = misc.transactionReportsGate()
+        XCTAssertEqual(gate.legacyOwner(of: verifiedPurchase("shared")), "buyer")
+        XCTAssertNil(gate.legacyOwner(of: verifiedPurchase("other")))
+        XCTAssertNil(gate.legacyOwner(of: .init(id: "shared", originalId: "other", productId: "coins", jws: "verified")))
+        XCTAssertNil(gate.legacyOwner(of: .init(id: "shared", originalId: "shared", productId: "other", jws: "verified")))
+        XCTAssertNil(gate.legacyOwner(of: .init(id: "shared", originalId: "shared", productId: "coins", jws: "")))
+        await assembly.purchasesManager().processUnfinishedTransactions()
+        XCTAssertTrue(misc.requestsStorage().fetchRequests().compactMap(\.purchaseUserId).isEmpty)
+        store.history.open()
+        try await requireReplayCompletion(replay)
+        XCTAssertEqual(misc.requestsStorage().fetchRequests().compactMap(\.purchaseUserId), ["buyer"])
+    }
+
+    private func checkOverlappingSweep(status: Int) async throws {
+        defaults.set("identified", forKey: LegacyDefaults.userIdKey)
+        defaults.set("buyer", forKey: "com.qonversion.keys.originalUserID")
+        defaults.set(try archive(["shared"]), forKey: archiveKey)
+        let store = ParkedHistory()
+        let response = CacheTestGate()
+        let network = StubNetworkProvider()
+        let active = "/v4/users/identified/purchases"
+        network.stub("POST", "/v4/users", body: #"{"id":"identified","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+        network.stub("POST", path, status: status, body: #"{"user_id":"buyer"}"#) { _ in await response.wait() }
+        network.stub("POST", active, body: #"{"user_id":"identified"}"#)
+        network.stub("GET", "/v4/users/identified/entitlements", body: #"{"object":"list","data":[]}"#)
+        let assembly = launch(store: store, network: network)
+        let misc = assembly.servicesAssembly.miscAssembly
+        let replay = assembly.replayStoredRequests()
+        defer { store.history.open(); response.open() }
+        try await store.history.requireArrivals()
+        await assembly.purchasesManager().processUnfinishedTransactions()
+        let handed = await assembly.purchasesManager().handle(transactions: [verifiedPurchase("shared")])
+        XCTAssertFalse(handed)
+        XCTAssertTrue(network.recordedRequests("POST", active).isEmpty)
+        store.history.open()
+        try await response.requireArrivals()
+        await assembly.purchasesManager().processUnfinishedTransactions()
+        response.open()
+        try await requireReplayCompletion(replay)
+        XCTAssertEqual(misc.requestsStorage().fetchRequests().compactMap(\.purchaseUserId), status == 503 ? ["buyer"] : [])
+        XCTAssertEqual(TransactionAccess(localStorage: misc.localStorage()).owner(of: "shared"), "buyer")
+        network.stub("POST", path, body: #"{"user_id":"buyer"}"#)
+        await launch(store: store, network: network).replayStoredRequests()?.value
+        XCTAssertTrue(network.recordedRequests("POST", active).isEmpty)
+        XCTAssertEqual(try receipts(network), Array(repeating: "verified-shared", count: status == 503 ? 2 : 1))
+        XCTAssertTrue(misc.requestsStorage().fetchRequests().isEmpty)
     }
 
     func testOriginalUsersQueuedAndLivePaymentsAreNotRepeatedAcrossLogoutDuringHistory() async throws {

@@ -205,7 +205,7 @@ final class DefaultSuiteMigration {
         return destination.data(forKey: key) == result
     }
 
-    struct ReportIdentity: Hashable {
+    private struct ReportIdentity: Hashable {
         let user: String
         let transaction: String
         // Match live queue deduplication: a restore or history report cannot
@@ -216,15 +216,8 @@ final class DefaultSuiteMigration {
             guard let uid = request.purchaseUserId else { return nil }
             user = uid
             operation = request.operation
-            if let id = request.transactionId, !id.isEmpty {
-                transaction = id
-            } else {
-                // Older Swift queues only carry the ID in the dedup key.
-                // Match the exact endpoint UID before removing that prefix.
-                let prefix = "createPurchase-\(uid)-"
-                guard let key = request.dedupKey, key.hasPrefix(prefix), key != prefix else { return nil }
-                transaction = String(key.dropFirst(prefix.count))
-            }
+            guard let id = request.archivedTransactionId else { return nil }
+            transaction = id
         }
     }
 

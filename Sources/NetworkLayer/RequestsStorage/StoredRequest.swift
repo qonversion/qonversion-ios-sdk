@@ -63,6 +63,16 @@ struct StoredRequest: Codable, Equatable {
 
     var operation: Operation { Operation(trigger: trigger) }
 
+    /// Older Swift queues encoded the transaction ID only in the dedup key.
+    /// Strip the exact endpoint UID, since either ID may contain a hyphen.
+    var archivedTransactionId: String? {
+        if let transactionId, !transactionId.isEmpty { return transactionId }
+        guard let uid = purchaseUserId, let dedupKey else { return nil }
+        let prefix = "createPurchase-\(uid)-"
+        guard dedupKey.hasPrefix(prefix), dedupKey != prefix else { return nil }
+        return String(dedupKey.dropFirst(prefix.count))
+    }
+
     func matchesPayment(uid: String, id: String, key: String?, trigger: RequestTrigger?) -> Bool {
         guard purchaseUserId == uid, operation == Operation(trigger: trigger?.rawValue) else { return false }
         if let transactionId { return transactionId == id }
