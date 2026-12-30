@@ -87,6 +87,8 @@ final class DefaultSuiteMigrationTests: XCTestCase {
             let keys = SDKStorageKeys.defaultSuiteMigrationKeys(currentApiKey: "project", standardDefaults: source)
             DefaultSuiteMigration(source: source, destination: destination)
                 .move(keys: keys, legacyProject: "project", internalConfig: config)
+            let misc = MiscAssembly(apiKey: "project", userDefaults: destination, internalConfig: config)
+            _ = ApiKeyChangeCleaner(localStorage: storage, logger: misc.loggerWrapper()).run(apiKey: "project")
             _ = UserService(requestProcessor: MockRequestProcessor(), localStorage: storage, internalConfig: config, legacyDefaults: nil)
             return config
         }
@@ -103,6 +105,31 @@ final class DefaultSuiteMigrationTests: XCTestCase {
         XCTAssertTrue(destination.bool(forKey: LegacyDefaults.migrationCompleteKey))
         XCTAssertEqual(destination.string(forKey: UserServiceStorageKeys.originalUserIdKey.rawValue), "anonymous")
         XCTAssertEqual(destination.string(forKey: UserServiceStorageKeys.externalIdentityKey.rawValue), "account")
+    }
+
+    func testSameBuyerAfterFailedIdentityTransferCanResumeMatchingArchives() throws {
+        let suite = "migration-pending-" + UUID().uuidString
+        let target = try XCTUnwrap(ObservedDefaults(suiteName: suite))
+        defer { target.removePersistentDomain(forName: suite) }
+        let mapping = "com.qonversion.keys.products.permissions.relation"
+        let data = try NSKeyedArchiver.archivedData(withRootObject: ["pro": ["vip"]], requiringSecureCoding: false)
+        source.set("buyer", forKey: LegacyDefaults.userIdKey)
+        source.set(data, forKey: mapping)
+        let archive = try NSKeyedArchiver.archivedData(withRootObject: [NSURLRequest](), requiringSecureCoding: false)
+        source.set(archive, forKey: LegacyPurchaseReportMigration.keyed)
+        let keys = SDKStorageKeys.defaultSuiteMigrationKeys(currentApiKey: "project", standardDefaults: source)
+        let migration = DefaultSuiteMigration(source: source, destination: target)
+        target.droppedWriteKey = LegacyDefaults.userIdKey
+        migration.move(keys: keys, legacyProject: "project", internalConfig: InternalConfig(userId: ""))
+        XCTAssertNotNil(target.dictionary(forKey: "qonversion.keys.legacyArchiveRetry"))
+        target.droppedWriteKey = nil
+        target.set("project", forKey: SDKStorageKeys.apiKey)
+        target.set("buyer", forKey: UserServiceStorageKeys.userIdKey.rawValue)
+        target.set("buyer", forKey: UserServiceStorageKeys.originalUserIdKey.rawValue)
+        target.set(true, forKey: LegacyDefaults.migrationCompleteKey)
+        migration.move(keys: keys, legacyProject: "project")
+        XCTAssertEqual(target.data(forKey: mapping), data)
+        XCTAssertNil(target.dictionary(forKey: "qonversion.keys.legacyArchiveRetry"))
     }
 
     func testInterruptedCacheCopyBeforeAccountAdoption() throws {

@@ -47,6 +47,11 @@ final class DefaultSuiteMigration {
                 identityKeys.append(LegacyDefaults.userIdKey)
             }
             for identityKey in identityKeys {
+                // The cleaner records the current project on first launch.
+                // A 6.x source normally has no Swift project key.
+                if identityKey == SDKStorageKeys.apiKey, keys.contains(LegacyDefaults.userIdKey),
+                   let legacyProject, destination.string(forKey: identityKey) == legacyProject,
+                   source.object(forKey: identityKey) == nil { continue }
                 if let current = destination.string(forKey: identityKey),
                    current != source.string(forKey: identityKey) {
                     if identityKey == UserServiceStorageKeys.userIdKey.rawValue {
@@ -95,6 +100,16 @@ final class DefaultSuiteMigration {
                            let uid = source.string(forKey: LegacyDefaults.userIdKey), !uid.isEmpty {
                             let original = source.string(forKey: "com.qonversion.keys.originalUserID") ?? ""
                             let external = source.string(forKey: "com.qonversion.keys.identityUserID")
+                            // A same-UID identify may close adoption before
+                            // the next launch. Retain the exact source fingerprints.
+                            retryLegacyCaches(keys: keys, project: legacyProject, uid: uid, mode: .recordFailure)
+                            let keyed = source.data(forKey: LegacyPurchaseReportMigration.keyed)
+                            let mixed = source.data(forKey: LegacyPurchaseReportMigration.mixed)
+                            if keyed != nil || mixed != nil {
+                                LegacyPurchaseReportMigration(host: destination, mirror: nil, apiKey: legacyProject,
+                                                              userId: uid, originalUserId: original.isEmpty ? nil : original)
+                                    .recordFailure(keyed: keyed, mixed: mixed)
+                            }
                             internalConfig?.pendingLegacyAccount = (uid, original.isEmpty ? uid : original, external)
                         }
                         if key == LegacyPurchaseReportMigration.keyed {
