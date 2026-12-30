@@ -61,9 +61,38 @@ final class LegacyPurchaseReplayTests: XCTestCase {
         let next = launch(store: store, network: network)
         await next.replayStoredRequests()?.value
         XCTAssertEqual(next.servicesAssembly.miscAssembly.internalConfig.userId, "third")
+        store.fetchUnfinishedResult = store.fetchAllResult
+        await next.purchasesManager().processUnfinishedTransactions()
+        let later = launch(store: store, network: network)
+        await later.replayStoredRequests()?.value
+        await later.purchasesManager().processUnfinishedTransactions()
+        let handed = await later.purchasesManager().handle(transactions: store.fetchAllResult)
+        XCTAssertFalse(handed)
+        XCTAssertTrue(network.recordedRequests("POST", "/v4/users/third/purchases").isEmpty)
         XCTAssertEqual(network.recordedRequests("POST", "/v4/users/identified/purchases").count, 1)
         XCTAssertEqual(try receipts(network), ["verified-shared"])
         XCTAssertNil(TransactionAccess(localStorage: next.servicesAssembly.miscAssembly.localStorage()).owner(of: "shared"))
+    }
+
+    func testDualArchiveRestoreRequiredBlocksSubsequentSweepOnlyForThatUID() async throws {
+        let network = try seedSharedArchive()
+        network.stub("POST", "/v4/users/identified/purchases", status: 422,
+                     body: #"{"error":{"code":"restore_required","type":"logical","message":"Explicit restore required"}}"#)
+        let store = MockStoreKit2Wrapper()
+        store.fetchAllResult = [verifiedPurchase("shared")]
+        store.fetchUnfinishedResult = store.fetchAllResult
+        let assembly = launch(store: store, network: network)
+        await assembly.replayStoredRequests()?.value
+        let state = TransactionAccess(localStorage: assembly.servicesAssembly.miscAssembly.localStorage()).snapshot()
+        XCTAssertTrue(state.blocksReport("shared", userId: "identified"))
+        XCTAssertFalse(state.excludes("shared", userId: "buyer"))
+        await assembly.purchasesManager().processUnfinishedTransactions()
+        XCTAssertEqual(network.recordedRequests("POST", "/v4/users/identified/purchases").count, 1)
+        XCTAssertEqual(try receipts(network), ["verified-shared"])
+    }
+
+    func testDualArchiveAfterTerminalLiveFailure() async throws {
+        try await checkEarlySweep(status: 422, code: "conflicting_purchase_found")
     }
 
     func testDualArchiveAndUnfinishedSweepShareOneActiveReport() async throws {
@@ -90,10 +119,10 @@ final class LegacyPurchaseReplayTests: XCTestCase {
         try await checkEarlySweep(status: 422)
     }
 
-    private func checkEarlySweep(status: Int) async throws {
+    private func checkEarlySweep(status: Int, code: String = "restore_required") async throws {
         let network = try seedSharedArchive()
         let body = status == 422
-            ? #"{"error":{"code":"restore_required","type":"logical","message":"Explicit restore required"}}"#
+            ? #"{"error":{"code":"\#(code)","type":"logical","message":"Explicit restore required"}}"#
             : #"{"user_id":"identified"}"#
         network.stub("POST", "/v4/users/identified/purchases", status: status, body: body)
         let store = ParkedHistory()

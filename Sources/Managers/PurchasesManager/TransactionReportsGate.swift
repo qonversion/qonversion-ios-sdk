@@ -71,10 +71,23 @@ final class TransactionReportsGate: @unchecked Sendable {
 
     // Unlike a live claim, this evidence belongs to the archive and survives
     // account switches. A recorded owner or an explicit restore takes priority.
+    private var sharedPayments: LegacyPurchaseReportMigration.Payments = [:]
     private var legacyPayments: [String: LegacyPurchaseReportMigration.PendingPayment] = [:]
 
     func registerLegacyPayments(_ payments: [String: LegacyPurchaseReportMigration.PendingPayment]) {
         lock.withLock { legacyPayments = payments }
+    }
+
+    // A validated pair restricts automatic reporting even after both archive
+    // entries were staged. Only the server can select an owner.
+    func registerSharedPayments(_ payments: LegacyPurchaseReportMigration.Payments) {
+        lock.withLock { sharedPayments = payments }
+    }
+
+    func sharedUsers(for transaction: Qonversion.Transaction) -> Set<String>? {
+        guard let id = transaction.id, let payments = lock.withLock({ sharedPayments[id] }),
+              payments.allSatisfy({ $0.matches(transaction) }) else { return nil }
+        return Set(payments.map(\.userId))
     }
 
     func legacyOwner(of transaction: Qonversion.Transaction) -> String? {

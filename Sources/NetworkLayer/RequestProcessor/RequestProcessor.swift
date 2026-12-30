@@ -197,7 +197,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                         continue
                     }
                 }
-                let revision = state?.revision(stored.ownershipTransactionId) ?? 0
+                let revision = state?.revision(stored.ownershipTransactionId ?? stored.transactionId) ?? 0
                 if stored.operation != .restore, let id = stored.ownershipTransactionId, let uid = stored.purchaseUserId,
                    state?.blocksReport(id, userId: uid) == true {
                     self.requestsStorage.remove(stored)
@@ -278,6 +278,10 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                         // A previous UID has no claim, or lost its claim while
                         // awaiting HTTP. Its durable outcome is independent of
                         // the current user's StoreKit callbacks.
+                        if stored.legacyReportOnly, rejected, let id = stored.transactionId, let uid = stored.purchaseUserId {
+                            // A refusal applies only to this archived UID.
+                            try self.transactionAccess?.recordReplay(id, reportedBy: uid, result: .blocked(since: revision))
+                        }
                         if let id = stored.ownershipTransactionId, let userId = stored.purchaseUserId {
                             if accepted && stored.operation == .history {
                                 try self.transactionAccess?.recordHistory(id, reportedBy: userId)

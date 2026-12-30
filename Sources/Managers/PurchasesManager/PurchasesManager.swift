@@ -272,6 +272,18 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             return
         }
         guard error.blocksAutomaticPurchaseReport else { return }
+        blockReport(id, userId: userId, since: revision)
+    }
+
+    private func recordAutomaticRefusal(_ transaction: Qonversion.Transaction, id: String, userId: String, session: Int, since revision: Int) {
+        if reportsGate.sharedUsers(for: transaction) != nil {
+            blockReport(id, userId: userId, since: revision)
+        } else {
+            recordReportRefusal(id, userId: userId, session: session, since: revision)
+        }
+    }
+
+    private func blockReport(_ id: String, userId: String, since revision: Int) {
         do {
             try transactionAccess.recordReplay(id, reportedBy: userId, result: .blocked(since: revision))
         } catch {
@@ -1010,7 +1022,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                 }
                 // A stored report belongs to its original SDK user. A host
                 // handoff is not an explicit restore or ownership transfer.
-                if let owner = transactionAccess.owner(of: id) ?? reportsGate.legacyOwner(of: transaction), owner != userId {
+                if !canReportAutomatically(transaction, id: id, userId: userId) {
                     reportsGate.release(taken)
                     allReported = false
                     continue
@@ -1040,7 +1052,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                     purchaseAssociationsStorage.remove(transactionId: transaction.id)
                 }
                 if error.isUnacceptablePurchase, let id = transaction.id {
-                    recordReportRefusal(id, userId: userId, session: session, since: revision)
+                    recordAutomaticRefusal(transaction, id: id, userId: userId, session: session, since: revision)
                 }
                 guard session == reportsGate.currentSession else {
                     allReported = false
@@ -1227,14 +1239,20 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
 
     /// Only stable transaction IDs can safely be recovered by a later replay.
     /// The signed transaction and attribution travel together with the UID.
+    private func canReportAutomatically(_ transaction: Qonversion.Transaction, id: String, userId: String) -> Bool {
+        if let owner = transactionAccess.owner(of: id) ?? reportsGate.legacyOwner(of: transaction) { return owner == userId }
+        return reportsGate.sharedUsers(for: transaction)?.contains(userId) ?? true
+    }
+
     private func queueBeforeUserCreation(_ transaction: Qonversion.Transaction, userId: String, trigger: RequestTrigger) {
         guard !userId.isEmpty, let id = transaction.id, !id.isEmpty,
               !isRejectedTransaction(id), !transactionAccess.snapshot().blocksReport(id, userId: userId),
               transaction.revocationDate == nil else { return }
-        if let owner = transactionAccess.owner(of: id) ?? reportsGate.legacyOwner(of: transaction), owner != userId { return }
+        if !canReportAutomatically(transaction, id: id, userId: userId) { return }
 
         let options = isPurchasing(transaction.productId) ? nil : reportOptions(for: transaction)
-        purchasesService.enqueueForUserCreation(transaction, userId: userId, options: options, trigger: trigger)
+        purchasesService.enqueueForUserCreation(transaction, userId: userId, options: options, trigger: trigger,
+                                                 legacyReportOnly: reportsGate.sharedUsers(for: transaction) != nil)
     }
 
     func processUnfinishedTransactions() async {
@@ -1335,7 +1353,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             return
         }
         if let claim, let id = transaction.id,
-           let owner = transactionAccess.owner(of: id) ?? reportsGate.legacyOwner(of: transaction), owner != reportUserId {
+           !canReportAutomatically(transaction, id: id, userId: reportUserId) {
             // Neither post nor deliver a replay that belongs to a different account.
             reportsGate.release(claim)
             return
@@ -1366,7 +1384,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                 purchaseAssociationsStorage.remove(transactionId: transaction.id)
             }
             if error.isUnacceptablePurchase, let id = transaction.id {
-                recordReportRefusal(id, userId: reportUserId, session: session, since: revision)
+                recordAutomaticRefusal(transaction, id: id, userId: reportUserId, session: session, since: revision)
             }
             guard session == reportsGate.currentSession else { return }
             if let claim, error.backendStatusCode == 429 {

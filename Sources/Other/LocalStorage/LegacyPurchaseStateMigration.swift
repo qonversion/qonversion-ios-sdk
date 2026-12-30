@@ -551,7 +551,7 @@ struct LegacyPurchaseReportMigration {
 
     private typealias SharedRows = [String: [String: [Purchase]]]
 
-    func pendingPayments(queuedPayments: [StoredRequest] = [], access: TransactionAccess? = nil) -> Payments {
+    func pendingPayments(queuedPayments: [StoredRequest] = [], access: TransactionAccess? = nil, gate: TransactionReportsGate? = nil) -> Payments {
         guard !apiKey.isEmpty, !userId.isEmpty else { return [:] }
         let archives = sources
         var rowsByID = host.data(forKey: sharedKey).flatMap { try? JSONDecoder().decode(SharedRows.self, from: $0) } ?? [:]
@@ -584,6 +584,7 @@ struct LegacyPurchaseReportMigration {
             guard let candidates = pending[id], candidates.count == 2 else { return false }
             return candidates[0].originalId == candidates[1].originalId && candidates[0].product == candidates[1].product
         }
+        gate?.registerSharedPayments(pending.filter { pairs[$0.key] != nil })
         if pairs != previousPairs, let data = try? JSONEncoder().encode(pairs) { host.set(data, forKey: sharedKey) }
 
         // Record queued payments before waiting for StoreKit. Keep both candidates
@@ -607,7 +608,7 @@ struct LegacyPurchaseReportMigration {
     func stage(store: StoreKitFacadeInterface, service: PurchasesServiceInterface, queue: RequestsStorageInterface,
                access: TransactionAccess, gate: TransactionReportsGate, prepared: Payments? = nil,
                alreadyHandled: (String, String) -> Bool = { _, _ in false }) async -> [String: Set<String>] {
-        let pending = prepared ?? pendingPayments(access: access)
+        let pending = prepared ?? pendingPayments(access: access, gate: gate)
         guard !pending.isEmpty, let history = try? await store.historicalData().verified else { return [:] }
 
         var staged: [String: Set<String>] = [:]
