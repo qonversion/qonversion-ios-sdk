@@ -73,6 +73,65 @@ final class DefaultSuiteMigrationTests: XCTestCase {
         for key in keys { XCTAssertNil(source.object(forKey: key)) }
     }
 
+    func testRefusedLegacyCacheCopyRetriesAfterAccountAdoptionWithoutAMirror() throws {
+        let grants = "com.qonversion.keys.entitlements"
+        let mapping = "com.qonversion.keys.products.permissions.relation"
+        let clock = "com.qonversion.keys.permissions.timestamp"
+        let archiver = NSKeyedArchiver(requiringSecureCoding: false)
+        archiver.setClassName("QONEntitlement", for: LegacyArchivedEntitlement.self)
+        archiver.encode(["vip": LegacyArchivedEntitlement(entitlementID: "vip")], forKey: NSKeyedArchiveRootObjectKey)
+        archiver.finishEncoding()
+        for failed in [grants, clock, mapping] {
+            let suite = "migration-cache-" + UUID().uuidString
+            let observed = try XCTUnwrap(ObservedDefaults(suiteName: suite))
+            defer { observed.removePersistentDomain(forName: suite) }
+            let source = TestDefaults.makeIsolated()
+            source.set("buyer", forKey: LegacyDefaults.userIdKey)
+            source.set(archiver.encodedData, forKey: grants)
+            source.set(123.5, forKey: clock)
+            source.set(try NSKeyedArchiver.archivedData(withRootObject: ["coins": ["vip"]], requiringSecureCoding: false), forKey: mapping)
+            let keys = SDKStorageKeys.defaultSuiteMigrationKeys(currentApiKey: "project", standardDefaults: source)
+            let migration = DefaultSuiteMigration(source: source, destination: observed)
+            func launch() -> LocalStorage {
+                migration.move(keys: keys, legacyProject: "project")
+                let misc = MiscAssembly(apiKey: "project", userDefaults: observed, internalConfig: InternalConfig(userId: ""))
+                let services = ServicesAssembly(apiKey: "project", miscAssembly: misc, legacyDefaults: nil)
+                misc.servicesAssembly = services
+                _ = ApiKeyChangeCleaner(localStorage: misc.localStorage(), logger: misc.loggerWrapper()).run(apiKey: "project")
+                LegacyEntitlementsMigration(localStorage: misc.localStorage(), logger: misc.loggerWrapper(),
+                                            legacyDefaults: nil, hostDefaults: observed).run(apiKey: "project")
+                _ = services.userService()
+                return misc.localStorage()
+            }
+            observed.droppedWriteKey = failed
+            _ = launch()
+            XCTAssertTrue(observed.bool(forKey: LegacyDefaults.migrationCompleteKey))
+            let archive = failed == mapping ? mapping : grants
+            let saved = try XCTUnwrap(source.data(forKey: archive))
+            observed.droppedWriteKey = nil
+            observed.set("different", forKey: UserServiceStorageKeys.userIdKey.rawValue)
+            migration.move(keys: keys, legacyProject: "project")
+            XCTAssertNil(observed.data(forKey: archive))
+            observed.set("buyer", forKey: UserServiceStorageKeys.userIdKey.rawValue)
+            observed.set("different", forKey: SDKStorageKeys.apiKey)
+            migration.move(keys: keys, legacyProject: "different")
+            XCTAssertNil(observed.data(forKey: archive))
+            observed.set("project", forKey: SDKStorageKeys.apiKey)
+            source.set(Data([1, 2, 3]), forKey: archive)
+            migration.move(keys: keys, legacyProject: "project")
+            XCTAssertNil(observed.data(forKey: archive))
+            source.set(saved, forKey: archive)
+            let restored = launch()
+            XCTAssertNil(source.object(forKey: archive))
+            XCTAssertNil(observed.object(forKey: archive))
+            let cache = try restored.object(forKey: "qonversion.keys.entitlements", dataType: [String: Qonversion.Entitlement].self)
+            XCTAssertEqual(cache?["vip"]?.active, true)
+            XCTAssertEqual(restored.double(forKey: "qonversion.keys.entitlementsBackendTimestamp"), 123.5)
+            let relations = try restored.object(forKey: "qonversion.keys.productsPermissions", dataType: [String: [String]].self)
+            XCTAssertEqual(relations, ["coins": ["vip"]])
+        }
+    }
+
     func testDefaultLaunchKeepsTheOriginalAccountWhenAnInterruptedQueueCopyCannotDecode() throws {
         let standard = UserDefaults.standard
         let sdk = QonversionDefaults.resolve(nil)

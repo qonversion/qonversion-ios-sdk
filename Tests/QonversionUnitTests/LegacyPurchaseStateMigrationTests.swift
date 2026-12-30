@@ -510,6 +510,37 @@ final class LegacyPurchaseReportMigrationTests: XCTestCase {
         return row as NSURLRequest
     }
 
+    func testQueuedRestoreDoesNotConsumeArchivedPaymentAttribution() async throws {
+        host.set("buyer", forKey: LegacyDefaults.userIdKey)
+        host.set(try archive(["paid": attributedRequest("paid", contexts: ["spring"], screen: "offer")]), forKey: keyed)
+        let transaction = Qonversion.Transaction(id: "paid", originalId: "paid", productId: "coins", jws: "proof")
+        let wrapper = MockStoreKit2Wrapper()
+        let network = StubNetworkProvider()
+        let path = "/v4/users/buyer/purchases"
+        network.stub("POST", "/v4/users", body: #"{"id":"buyer","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+        network.stub("POST", path, body: #"{"user_id":"buyer"}"#)
+        let assembly = QonversionAssembly(apiKey: "project", userDefaults: host)
+        let services = assembly.servicesAssembly
+        services.storeKitWrapperOverride = wrapper
+        services.networkProviderOverride = network
+        assembly.registerUserChangeObservers()
+        XCTAssertTrue(services.purchasesService().enqueueRestore(transaction, userId: "buyer", options: nil))
+        // Restore finishes before StoreKit returns the archived purchase.
+        await services.requestProcessor().processStoredRequests()?.value
+        XCTAssertEqual(network.recordedRequests("POST", path).count, 1)
+        wrapper.fetchAllResult = [transaction]
+        await assembly.replayStoredRequests()?.value
+        await assembly.replayStoredRequests()?.value
+        let reports = network.recordedRequests("POST", path)
+        XCTAssertEqual(reports.count, 2)
+        XCTAssertEqual(reports.last?.value(forHTTPHeaderField: "Trigger"), RequestTrigger.handleStoreKit2Transactions.rawValue)
+        let data = try XCTUnwrap(reports.last?.httpBody)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(body["context_keys"] as? [String], ["spring"])
+        XCTAssertEqual(body["screen_uid"] as? String, "offer")
+        XCTAssertTrue(services.miscAssembly.requestsStorage().fetchRequests().isEmpty)
+    }
+
     func testArchivedAttributionBelongsToTheExactTransactionAndConflictsDoNotDropPayment() async throws {
         let ids = ["attributed", "plain", "conflict", "malformed"]
         host.set(try archive([

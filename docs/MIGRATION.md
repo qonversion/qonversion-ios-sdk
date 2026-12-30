@@ -70,7 +70,7 @@ Keep the existing external ID on upgrade. The SDK percent-encodes it when buildi
 
 Call `try await Qonversion.shared.identify(newID)` directly to switch accounts, including when the new ID has never signed in. If the current profile already belongs to another account and the server returns `user_already_converted`, the SDK requests a separate profile for the new ID. An existing ID selects its linked profile.
 
-Use `await Qonversion.shared.logout()` when the user explicitly signs out. It restores the installation’s original user ID, which can stay the same if the first sign-in linked a new external ID to that user. If sign-out is in progress, let it complete before the next sign-in. If identification fails, keep the next account's paid features unavailable until identification succeeds.
+Use `await Qonversion.shared.logout()` when the user explicitly signs out. It restores the installation’s original user ID, which can stay the same if the first sign-in linked a new external ID to that user. If sign-out is in progress, let it complete before the next sign-in. If identification fails, keep the next account's paid features unavailable until identification succeeds. A purchase waiting for that call also fails before StoreKit opens. Retry the purchase after you confirm the intended account.
 
 ### Apps that make their own purchases in Analytics mode
 

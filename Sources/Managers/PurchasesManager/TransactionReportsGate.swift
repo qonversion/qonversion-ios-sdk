@@ -63,6 +63,8 @@ final class TransactionReportsGate: @unchecked Sendable {
     private let lock = NSLock()
     private var claims: [String: Claim] = [:]
     private var reportedIds: Set<String> = []
+    // Restore can settle StoreKit without transmitting an archived payment's attribution.
+    private var paymentIds: Set<String> = []
 
     private var replayObserver: ReplayObserver?
     private var pendingObservations: [String: Observation] = [:]
@@ -258,7 +260,7 @@ final class TransactionReportsGate: @unchecked Sendable {
         if claims[id]?.kind == .reservedObservation { claims.removeValue(forKey: id) }
     }
 
-    func completeReplay(_ claim: Claim, userId: String?, result: ReplayResult) async {
+    func completeReplay(_ claim: Claim, userId: String?, result: ReplayResult, isPayment: Bool = true) async {
         // Consume the caller's claim before invoking the observer. While it
         // persists the decision, observations can still park on this replay.
         let id = claim.transactionId
@@ -272,24 +274,25 @@ final class TransactionReportsGate: @unchecked Sendable {
         // Observers can re-enter the gate. Pass the original generation so
         // bookkeeping can validate it under its own lock, outside this one.
         if let userId { observer?(id, userId, result, generation) }
-        let resume = resolveReplay(resolving, result: result)
+        let resume = resolveReplay(resolving, result: result, isPayment: isPayment)
         await resume?()
     }
 
     /// Resume at most one sweep already waiting for this transaction.
     /// No new replay is scheduled. A reset invalidates the parked closure.
     func handOffFailedReplay(_ claim: Claim) async {
-        let resume = resolveReplay(claim, result: nil)
+        let resume = resolveReplay(claim, result: nil, isPayment: false)
         await resume?()
     }
 
-    private func resolveReplay(_ claim: Claim, result: ReplayResult?) -> Observation? {
+    private func resolveReplay(_ claim: Claim, result: ReplayResult?, isPayment: Bool) -> Observation? {
         lock.lock()
         defer { lock.unlock() }
         let id = claim.transactionId
         guard claims[id] === claim else { return nil }
         if case .accepted? = result {
             reportedIds.insert(id)
+            if isPayment { paymentIds.insert(id) }
         }
         guard let observation = pendingObservations.removeValue(forKey: id) else {
             claims.removeValue(forKey: id)
@@ -310,11 +313,12 @@ final class TransactionReportsGate: @unchecked Sendable {
     /// The report reached the backend. Hands the id back so a path that can
     /// finish and surface the transaction may take it, while
     /// ``wasReported(_:)`` keeps that path from posting the purchase again.
-    func markReported(_ claim: Claim) {
+    func markReported(_ claim: Claim, isPayment: Bool = true) {
         lock.lock()
         defer { lock.unlock() }
         guard claims[claim.transactionId] === claim else { return }
         reportedIds.insert(claim.transactionId)
+        if isPayment { paymentIds.insert(claim.transactionId) }
         claims.removeValue(forKey: claim.transactionId)
     }
 
@@ -326,6 +330,11 @@ final class TransactionReportsGate: @unchecked Sendable {
         defer { lock.unlock() }
         guard claims[claim.transactionId] === claim else { return }
         reportedIds.insert(claim.transactionId)
+        paymentIds.insert(claim.transactionId)
+    }
+
+    func wasPaymentReported(_ id: String) -> Bool {
+        lock.withLock { paymentIds.contains(id) }
     }
 
     /// True when this transaction's report already reached the backend in this
@@ -346,6 +355,7 @@ final class TransactionReportsGate: @unchecked Sendable {
         pendingObservations.removeAll()
         claims.removeAll()
         reportedIds.removeAll()
+        paymentIds.removeAll()
         lock.unlock()
         for retry in retries.values { retry.cancel() }
     }

@@ -554,8 +554,9 @@ struct LegacyPurchaseReportMigration {
     func pendingPayments(queuedPayments: [StoredRequest] = [], access: TransactionAccess? = nil, gate: TransactionReportsGate? = nil) -> Payments {
         guard !apiKey.isEmpty, !userId.isEmpty else { return [:] }
         let archives = sources
-        var rowsByID = host.data(forKey: sharedKey).flatMap { try? JSONDecoder().decode(SharedRows.self, from: $0) } ?? [:]
-        let previousPairs = rowsByID
+        let cachedRows = host.data(forKey: sharedKey).flatMap { try? JSONDecoder().decode(SharedRows.self, from: $0) } ?? [:]
+        let previousPairs = cachedRows.filter { $0.value.count == 2 }
+        var rowsByID = previousPairs
         for owner in owners {
             let rows = owner.mixedPurchases + archives.flatMap { owner.purchases(in: $0) }
             for (id, matches) in Dictionary(grouping: rows, by: \.transaction_id) where previousPairs[id] == nil {
@@ -564,6 +565,11 @@ struct LegacyPurchaseReportMigration {
                 else { continue }
                 rowsByID[id, default: [:]][owner.userId] = matches
             }
+        }
+        // An account change can hide a single row. Do not let the saved
+        // fallback hide a valid pair when a second archive becomes readable.
+        for (id, rows) in cachedRows where rows.count == 1 && rowsByID[id]?.count != 2 {
+            rowsByID[id] = rows
         }
         let state = access?.snapshot()
         var pending: Payments = [:]
@@ -585,7 +591,6 @@ struct LegacyPurchaseReportMigration {
             return candidates[0].originalId == candidates[1].originalId && candidates[0].product == candidates[1].product
         }
         gate?.registerSharedPayments(pending.filter { pairs[$0.key] != nil })
-        if pairs != previousPairs, let data = try? JSONEncoder().encode(pairs) { host.set(data, forKey: sharedKey) }
 
         // Record queued payments before waiting for StoreKit. Keep both candidates
         // until both are staged so a restart never promotes the last one to owner.
@@ -599,9 +604,22 @@ struct LegacyPurchaseReportMigration {
         for (uid, ids) in handled where ids != previous[uid] {
             host.set(ids.sorted(), forKey: stagedKey(for: uid))
         }
-        return pending.filter { id, candidates in
+        let outstanding = pending.filter { id, candidates in
             candidates.contains { handled[$0.userId]?.contains(id) == false }
         }
+        // A single identified owner may no longer be active by the time
+        // StoreKit returns the proof. Only pairs get shared-report semantics.
+        let retained = rowsByID.filter { id, rows in
+            pairs[id] != nil || (rows.count == 1 && outstanding[id] != nil)
+        }
+        if retained != cachedRows {
+            if retained.isEmpty {
+                host.removeObject(forKey: sharedKey)
+            } else if let data = try? JSONEncoder().encode(retained) {
+                host.set(data, forKey: sharedKey)
+            }
+        }
+        return outstanding
     }
 
     @discardableResult

@@ -217,12 +217,16 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     }
 
     @discardableResult
-    private func recordTransactionOwner(_ transactionId: String, ownerId: String, reportedBy userId: String, in session: Int, restoredOriginalId: String? = nil) throws -> Bool {
+    private func recordTransactionOwner(_ transaction: Qonversion.Transaction, ownerId: String, reportedBy userId: String,
+                                        in session: Int, restoredOriginalId: String? = nil) throws -> Bool {
+        guard let transactionId = transaction.id else { return false }
         rejectedLock.lock()
         defer { rejectedLock.unlock() }
         guard userId == userIdProvider.getUserId(), session == reportsGate.currentSession else { return false }
 
-        guard transactionAccess.confirm(transactionId, ownerId: ownerId.isEmpty ? userId : ownerId, restoredOriginalId: restoredOriginalId) else {
+        let owner = ownerId.isEmpty ? userId : ownerId
+        guard transactionAccess.confirm(transactionId, ownerId: owner, restoredOriginalId: restoredOriginalId,
+                                        transaction: transaction, paymentOriginalId: owner == userId ? transaction.paymentChain : nil) else {
             throw QonversionError(type: .storageSerializationFailed)
         }
         clearSessionRejection(transactionId)
@@ -486,11 +490,12 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
             let owner = try await purchasesService.send(transaction, userId: userId, options: options, trigger: .purchase)
             if let id = transaction.id {
                 let sameBuyer = await userManager.identitySnapshot == buyer && buyerSession == reportsGate.currentSession
-                if try !sameBuyer || !recordTransactionOwner(id, ownerId: owner ?? userId, reportedBy: userId, in: buyerSession) {
+                if try !sameBuyer || !recordTransactionOwner(transaction, ownerId: owner ?? userId, reportedBy: userId, in: buyerSession) {
                     // The payment outlived its account. Persist the verdict
                     // for the original account, without replacing a newer transfer or
                     // touching the current user's rejected transactions.
-                    try transactionAccess.recordReplay(id, reportedBy: userId, result: .accepted(ownerId: owner))
+                    try transactionAccess.recordReplay(id, reportedBy: userId, result: .accepted(ownerId: owner),
+                                                       paymentOriginalId: transaction.paymentChain)
                 }
             }
             // The id stays taken — this call finishes and surfaces the
@@ -829,7 +834,7 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                         if let claim { reportsGate.release(claim) }
                         return nil
                     }
-                    if let claim { reportsGate.markReported(claim) }
+                    if let claim { reportsGate.markReported(claim, isPayment: false) }
                     return ownerUserId
                 }
             }
@@ -853,11 +858,11 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
                         return nil
                     }
                 } else if ownerUserId == nil || ownerUserId == userId {
-                    try transactionAccess.recordHistory(id, reportedBy: userId)
+                    try transactionAccess.recordHistory(id, reportedBy: userId, transaction: transaction)
                 }
             }
             if let claim {
-                reportsGate.markReported(claim)
+                reportsGate.markReported(claim, isPayment: false)
             }
             return ownerUserId
         } catch {
@@ -1223,10 +1228,10 @@ final class PurchasesManager: PurchasesManagerInterface, @unchecked Sendable {
     ) throws -> Bool {
         guard let id = transaction.id else { return session == reportsGate.currentSession }
         guard session == reportsGate.currentSession,
-              try recordTransactionOwner(id, ownerId: ownerId ?? userId, reportedBy: userId, in: session,
-                                     restoredOriginalId: restoredOriginalId) else {
+              try recordTransactionOwner(transaction, ownerId: ownerId ?? userId, reportedBy: userId, in: session,
+                                         restoredOriginalId: restoredOriginalId) else {
             try transactionAccess.recordReplay(id, reportedBy: userId, result: .accepted(ownerId: ownerId),
-                                               restoredOriginalId: restoredOriginalId)
+                                               restoredOriginalId: restoredOriginalId, paymentOriginalId: transaction.paymentChain)
             return false
         }
         return session == reportsGate.currentSession
@@ -1612,4 +1617,8 @@ extension PurchasesManager: StoreKitFacadeDelegate {
 
         return Qonversion.DeferredPurchase(transaction: transaction, entitlements: calculated, entitlementsSource: .localCalculation)
     }
+}
+
+private extension Qonversion.Transaction {
+    var paymentChain: String? { storeProductType == .autoRenewable ? originalId : nil }
 }

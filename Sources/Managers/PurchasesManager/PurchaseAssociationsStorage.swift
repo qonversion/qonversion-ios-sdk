@@ -92,10 +92,12 @@ final class PurchaseAssociationsStorage: @unchecked Sendable {
         guard var pending = all[transaction.productId], transaction.revocationDate == nil,
               pending.excludedTransactions?.contains(id) != true else { return nil }
         if #available(iOS 17.0, macOS 14.0, tvOS 17.0, watchOS 10.0, *), transaction.reason == .renewal { return nil }
-        // A restore includes older transactions of the same product. Only
-        // a purchase dated at or after this attempt can represent its approval.
+        // StoreKit dates a live approval on the store clock, while the attempt
+        // starts on the device clock. A restore can include older purchases
+        // of this SKU, so it must still meet the exact start time.
         if let started = pending.startedAt, let purchased = transaction.purchaseDate {
-            guard purchased >= started else { return nil }
+            let clockTolerance: TimeInterval = restoring ? 0 : 30
+            guard purchased.timeIntervalSince(started) >= -clockTolerance else { return nil }
         } else if restoring {
             return nil
         }

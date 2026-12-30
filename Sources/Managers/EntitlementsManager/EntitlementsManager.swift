@@ -137,7 +137,7 @@ private struct LocalGrantSource {
 
 // MARK: - Private resolution
 
-private extension EntitlementsManager {
+extension EntitlementsManager {
 
     func joinedResolutionTask() -> Task<ResolvedEntitlements, Error> {
         lock.lock()
@@ -164,6 +164,10 @@ private extension EntitlementsManager {
 
         return task
     }
+
+}
+
+private extension EntitlementsManager {
 
     func clearResolutionTask(ticket: UInt64) {
         lock.lock()
@@ -575,13 +579,18 @@ struct TransactionAccess {
 
     struct State: Codable, Equatable {
         var owners: [String: String] = [:]
-        // A restore may report only the newest renewal. Link its chain to
+        // A restore or payment can confirm a renewal without the original. Link its chain to
         // that confirmation without assigning or acknowledging the original.
         var restoredRenewals: [String: String]?
         var denials: Set<String> = []
         var queued: Set<String> = []
         var userChanged = false
         var recent: [String] = []
+        // Historical batches arrive newest first. Protect a newer subscription
+        // while ingesting earlier purchases. Absent in older journals.
+        // Numeric timestamps survive the SDK's whole-second ISO 8601 codec
+        // without breaking the journal's exact read-back check.
+        var subscriptionDates: [String: TimeInterval]?
         // Optional for journals written by earlier builds. A refusal for B
         // must never revoke A's confirmed access to the same transaction.
         var blockedUsers: [String: Set<String>]?
@@ -621,14 +630,22 @@ struct TransactionAccess {
             blockedUsers?[id]?.contains(userId) == true
         }
 
-        mutating func confirm(_ id: String, userId: String, ownerId: String, restoredOriginalId: String?) {
+        mutating func confirm(_ id: String, userId: String, ownerId: String, restoredOriginalId: String?,
+                              paymentOriginalId: String? = nil) {
+            // An automatic payment can support its own chain, but cannot
+            // replace another account's restore or bypass a prior refusal.
+            let paymentChain = paymentOriginalId.flatMap { original -> String? in
+                guard userId == ownerId, !excludes(original, userId: userId) else { return nil }
+                if let prior = restoredRenewals?[original], excludes(prior, userId: userId) { return nil }
+                return original
+            }
             // A repeated acknowledgement for the same owner is harmless.
             // Never carry the previous restore across an ownership change.
             if restoredOriginalId != nil || excludes(id, userId: ownerId) {
                 restoredRenewals = restoredRenewals?.filter { $0.value != id }
             }
             owners[id] = ownerId
-            if let original = restoredOriginalId, !original.isEmpty, id != original, owners[original] == nil {
+            if let original = restoredOriginalId ?? paymentChain, !original.isEmpty, id != original, owners[original] == nil {
                 if restoredRenewals == nil { restoredRenewals = [:] }
                 restoredRenewals?[original] = id
             }
@@ -717,14 +734,28 @@ struct TransactionAccess {
             }
         }
 
-        mutating func remember(_ id: String) {
+        mutating func remember(_ id: String, transaction: Qonversion.Transaction? = nil) {
+            if transaction?.storeProductType == .autoRenewable, let date = transaction?.purchaseDate {
+                if subscriptionDates == nil { subscriptionDates = [:] }
+                subscriptionDates?[id] = date.timeIntervalSince1970
+            }
             recent.removeAll { $0 == id }
             recent.append(id)
             // Bound storage even on devices with long consumable histories.
             // Eviction makes unknown ownership conservative, as on a switch.
             if recent.count > 1000 {
                 if confirmationSequence == nil { confirmationSequence = latestConfirmation }
-                let expired = recent.removeFirst()
+                // Keep FIFO unless an older purchase would evict a newer
+                // subscription. Always leave room for the incoming verdict.
+                var index = 0
+                if let date = transaction?.purchaseDate?.timeIntervalSince1970, let dates = subscriptionDates {
+                    for i in recent.dropLast().indices {
+                        guard let time = dates[recent[i]], time >= date else { index = i; break }
+                        if time < (dates[recent[index]] ?? time) { index = i }
+                    }
+                }
+                let expired = recent.remove(at: index)
+                subscriptionDates?[expired] = nil
                 owners[expired] = nil
                 restoredRenewals = restoredRenewals?.filter { $0.key != expired && $0.value != expired }
                 denials.remove(expired)
@@ -862,12 +893,12 @@ struct TransactionAccess {
 
     /// History can settle an unclaimed transaction for offline use, but
     /// cannot transfer it, clear a refusal or acknowledge a pending payment.
-    func recordHistory(_ id: String, reportedBy userId: String) throws {
+    func recordHistory(_ id: String, reportedBy userId: String, transaction: Qonversion.Transaction? = nil) throws {
         try Self.lock.withLock {
             var state = read()
             guard !state.excludes(id, userId: userId),
                   state.throttledUsers?[id]?.contains(userId) != true else { return }
-            state.remember(id)
+            state.remember(id, transaction: transaction)
             state.owners[id] = userId
             state.queued.remove(id)
             try write(state)
@@ -878,7 +909,8 @@ struct TransactionAccess {
     /// outlives that UID's gate session, but cannot undo a later ownership
     /// transfer. Persist before the caller drops the only queued copy.
     func recordReplay(_ transactionId: String, reportedBy userId: String, result: TransactionReportsGate.ReplayResult,
-                      restoreRevision: Int? = nil, restoredOriginalId: String? = nil) throws {
+                      restoreRevision: Int? = nil, restoredOriginalId: String? = nil,
+                      paymentOriginalId: String? = nil) throws {
         try Self.lock.withLock {
             var state = read()
             switch result {
@@ -899,7 +931,8 @@ struct TransactionAccess {
                 state.remember(transactionId)
                 state.queued.remove(transactionId)
                 let owner = ownerId.flatMap { $0.isEmpty ? nil : $0 } ?? userId
-                state.confirm(transactionId, userId: userId, ownerId: owner, restoredOriginalId: restoredOriginalId)
+                state.confirm(transactionId, userId: userId, ownerId: owner, restoredOriginalId: restoredOriginalId,
+                              paymentOriginalId: paymentOriginalId)
                 state.denials.remove(transactionId)
             case .rejected(let revision):
                 guard state.revision(transactionId) == revision else { return }
@@ -919,10 +952,12 @@ struct TransactionAccess {
     }
 
     @discardableResult
-    func confirm(_ transactionId: String, ownerId: String, restoredOriginalId: String? = nil) -> Bool {
+    func confirm(_ transactionId: String, ownerId: String, restoredOriginalId: String? = nil,
+                 transaction: Qonversion.Transaction? = nil, paymentOriginalId: String? = nil) -> Bool {
         update { state in
-            state.remember(transactionId)
-            state.confirm(transactionId, userId: ownerId, ownerId: ownerId, restoredOriginalId: restoredOriginalId)
+            state.remember(transactionId, transaction: transaction)
+            state.confirm(transactionId, userId: ownerId, ownerId: ownerId, restoredOriginalId: restoredOriginalId,
+                          paymentOriginalId: paymentOriginalId)
             state.denials.remove(transactionId)
             state.queued.remove(transactionId)
         }

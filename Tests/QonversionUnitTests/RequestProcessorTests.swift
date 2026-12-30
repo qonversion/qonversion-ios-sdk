@@ -1931,13 +1931,27 @@ extension RequestProcessorTests {
     }
 
     func testRestoredRenewalReplayPreservesChainUntilTransferOrRefusal() async throws {
+        try await checkRenewalReplay(.restore)
+    }
+
+    func testPaymentReplayPreservesChainUntilTransferOrRefusal() async throws {
+        try await checkRenewalReplay(.purchase)
+    }
+
+    private func checkRenewalReplay(_ trigger: RequestTrigger) async throws {
         let access = TransactionAccess(localStorage: MockLocalStorage())
         let processor = makeProcessor(retriableRequestKinds: [.createPurchase], transactionAccess: access)
         networkProvider.responseData = Data(#"{"user_id":"u"}"#.utf8)
         access.userDidChange()
         let request = Request.createPurchase(userId: "u", body: ["platform": "app_store",
             "store_data": ["transaction_id": "N", "original_transaction_id": "O", "receipt": "proof"] as RequestBodyDict])
-        XCTAssertTrue(processor.enqueueRestore(request))
+        if trigger == .restore {
+            XCTAssertTrue(processor.enqueueRestore(request))
+        } else {
+            requestsStorage.append(StoredRequest(url: baseURL + "v4/users/u/purchases", method: "POST",
+                body: request.convertToURLRequest(baseURL)?.httpBody, dedupKey: "createPurchase-u-N",
+                trigger: trigger.rawValue, transactionId: "N"))
+        }
         let next = Qonversion.Transaction(id: "next", originalId: "O", productId: "pro", storeProductType: .autoRenewable)
         XCTAssertFalse(access.snapshot().allows(next, userId: "u"))
         await processor.processStoredRequests()?.value

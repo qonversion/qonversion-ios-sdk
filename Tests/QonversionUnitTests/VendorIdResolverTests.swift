@@ -93,13 +93,16 @@ final class VendorIdResolverTests: XCTestCase {
         }
         XCTAssertEqual(firstProviderStarted.wait(timeout: .now() + 1), .success)
 
+        let secondStarted = DispatchSemaphore(value: 0)
         finished.enter()
         DispatchQueue.global().async {
+            secondStarted.signal()
             let value = second.resolve(systemVendorId: nil, systemIdentityIsFinal: true)
             resultsLock.withLock { results.append(value) }
             finished.leave()
         }
 
+        XCTAssertEqual(secondStarted.wait(timeout: .now() + 1), .success)
         let secondEnteredBeforeFirstFinished =
             secondProviderStarted.wait(timeout: .now() + 0.2) == .success
         releaseFirstProvider.signal()

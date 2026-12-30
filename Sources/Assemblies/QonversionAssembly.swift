@@ -180,7 +180,7 @@ final class QonversionAssembly {
                 // Logout can make the original owner active during the StoreKit
                 // read. Only count live acknowledgements from that UID's session.
                 let session = gate.currentSession
-                return provider.getUserId() == uid && gate.wasReported(id) && gate.currentSession == session
+                return provider.getUserId() == uid && gate.wasPaymentReported(id) && gate.currentSession == session
             }
             if !added.isEmpty, let base = processor as? RequestProcessor {
                 let reports = MigratedReports(queue: queue, owners: added)

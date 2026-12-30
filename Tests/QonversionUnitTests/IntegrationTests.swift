@@ -445,20 +445,14 @@ final class IntegrationTests: XCTestCase {
         XCTAssertFalse(reported)
         let queued = try XCTUnwrap(queue.fetchRequests().first)
 
-        sdk.assembly.replayStoredRequests()
-        for _ in 0..<200 where queue.fetchRequests().first?.attempt == queued.attempt {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        try await requireReplayCompletion(sdk.assembly.replayStoredRequests())
         XCTAssertEqual(queue.fetchRequests().first?.attempt, queued.attempt + 1)
         XCTAssertTrue(access.snapshot().queued.contains("unconfirmed"))
         XCTAssertFalse(misc.transactionReportsGate().wasReported("unconfirmed"))
         XCTAssertTrue(sdk.storeKit.finishedTransactions.isEmpty)
 
         sdk.network.stub("POST", "/v4/users/*/purchases", body: #"{"user_id":"\#(sdk.uid)"}"#)
-        sdk.assembly.replayStoredRequests()
-        for _ in 0..<200 where !queue.fetchRequests().isEmpty {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        try await requireReplayCompletion(sdk.assembly.replayStoredRequests())
         XCTAssertTrue(queue.fetchRequests().isEmpty)
         XCTAssertEqual(access.owner(of: "unconfirmed"), sdk.uid)
         XCTAssertFalse(access.snapshot().queued.contains("unconfirmed"))

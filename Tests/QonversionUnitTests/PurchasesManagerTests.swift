@@ -4819,3 +4819,48 @@ extension PurchasesManagerTests {
         }
     }
 }
+
+extension PurchasesManagerTests {
+    func testLiveApprovalToleratesClockSkewWithoutGivingRestoreAnOlderContext() async throws {
+        await startPendingPaywallPurchase()
+        let recent = makeTransaction(id: "approval", purchaseDate: Date().addingTimeInterval(-15))
+        facade.restoreResult = [makeTransaction(id: "restore", purchaseDate: recent.purchaseDate)]
+        _ = try await manager.restore()
+        XCTAssertNil(service.sentTransactions.last?.options)
+        facade.unfinishedTransactionsResult = [
+            makeTransaction(id: "older", purchaseDate: Date().addingTimeInterval(-60)),
+            recent,
+            makeTransaction(id: "next", purchaseDate: Date())
+        ]
+        await manager.processUnfinishedTransactions()
+        XCTAssertEqual(service.sentTransactions.map { $0.options?.screenUid }, [nil, nil, "pending", nil])
+    }
+}
+
+extension PurchasesManagerTests {
+    func testOlderHistoryAndRestoreReportsDoNotEvictTheLatestSubscription() async throws {
+        for restore in [false, true] {
+            localStorage = MockLocalStorage()
+            manager = makeManager(launchMode: .subscriptionManagement)
+            let active = Qonversion.Transaction(id: "active", originalId: "O", productId: "pro", storeProductType: .autoRenewable,
+                                               purchaseDate: Date(), jws: "proof")
+            let reports = (1...1000).map {
+                makeTransaction(id: String($0), productId: "coins", purchaseDate: Date(timeIntervalSince1970: Double($0)))
+            } + [active]
+            if restore {
+                facade.restoreResult = reports
+                _ = try await manager.restore()
+            } else {
+                facade.historicalDataResult = reports
+                _ = await manager.syncHistoricalData()
+            }
+            let journal = TransactionAccess(localStorage: localStorage).snapshot()
+            XCTAssertEqual(journal.recent.count, 1000)
+            XCTAssertTrue(journal.allows(active, userId: uid))
+            XCTAssertFalse(journal.allows(active, userId: "other"))
+            XCTAssertEqual(journal.revision("active") > 0, restore)
+            let next = Qonversion.Transaction(id: "new", originalId: "O", storeProductType: .autoRenewable)
+            XCTAssertEqual(journal.allows(next, userId: uid), restore, "History must not confirm a renewal chain")
+        }
+    }
+}

@@ -305,6 +305,22 @@ final class EntitlementsManagerTests: XCTestCase {
     }
 
     func testRestoredRenewalAllowsNextOfflineRenewalOnlyForItsConfirmedOwner() async throws {
+        try await checkOfflineRenewal(.restore)
+    }
+
+    func testConfirmedPaymentAllowsNextOfflineRenewalOnlyForItsConfirmedOwner() async throws {
+        try await checkOfflineRenewal(.purchase)
+    }
+
+    func testObservedRenewalAllowsNextOfflineRenewalOnlyForItsConfirmedOwner() async throws {
+        try await checkOfflineRenewal(.initialization)
+    }
+
+    func testHandedRenewalAllowsNextOfflineRenewalOnlyForItsConfirmedOwner() async throws {
+        try await checkOfflineRenewal(.handleStoreKit2Transactions)
+    }
+
+    private func checkOfflineRenewal(_ trigger: RequestTrigger) async throws {
         setupLocalCalculationContext()
         manager.userDidChange()
         config.launchMode = .subscriptionManagement
@@ -321,9 +337,22 @@ final class EntitlementsManagerTests: XCTestCase {
             Qonversion.Transaction(id: id, originalId: "O", productId: "com.app.pro", storeProductType: .autoRenewable,
                                    purchaseDate: Date().addingTimeInterval(-days * 86400), jws: "proof")
         }
-        facade.restoreResult = [tx("O", 64), tx("N", 32)]
         service.entitlementsResult = []
-        _ = try await purchases.restore()
+        let paid = tx("N", 32)
+        switch trigger {
+        case .restore:
+            facade.restoreResult = [tx("O", 64), paid]
+            _ = try await purchases.restore()
+        case .purchase:
+            facade.purchaseResult = paid
+            _ = try await purchases.purchase(.init(qonversionId: "pro", storeId: paid.productId), options: nil)
+        case .initialization:
+            facade.unfinishedTransactionsResult = [paid]
+            await purchases.processUnfinishedTransactions()
+        case .handleStoreKit2Transactions:
+            _ = await purchases.handle(transactions: [paid])
+        default: XCTFail("Unexpected report source")
+        }
         XCTAssertEqual(reports.sentTransactions.map(\.transaction.id), ["N"])
         XCTAssertNil(access.owner(of: "O"))
         let next = tx("N+1", 1)
@@ -342,6 +371,29 @@ final class EntitlementsManagerTests: XCTestCase {
         access.confirm("O", ownerId: "other")
         XCTAssertFalse(access.snapshot().allows(next, userId: uid))
         XCTAssertTrue(access.snapshot().allows(next, userId: "other"))
+    }
+
+    func testAutomaticPaymentsCannotReplaceAnotherOwnersChainOrBypassRefusals() throws {
+        let assembly = MiscAssembly(apiKey: "test", userDefaults: TestDefaults.makeIsolated(), internalConfig: config)
+        let access = TransactionAccess(localStorage: assembly.localStorage())
+        access.userDidChange()
+        let paid = Qonversion.Transaction(id: "paid", originalId: "O", storeProductType: .autoRenewable,
+                                         purchaseDate: Date(timeIntervalSince1970: 1_700_000_000.123))
+        let next = Qonversion.Transaction(id: "next", originalId: "O", storeProductType: .autoRenewable)
+        try access.recordHistory("paid", reportedBy: uid, transaction: paid)
+        XCTAssertFalse(access.snapshot().allows(next, userId: uid))
+        XCTAssertTrue(access.confirm("paid", ownerId: uid, transaction: paid, paymentOriginalId: "O"))
+        let reopened = TransactionAccess(localStorage: assembly.localStorage())
+        XCTAssertTrue(reopened.snapshot().allows(next, userId: uid))
+        let unrelated = Qonversion.Transaction(id: "other", originalId: "O", storeProductType: .consumable)
+        XCTAssertFalse(reopened.snapshot().allows(unrelated, userId: uid))
+
+        try reopened.recordReplay("late", reportedBy: "other", result: .accepted(ownerId: "other"), paymentOriginalId: "O")
+        XCTAssertFalse(reopened.snapshot().allows(next, userId: "other"))
+        XCTAssertTrue(reopened.snapshot().allows(next, userId: uid))
+        reopened.reject("paid")
+        try reopened.recordReplay("late2", reportedBy: uid, result: .accepted(ownerId: uid), paymentOriginalId: "O")
+        XCTAssertFalse(reopened.snapshot().allows(next, userId: uid))
     }
 
     func testRestoredRenewalCannotOverrideDenialsOrOutliveItsJournalEntry() {
@@ -1134,31 +1186,19 @@ final class EntitlementsManagerTests: XCTestCase {
 
     // MARK: - in-flight coalescing
 
-    // Every caller checks freshness before joining a resolution. Hold the
-    // response until they have all missed the cache, or a late caller could
-    // simply read the cached answer and make the call count pass.
-    private func expectFreshnessChecks(_ count: Int) -> XCTestExpectation {
-        let checks = XCTestExpectation(description: "Callers checked entitlement freshness")
-        checks.expectedFulfillmentCount = count
-        storage.onDoubleRead = { key in
-            if key == "qonversion.keys.entitlementsBackendTimestamp" { checks.fulfill() }
-        }
-        return checks
-    }
-
     func testConcurrentCallsShareOneRequest() async throws {
-        let checks = expectFreshnessChecks(3)
         service.entitlementsResult = [serverEntitlement(id: "premium")]
         let gate = TestGate()
         service.onEntitlements = { await gate.wait() }
 
         async let first: [String: Qonversion.Entitlement] = manager.entitlements()
-        async let second: [String: Qonversion.Entitlement] = manager.entitlements()
-        async let third: [String: Qonversion.Entitlement] = manager.entitlements()
         try await requireCheckpoint(gate.entered)
-        try await requireCheckpoint(checks)
+        // Inspect the selected tasks before the first result can enter the cache.
+        let second = manager.joinedResolutionTask()
+        let third = manager.joinedResolutionTask()
+        XCTAssertEqual(second, third)
         await gate.open()
-        let results: [[String: Qonversion.Entitlement]] = try await [first, second, third]
+        let results = try await [first, second.value.entitlements, third.value.entitlements]
 
         XCTAssertEqual(service.entitlementsCalls.count, 1, "N concurrent gating checks must cost one request")
         XCTAssertEqual(results.map { $0.keys.sorted() }, [["premium"], ["premium"], ["premium"]])
@@ -1196,18 +1236,11 @@ final class EntitlementsManagerTests: XCTestCase {
             XCTAssertEqual(error.type, .internal)
         }
 
-        // Keep B suspended while the joining caller has a chance to start
-        // another request if A incorrectly cleared the single-flight slot.
-        let joiningCaller = expectFreshnessChecks(1)
-        let thirdRequest = XCTestExpectation(description: "Unexpected third resolution")
-        thirdRequest.isInverted = true
-        service.onEntitlements = { thirdRequest.fulfill() }
-        async let runC = manager.entitlements()
-        try await requireCheckpoint(joiningCaller)
-        await fulfillment(of: [thirdRequest], timeout: 0.2)
-
+        // Acquire C's task while B is still suspended. A stale completion
+        // clearing B's slot would start a third request.
+        let runC = manager.joinedResolutionTask()
         await gateB.open()
-        let results = try await [runB, runC]
+        let results = try await [runB, runC.value.entitlements]
         XCTAssertEqual(results.map { $0.keys.sorted() }, [["premium"], ["premium"]])
         XCTAssertEqual(service.entitlementsCalls.count, 2, "the caller after the switch must join the run in flight, not start a third one")
     }

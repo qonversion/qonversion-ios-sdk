@@ -52,6 +52,49 @@ final class LegacyPurchaseReplayTests: XCTestCase {
         return network
     }
 
+    func testSingleOwnerSurvivesIdentifyAndRelaunchBeforeVerifiedHistoryArrives() async throws {
+        let network = try seedSharedArchive()
+        defaults.set(try archive(["keyed"], uid: "identified"), forKey: archiveKey)
+        network.stub("GET", "/v4/identities/*", status: 404, body: #"{"error":{"code":"not_found"}}"#)
+        network.stub("POST", "/v4/identities", body: #"{"id":"ext","user_id":"third"}"#)
+        network.stub("GET", "/v4/users/third", body: #"{"id":"third","created_at":"2026-07-27T10:00:00Z","environment":"prod"}"#)
+        let store = MockStoreKit2Wrapper()
+        let first = launch(store: store, network: network)
+        try await requireReplayCompletion(first.replayStoredRequests())
+        XCTAssertTrue(network.recordedRequests("POST", "/v4/users/*/purchases").isEmpty)
+        _ = try await first.userManager().identify("ext")
+        XCTAssertEqual(first.servicesAssembly.miscAssembly.internalConfig.userId, "third")
+
+        store.fetchAllResult = ["shared", "keyed"].map(verifiedPurchase)
+        for _ in 0..<2 {
+            let next = launch(store: store, network: network)
+            try await requireReplayCompletion(next.replayStoredRequests())
+            XCTAssertEqual(next.servicesAssembly.miscAssembly.internalConfig.userId, "third")
+        }
+        let reports = network.recordedRequests("POST", "/v4/users/identified/purchases")
+        let receipts: [String] = try reports.map {
+            let body = try JSONSerialization.jsonObject(with: XCTUnwrap($0.httpBody)) as? [String: Any]
+            return try XCTUnwrap((body?["store_data"] as? [String: Any])?["receipt"] as? String)
+        }
+        XCTAssertEqual(receipts.sorted(), ["verified-keyed", "verified-shared"])
+        XCTAssertEqual(network.recordedRequests("POST", "/v4/users/*/purchases").count, 2)
+    }
+
+    func testSavedSingleOwnerDoesNotMaskASecondArchiveAvailableOnRelaunch() async throws {
+        let network = try seedSharedArchive()
+        let keyed = try XCTUnwrap(defaults.data(forKey: archiveKey))
+        defaults.removeObject(forKey: archiveKey)
+        let store = MockStoreKit2Wrapper()
+        try await requireReplayCompletion(launch(store: store, network: network).replayStoredRequests())
+        defaults.set(keyed, forKey: archiveKey)
+        store.fetchAllResult = [verifiedPurchase("shared")]
+        let next = launch(store: store, network: network)
+        try await requireReplayCompletion(next.replayStoredRequests())
+        XCTAssertEqual(network.recordedRequests("POST", "/v4/users/identified/purchases").count, 1)
+        XCTAssertEqual(try receipts(network), ["verified-shared"])
+        XCTAssertNil(TransactionAccess(localStorage: next.servicesAssembly.miscAssembly.localStorage()).owner(of: "shared"))
+    }
+
     func testDualArchiveRemembersBothUIDsWhenHistoryArrivesAfterAccountChange() async throws {
         let network = try seedSharedArchive()
         let store = MockStoreKit2Wrapper()

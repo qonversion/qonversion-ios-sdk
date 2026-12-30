@@ -204,7 +204,8 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                     if let claim { gate.release(claim) }
                     continue
                 }
-                if let claim, claim.wasReported, stored.operation == .payment {
+                if let claim, claim.wasReported, stored.operation == .payment,
+                   let id = stored.transactionId, gate.wasPaymentReported(id) {
                     // A live send beat our queue snapshot. Preserve its owner
                     // and wake any sweep that arrived after we took the claim.
                     self.requestsStorage.remove(stored)
@@ -290,7 +291,8 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                                     gate.currentSession == replaySession && self.userIdProvider?.getUserId() == userId
                                 try self.transactionAccess?.recordReplay(id, reportedBy: userId, result: result,
                                                                          restoreRevision: currentRestore ? revision : nil,
-                                                                         restoredOriginalId: stored.restoredOriginalId)
+                                                                         restoredOriginalId: stored.operation == .restore ? stored.reportedOriginalId : nil,
+                                                                         paymentOriginalId: stored.operation == .payment ? stored.reportedOriginalId : nil)
                                 if accepted, restore != nil, let owner = self.transactionAccess?.owner(of: id), owner != userId {
                                     restoreError = CancellationError()
                                 }
@@ -312,7 +314,7 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                                 // this transaction as reported for the current user.
                                 completions.append(Task { await gate.handOffFailedReplay(claim) })
                             } else {
-                                completions.append(Task { await gate.completeReplay(claim, userId: userId, result: result) })
+                                completions.append(Task { await gate.completeReplay(claim, userId: userId, result: result, isPayment: stored.operation == .payment) })
                             }
                         }
                     }

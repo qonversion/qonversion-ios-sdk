@@ -29,6 +29,7 @@ final class AppState: ObservableObject {
     private var identityGeneration = 0
     private var switchingUser = false
     private var entitlementUpdates = 0
+    private var revocations: [String: (productId: String, revision: Int)] = [:]
     @Published var userProperties: Qonversion.UserProperties?
     @Published var introEligibility: [String: Qonversion.IntroEligibilityStatus] = [:]
 
@@ -85,8 +86,7 @@ final class AppState: ObservableObject {
                 let generation = identityGeneration
                 let revision = entitlementUpdates
                 let result: Qonversion.PurchaseResult = try await intent.purchase()
-                guard generation == identityGeneration else { continue }
-                if revision == entitlementUpdates { entitlements = result.entitlements }
+                guard await applyEntitlements(result.entitlements, generation: generation, revision: revision) else { continue }
                 successMessage = "Promo purchase completed"
             } catch {
                 report(error, whenCanceled: "Promo purchase canceled")
@@ -131,13 +131,47 @@ final class AppState: ObservableObject {
 
     // MARK: - Entitlements
 
-    // A verified refund can arrive while a read or a purchase is suspended.
+    // A stream event during checkout may predate the purchase. Recheck once
+    // and let any later event or account change win over that read.
+    private func applyEntitlements(
+        _ result: [String: Qonversion.Entitlement], generation: Int, revision: Int
+    ) async -> Bool {
+        guard generation == identityGeneration else { return false }
+        if revision == entitlementUpdates {
+            entitlements = result
+        } else {
+            let refreshRevision = entitlementUpdates
+            let refreshed = try? await Qonversion.shared.checkEntitlements()
+            guard generation == identityGeneration else { return false }
+            if refreshRevision == entitlementUpdates, let refreshed {
+                entitlements = excludingRevocations(from: refreshed, since: revision)
+            }
+        }
+        return true
+    }
+
     func applyRevocation(transactionId: String, productId: String) {
         entitlementUpdates += 1
-        entitlements = entitlements.filter { _, grant in
+        revocations[transactionId] = (productId, entitlementUpdates)
+        entitlements = excludingRevocations(from: entitlements, since: entitlementUpdates - 1)
+    }
+
+    private func excludingRevocations(
+        from grants: [String: Qonversion.Entitlement], since revision: Int
+    ) -> [String: Qonversion.Entitlement] {
+        let now = Date()
+        return grants.filter { _, grant in
             guard grant.source == .appStore || grant.source == .unknown else { return true }
             let ids = grant.transactions.compactMap(\.transactionId)
-            return ids.isEmpty ? grant.productId != productId : !ids.contains(transactionId)
+            if ids.isEmpty {
+                return !revocations.values.contains { $0.revision > revision && $0.productId == grant.productId }
+            }
+            guard ids.contains(where: { revocations[$0] != nil }) else { return true }
+            return grant.transactions.contains { transaction in
+                guard let id = transaction.transactionId, revocations[id] == nil,
+                      transaction.revocationDate == nil else { return false }
+                return transaction.expirationDate.map { $0 > now } ?? true
+            }
         }
     }
 
@@ -146,8 +180,7 @@ final class AppState: ObservableObject {
             let generation = self.identityGeneration
             let revision = self.entitlementUpdates
             let updated = try await Qonversion.shared.checkEntitlements()
-            guard generation == self.identityGeneration else { return }
-            if revision == self.entitlementUpdates { self.entitlements = updated }
+            _ = await self.applyEntitlements(updated, generation: generation, revision: revision)
         }
     }
 
@@ -156,8 +189,7 @@ final class AppState: ObservableObject {
             let generation = self.identityGeneration
             let revision = self.entitlementUpdates
             let restored = try await Qonversion.shared.restore()
-            guard generation == self.identityGeneration else { return }
-            if revision == self.entitlementUpdates { self.entitlements = restored }
+            guard await self.applyEntitlements(restored, generation: generation, revision: revision) else { return }
             self.successMessage = "Purchases restored successfully!"
         }
     }
@@ -167,8 +199,7 @@ final class AppState: ObservableObject {
             let generation = self.identityGeneration
             let revision = self.entitlementUpdates
             let result = try await Qonversion.shared.restoreWithResult()
-            guard generation == self.identityGeneration else { return }
-            if revision == self.entitlementUpdates { self.entitlements = result.entitlements }
+            guard await self.applyEntitlements(result.entitlements, generation: generation, revision: revision) else { return }
             if result.failures.isEmpty {
                 self.successMessage = "Entitlements: \(result.entitlements.count). No failed transaction reports."
             } else {
@@ -197,8 +228,7 @@ final class AppState: ObservableObject {
             let generation = identityGeneration
             let revision = entitlementUpdates
             let result: Qonversion.PurchaseResult = try await Qonversion.shared.purchase(product, options: options)
-            guard generation == identityGeneration else { return }
-            if revision == entitlementUpdates { entitlements = result.entitlements }
+            guard await applyEntitlements(result.entitlements, generation: generation, revision: revision) else { return }
             successMessage = "Purchase successful!"
         } catch {
             // A cancellation is a normal outcome of a purchase, not a failure
@@ -315,6 +345,7 @@ final class AppState: ObservableObject {
 
     private func resetUserData(to user: Qonversion.User?) {
         identityGeneration += 1
+        revocations.removeAll()
         clearMessages()
         userInfo = user
         userProperties = nil

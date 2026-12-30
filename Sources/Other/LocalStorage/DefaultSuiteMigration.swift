@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Moves the SDK's allowlisted values out of the host application's standard
@@ -36,6 +37,7 @@ final class DefaultSuiteMigration {
                         LegacyPurchaseReportMigration(host: destination, mirror: nil, apiKey: legacyProject,
                                                       userId: uid, originalUserId: original == adopted ? original : nil)
                             .resumeArchives(from: source)
+                        retryLegacyCaches(keys: keys, project: legacyProject, uid: uid)
                         // A failed merge may also leave a project-scoped queue
                         // behind after the legacy identity has been adopted.
                         movePurchaseReports(keys: keys)
@@ -74,7 +76,9 @@ final class DefaultSuiteMigration {
             // an unrelated preference cannot interrupt payment migration.
             let archive = LegacyPurchaseReportMigration.keyed
             let remaining = allowed.subtracting(identity).subtracting(queues)
-            let ordinary = (remaining.contains(archive) ? [archive] : []) + remaining.subtracting([archive])
+            // Publish the entitlement archive after its clock, never before it.
+            let priority = ([archive] + Self.cacheGroups.flatMap { $0.reversed() }).filter(remaining.contains)
+            let ordinary = priority + remaining.subtracting(priority)
             var copied: [String] = []
             var reports: LegacyPurchaseReportMigration?
             for key in identity + ordinary {
@@ -85,6 +89,9 @@ final class DefaultSuiteMigration {
                           stored.isEqual(sourceValue) else {
                         if key == LegacyPurchaseReportMigration.keyed {
                             reports?.recordFailure(keyed: sourceValue as? Data)
+                        }
+                        if let reports {
+                            retryLegacyCaches(keys: keys, project: reports.apiKey, uid: reports.userId, recordFailure: true)
                         }
                         return
                     }
@@ -103,6 +110,7 @@ final class DefaultSuiteMigration {
                         // The dedicated archive follows the UID and has not been copied yet.
                         let keyed = LegacyPurchaseReportMigration.keyed
                         migration.recordFailure(keyed: allowed.contains(keyed) ? source.data(forKey: keyed) : nil, mixed: mixed)
+                        retryLegacyCaches(keys: keys, project: legacyProject, uid: uid, recordFailure: true)
                         return
                     }
                 }
@@ -120,6 +128,40 @@ final class DefaultSuiteMigration {
             // identity last so interrupted cleanup can resume for this owner.
             for key in copied.reversed() {
                 source.removeObject(forKey: key)
+            }
+        }
+    }
+
+    // Match LegacyDefaults.CacheMigration's archive-first fingerprint. Its
+    // normal retry path still decodes the groups and protects newer answers.
+    private static let cacheGroups = [
+        ["com.qonversion.keys.entitlements", "com.qonversion.keys.permissions.timestamp", "com.qonversion.keys.entitlements.transfered"],
+        ["com.qonversion.keys.products.permissions.relation"]
+    ]
+
+    private func retryLegacyCaches(keys: [String], project: String, uid: String, recordFailure: Bool = false) {
+        for group in Self.cacheGroups where group.allSatisfy(keys.contains) {
+            let archive = group[0]
+            let marker = "qonversion.keys.legacyRetry." + archive
+            guard source.data(forKey: archive) != nil, destination.object(forKey: archive) == nil else { continue }
+            let values = group.map { source.object(forKey: $0) }
+            guard let data = try? PropertyListSerialization.data(fromPropertyList: values.map { $0 ?? "" }, format: .binary, options: 0)
+            else { continue }
+            let digest = Data(SHA256.hash(data: data)).base64EncodedString()
+            let pending = ["project": project, "uid": uid, "host": digest, "standard": digest]
+            if recordFailure {
+                if destination.object(forKey: marker) == nil { destination.set(pending, forKey: marker) }
+                continue
+            }
+            guard destination.dictionary(forKey: marker) as? [String: String] == pending else { continue }
+            // Never mix a changed snapshot or a different clock with the grants.
+            for (key, value) in zip(group, values).reversed() {
+                if destination.object(forKey: key) == nil, let value { destination.set(value, forKey: key) }
+                let stored = destination.object(forKey: key) as? NSObject
+                guard stored == value as? NSObject else { break }
+                if key == archive {
+                    for key in group { source.removeObject(forKey: key) }
+                }
             }
         }
     }
