@@ -582,6 +582,9 @@ struct TransactionAccess {
         // A restore or payment can confirm a renewal without the original. Link its chain to
         // that confirmation without assigning or acknowledging the original.
         var restoredRenewals: [String: String]?
+        // Payment evidence may support a renewal after a switch. It must
+        // never weaken restore restrictions or narrow the no-switch fallback.
+        var paidRenewals: [String: String]?
         var denials: Set<String> = []
         var queued: Set<String> = []
         var userChanged = false
@@ -636,12 +639,16 @@ struct TransactionAccess {
             // replace another account's restore or bypass a prior refusal.
             let paymentChain = paymentOriginalId.flatMap { original -> String? in
                 guard userId == ownerId, !excludes(original, userId: userId) else { return nil }
-                if let prior = restoredRenewals?[original] {
+                if let prior = restoredRenewals?[original] ?? paidRenewals?[original] {
                     guard !excludes(prior, userId: userId) else { return nil }
                     // A replay can arrive out of order. Its acknowledgement
                     // settles this payment but cannot date it after a known renewal.
-                    if prior != id, let priorDate = subscriptionDates?[prior] {
-                        guard let date = subscriptionDates?[id], date > priorDate else { return nil }
+                    if prior != id {
+                        if let priorDate = subscriptionDates?[prior] {
+                            guard let date = subscriptionDates?[id], date > priorDate else { return nil }
+                        } else if restoredRenewals?[original] != nil {
+                            return nil
+                        }
                     }
                 }
                 return original
@@ -650,11 +657,21 @@ struct TransactionAccess {
             // Never carry the previous restore across an ownership change.
             if restoredOriginalId != nil || excludes(id, userId: ownerId) {
                 restoredRenewals = restoredRenewals?.filter { $0.value != id }
+                paidRenewals = paidRenewals?.filter { $0.value != id }
             }
             owners[id] = ownerId
-            if let original = restoredOriginalId ?? paymentChain, !original.isEmpty, id != original, owners[original] == nil {
+            if let original = restoredOriginalId, !original.isEmpty, id != original, owners[original] == nil {
                 if restoredRenewals == nil { restoredRenewals = [:] }
                 restoredRenewals?[original] = id
+                paidRenewals?[original] = nil
+            } else if let original = paymentChain, !original.isEmpty, id != original, owners[original] == nil {
+                if restoredRenewals?[original] != nil {
+                    // Advance the evidence while retaining the restore restrictions.
+                    restoredRenewals?[original] = id
+                } else {
+                    if paidRenewals == nil { paidRenewals = [:] }
+                    paidRenewals?[original] = id
+                }
             }
             if confirmations == nil { confirmations = [:] }
             confirmationSequence = latestConfirmation &+ 1
@@ -696,7 +713,10 @@ struct TransactionAccess {
                 return pending ? .unresolved : .excluded
             }
             if renewal, let id, let originalId, id != originalId, owners[originalId] == nil,
-               let renewal = restoredRenewals?[originalId] {
+               let renewal = restoredRenewals?[originalId] ?? paidRenewals?[originalId] {
+                if restoredRenewals?[originalId] == nil && !userChanged && owners[renewal] == userId {
+                    return .allowed
+                }
                 guard !queued.contains(originalId), !excludes(originalId, userId: userId),
                       throttledUsers?[originalId]?.contains(userId) != true,
                       !queued.contains(renewal), !excludes(renewal, userId: userId),
@@ -765,6 +785,7 @@ struct TransactionAccess {
                 subscriptionDates?[expired] = nil
                 owners[expired] = nil
                 restoredRenewals = restoredRenewals?.filter { $0.key != expired && $0.value != expired }
+                paidRenewals = paidRenewals?.filter { $0.key != expired && $0.value != expired }
                 denials.remove(expired)
                 queued.remove(expired)
                 blockedUsers?[expired] = nil
@@ -917,7 +938,7 @@ struct TransactionAccess {
     /// transfer. Persist before the caller drops the only queued copy.
     func recordReplay(_ transactionId: String, reportedBy userId: String, result: TransactionReportsGate.ReplayResult,
                       restoreRevision: Int? = nil, restoredOriginalId: String? = nil,
-                      paymentOriginalId: String? = nil) throws {
+                      paymentOriginalId: String? = nil, purchaseDate: Date? = nil) throws {
         try Self.lock.withLock {
             var state = read()
             switch result {
@@ -938,6 +959,11 @@ struct TransactionAccess {
                 state.remember(transactionId)
                 state.queued.remove(transactionId)
                 let owner = ownerId.flatMap { $0.isEmpty ? nil : $0 } ?? userId
+                if let original = restoredOriginalId ?? paymentOriginalId, original != transactionId,
+                   let purchaseDate, state.subscriptionDates?[transactionId] == nil {
+                    if state.subscriptionDates == nil { state.subscriptionDates = [:] }
+                    state.subscriptionDates?[transactionId] = purchaseDate.timeIntervalSince1970
+                }
                 state.confirm(transactionId, userId: userId, ownerId: owner, restoredOriginalId: restoredOriginalId,
                               paymentOriginalId: paymentOriginalId)
                 state.denials.remove(transactionId)

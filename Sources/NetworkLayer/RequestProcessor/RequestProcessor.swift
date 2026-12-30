@@ -289,10 +289,12 @@ class RequestProcessor: RequestProcessorInterface, @unchecked Sendable {
                             } else {
                                 let currentRestore = stored.operation == .restore &&
                                     gate.currentSession == replaySession && self.userIdProvider?.getUserId() == userId
+                                let report = stored.reportedPurchase
                                 try self.transactionAccess?.recordReplay(id, reportedBy: userId, result: result,
                                                                          restoreRevision: currentRestore ? revision : nil,
-                                                                         restoredOriginalId: stored.operation == .restore ? stored.reportedOriginalId : nil,
-                                                                         paymentOriginalId: stored.operation == .payment ? stored.reportedOriginalId : nil)
+                                                                         restoredOriginalId: stored.operation == .restore ? report?.originalId : nil,
+                                                                         paymentOriginalId: stored.operation == .payment ? report?.originalId : nil,
+                                                                         purchaseDate: report?.date)
                                 if accepted, restore != nil, let owner = self.transactionAccess?.owner(of: id), owner != userId {
                                     restoreError = CancellationError()
                                 }

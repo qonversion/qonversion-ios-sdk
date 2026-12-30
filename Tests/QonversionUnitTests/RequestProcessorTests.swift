@@ -1938,6 +1938,30 @@ extension RequestProcessorTests {
         try await checkRenewalReplay(.purchase)
     }
 
+    func testDatedPaymentReplayAdvancesRenewalEvidenceInPurchaseOrder() async throws {
+        let access = TransactionAccess(localStorage: MockLocalStorage())
+        let processor = makeProcessor(retriableRequestKinds: [.createPurchase], transactionAccess: access)
+        networkProvider.responseData = Data(#"{"user_id":"u"}"#.utf8)
+        access.userDidChange()
+        for (id, day) in [("first", "01"), ("latest", "03"), ("late", "02")] {
+            let request = Request.createPurchase(userId: "u", body: ["platform": "app_store",
+                "purchased_at": "2026-01-\(day)T00:00:00Z",
+                "store_data": ["transaction_id": id, "original_transaction_id": "O", "receipt": "proof"] as RequestBodyDict])
+            requestsStorage.append(StoredRequest(url: baseURL + "v4/users/u/purchases", method: "POST",
+                body: request.convertToURLRequest(baseURL)?.httpBody, dedupKey: "createPurchase-u-\(id)",
+                trigger: RequestTrigger.purchase.rawValue, transactionId: id))
+            await processor.processStoredRequests()?.value
+            XCTAssertTrue(requestsStorage.fetchRequests().isEmpty)
+        }
+        let next = Qonversion.Transaction(id: "next", originalId: "O", productId: "pro", storeProductType: .autoRenewable)
+        access.reject("first")
+        access.reject("late")
+        XCTAssertTrue(access.snapshot().allows(next, userId: "u"))
+        XCTAssertFalse(access.snapshot().allows(next, userId: "other"))
+        access.reject("latest")
+        XCTAssertFalse(access.snapshot().allows(next, userId: "u"))
+    }
+
     private func checkRenewalReplay(_ trigger: RequestTrigger) async throws {
         let access = TransactionAccess(localStorage: MockLocalStorage())
         let processor = makeProcessor(retriableRequestKinds: [.createPurchase], transactionAccess: access)

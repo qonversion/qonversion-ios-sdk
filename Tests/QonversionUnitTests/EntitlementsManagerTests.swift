@@ -396,6 +396,29 @@ final class EntitlementsManagerTests: XCTestCase {
         XCTAssertFalse(reopened.snapshot().allows(next, userId: uid))
     }
 
+    func testPaymentLinkPreservesUnswitchedRenewalFallbackRegardlessOfRefusalOrder() {
+        let next = Qonversion.Transaction(id: "next", originalId: "O", storeProductType: .autoRenewable)
+        for refuseBefore in [true, false] {
+            for refusal in ["O", "N"] {
+                let access = TransactionAccess(localStorage: MockLocalStorage())
+                if refuseBefore { access.reject(refusal) }
+                access.confirm("N", ownerId: uid, paymentOriginalId: "O")
+                if !refuseBefore { access.reject(refusal) }
+                XCTAssertTrue(access.snapshot().allows(next, userId: uid))
+                access.userDidChange()
+                XCTAssertFalse(access.snapshot().allows(next, userId: "other"))
+                if refusal == "O" || !refuseBefore {
+                    XCTAssertFalse(access.snapshot().allows(next, userId: uid))
+                }
+            }
+        }
+        let restored = TransactionAccess(localStorage: MockLocalStorage())
+        restored.confirm("N", ownerId: uid, restoredOriginalId: "O")
+        restored.confirm("later", ownerId: uid, paymentOriginalId: "O")
+        restored.reject("N")
+        XCTAssertFalse(restored.snapshot().allows(next, userId: uid))
+    }
+
     func testDelayedPaymentCannotReplaceNewerRenewalEvidence() throws {
         let access = TransactionAccess(localStorage: storage)
         access.userDidChange()
